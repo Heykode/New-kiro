@@ -1,4 +1,6 @@
-# kiro-rs
+# kiro-rs · Heykode 自维护版
+
+以 [ZyphrZero/kiro.rs v0.9.11](https://github.com/ZyphrZero/kiro.rs/tree/v0.9.11) 为基线。改动、来源与验证见 [合并执行表](docs/integration-matrix.md)。私有仓库未发布 Release 前，请从源码构建，保持在线自动更新关闭。
 
 **该项目基于 [hank9999/kiro.rs](https://github.com/hank9999/kiro.rs) 进行的二次开发**
 
@@ -48,7 +50,7 @@ Telegram 讨论群组：[kiro.rs](https://t.me/+SXAjVkZDWFUyMWVl)
 - 自动 token 刷新：支持刷新后回写 `credentials.json`。
 - **多凭据调度**：`priority` 固定优先级和 `balanced` 均衡分配。
 - **故障转移**：凭据失败、额度用尽、账号级 429 限流冷却、token 失效强制刷新。
-- **profileArn 策略**：流式端点与 MCP（WebSearch）按账号类型注入真实 ARN 或 Builder ID 占位 ARN；用量类调用跳过占位 ARN。
+- **profileArn 策略**：流式端点与 MCP（WebSearch）按账号类型注入真实 ARN 或 Builder ID 占位 ARN；列表查询单独识别 Builder ID；余额查询跳过占位 ARN。
 - **可切换上游域名**：对话 / MCP 可发往 `q.{region}.amazonaws.com`（默认）或新版 Kiro 客户端使用的 `runtime.{region}.kiro.dev`，Admin 面板热切换。
 - **端点抽象**：按凭据选择 `ide` 或 `cli` endpoint。
 - **工具调用**：支持 `tool_use` / `tool_result` 配对、工具名缩短与反向映射。
@@ -69,10 +71,11 @@ Telegram 讨论群组：[kiro.rs](https://t.me/+SXAjVkZDWFUyMWVl)
 
 ### Docker
 
-推荐生产部署使用 Docker。仓库提供的 `docker-compose.yml` 默认使用 Docker Hub 镜像：
+当前 `docker-compose.yml` 从本仓库源码构建，请在仓库根目录执行。
 
 ```yaml
-image: ${KIRO_RS_IMAGE:-zyphrzero/kiro-rs:latest}
+build: .
+image: ${KIRO_RS_IMAGE:-kiro-rs-self:local}
 ports:
   - "8990:8990"
 volumes:
@@ -82,10 +85,7 @@ volumes:
 部署：
 
 ```bash
-mkdir -p /opt/kiro-rs/data
-cd /opt/kiro-rs
-curl -O https://raw.githubusercontent.com/ZyphrZero/kiro.rs/master/docker-compose.yml
-docker compose up -d
+docker compose up -d --build
 ```
 
 首次启动时，程序会在挂载目录中自动生成：
@@ -121,15 +121,15 @@ docker compose logs --tail=200 kiro-rs
 - API: `http://<host>:8990/v1/messages`
 - Admin UI: `http://<host>:8990/admin`
 
-指定镜像版本：
+构建时指定本地镜像标签：
 
 ```bash
-KIRO_RS_IMAGE=zyphrzero/kiro-rs:0.7.3 docker compose up -d
+KIRO_RS_IMAGE=kiro-rs-self:local docker compose build
 ```
 
 ### 下载二进制
 
-正式版本会在 [GitHub Release](https://github.com/ZyphrZero/kiro.rs/releases/latest) 中发布以下平台产物：
+[自维护 Release](https://github.com/Heykode/kiro-rs/releases) 仅在发布后提供以下平台产物：
 
 - Windows x64
 - Linux x64 / arm64
@@ -1062,13 +1062,7 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - 构建并推送 Docker Hub 多架构镜像。
 - 创建 GitHub Release。
 
-当前稳定版：[v0.9.11](https://github.com/ZyphrZero/kiro.rs/releases/tag/v0.9.11)。
-
-Docker 镜像：
-
-- `zyphrzero/kiro-rs:<version>`
-- `zyphrzero/kiro-rs:latest`
-- `zyphrzero/kiro-rs:beta`（master beta 构建）
+当前仓库未配置公共镜像发布。原项目的 Docker Hub 标签不包含本仓库的本地改动。
 
 容器内在线更新会下载对应平台二进制并替换当前可执行文件；替换后进程退出，由 Docker `restart: unless-stopped` 拉起新进程。回退依赖本地 `<exe>.backup`。
 

@@ -74,7 +74,7 @@ export function CredentialCacheMetric({
           className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
           aria-hidden="true"
         />
-        <span className="text-muted-foreground">缓存命中率</span>
+        <span className="text-muted-foreground">缓存命中率（估算）</span>
         <strong
           className={cn(
             'tabular-nums font-semibold',
@@ -210,7 +210,7 @@ export function AccountCacheSummary({
         <div className="min-w-0">
           <h2 className="text-sm font-semibold">账号缓存统计</h2>
           <p className="mt-0.5 text-[11px] text-muted-foreground">
-            全部调用账号 · {status}
+            全部调用账号 · 网关估算，非上游计费数据 · {status}
           </p>
           {stale && (
             <p
@@ -225,7 +225,7 @@ export function AccountCacheSummary({
           className="flex items-baseline gap-2 sm:ml-2"
           title={CACHE_COUNTING_NOTE}
         >
-          <span className="text-[11px] text-muted-foreground">加权命中率</span>
+          <span className="text-[11px] text-muted-foreground">加权命中率（估算）</span>
           <strong className="font-mono text-xl font-semibold tabular-nums tracking-tight text-primary">
             {formatCacheHitRate(rate)}
           </strong>

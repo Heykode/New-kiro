@@ -1,3 +1,4 @@
+import { AccountGroupField } from '@/components/account-group-field'
 import { useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -35,6 +36,7 @@ interface BatchImportDialogProps {
 }
 
 interface CredentialInput {
+  groups?: string[]
   refreshToken?: string
   clientId?: string
   clientSecret?: string
@@ -71,6 +73,7 @@ interface VerificationResult {
 
 
 export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps) {
+  const [groups, setGroups] = useState<string[]>([])
   const [jsonInput, setJsonInput] = useState('')
   const [importing, setImporting] = useState(false)
   const [progress, setProgress] = useState({ current: 0, total: 0 })
@@ -89,6 +92,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
   })
 
   const resetForm = () => {
+    setGroups([])
     setJsonInput('')
     setProgress({ current: 0, total: 0 })
     setCurrentProcessing('')
@@ -207,6 +211,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               authMethod: 'api_key',
               kiroApiKey: apiKey,
               priority: cred.priority || 0,
+              groups: groups.length ? groups : cred.groups,
               authRegion: cred.authRegion?.trim() || cred.region?.trim() || undefined,
               apiRegion: cred.apiRegion?.trim() || undefined,
               machineId: cred.machineId?.trim() || undefined,
@@ -265,6 +270,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               issuerUrl: cred.issuerUrl?.trim() || undefined,
               scopes: cred.scopes?.trim() || undefined,
               priority: cred.priority || 0,
+              groups: groups.length ? groups : cred.groups,
               machineId: cred.machineId?.trim() || undefined,
               endpoint: cred.endpoint?.trim() || undefined,
               email: cred.email?.trim() || undefined,
@@ -433,6 +439,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
         <DialogHeader>
           <DialogTitle>批量导入凭据</DialogTitle>
         </DialogHeader>
+        <AccountGroupField value={groups} onChange={setGroups} disabled={importing} importing />
 
         <div className="flex-1 overflow-y-auto space-y-4 py-4">
           <div className="space-y-2">

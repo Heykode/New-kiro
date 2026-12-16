@@ -1,3 +1,4 @@
+import { AccountGroupField } from '@/components/account-group-field'
 import { useState, useEffect, useRef } from 'react'
 import { toast } from 'sonner'
 import { ExternalLink, Copy, Loader2, CheckCircle, Check } from 'lucide-react'
@@ -28,6 +29,7 @@ type Step = 'form' | 'waiting' | 'done'
 
 export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-id' }: IdcLoginDialogProps) {
   const isEnterprise = mode === 'enterprise'
+  const [groups, setGroups] = useState<string[]>([])
   const [step, setStep] = useState<Step>('form')
   const [region, setRegion] = useState('us-east-1')
   const [startUrl, setStartUrl] = useState('')
@@ -50,6 +52,7 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
   const handleOpenChange = (v: boolean) => {
     if (!v) {
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
+      setGroups([])
       setStep('form')
       setSession(null)
       setCredentialId(null)
@@ -84,6 +87,7 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
     setIsStarting(true)
     try {
       const resp = await startIdcLogin({
+        groups,
         region: region.trim(),
         startUrl: startUrl.trim() || undefined,
         email: email.trim() || undefined,
@@ -143,6 +147,7 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
               : '通过 AWS Identity Center 设备授权流程添加凭据，无需手动导出 refreshToken。'}
           </DialogDescription>
         </DialogHeader>
+        {step === 'form' && <AccountGroupField value={groups} onChange={setGroups} disabled={isStarting} />}
 
         {step === 'form' && isEnterprise && (
           <div className="space-y-4 py-2">

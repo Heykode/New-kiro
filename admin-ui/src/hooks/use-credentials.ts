@@ -108,6 +108,8 @@ export function useCredentialBalance(id: number | null) {
 export function useCredentialModels(id: number | null) {
   return useQuery({
     queryKey: ['credential-models', id],
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     queryFn: () => getCredentialModels(id!),
     enabled: id !== null,
     staleTime: 0, // 始终视为过期，每次打开对话框都实时查上游
@@ -119,6 +121,8 @@ export function useCredentialModels(id: number | null) {
 export function useCurrentCredentialModels(enabled: boolean) {
   return useQuery({
     queryKey: ['current-credential-models'],
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     queryFn: getCurrentCredentialModels,
     enabled,
     staleTime: 0, // 始终视为过期，每次打开对话框都实时查上游
@@ -141,6 +145,7 @@ export function useSetDisabled() {
       setCredentialDisabled(id, disabled),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -176,6 +181,7 @@ export function useResetFailure() {
     mutationFn: (id: number) => resetCredentialFailure(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -198,6 +204,7 @@ export function useClearThrottle() {
     mutationFn: (id: number) => clearThrottle(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -209,6 +216,7 @@ export function useAddCredential() {
     mutationFn: (req: AddCredentialRequest) => addCredential(req),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -220,6 +228,7 @@ export function useDeleteCredential() {
     mutationFn: (id: number) => deleteCredential(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -254,6 +263,7 @@ export function useUpdateRefreshToken() {
       updateRefreshToken(id, req),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -287,6 +297,7 @@ export function useSetLoadBalancingMode() {
       queryClient.invalidateQueries({ queryKey: ['loadBalancingMode'] })
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
       queryClient.invalidateQueries({ queryKey: ['current-credential-models'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }

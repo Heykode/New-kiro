@@ -191,7 +191,7 @@ impl KiroProvider {
             config.upstream_total_timeout_secs,
             tls_backend,
             config.upstream_connect_timeout_secs,
-            config.upstream_read_timeout_secs,
+            config.stream_idle_secs(),
         )
         .expect("创建 HTTP 客户端失败");
         let client_cache = ClientCache::new(proxy.clone(), initial_client, CLIENT_CACHE_CAP);
@@ -223,7 +223,7 @@ impl KiroProvider {
             config.upstream_total_timeout_secs,
             self.tls_backend,
             config.upstream_connect_timeout_secs,
-            config.upstream_read_timeout_secs,
+            config.stream_idle_secs(),
         )?;
         cache.insert(effective, client.clone());
         Ok(client)
@@ -545,7 +545,9 @@ impl KiroProvider {
             } else {
                 None
             };
-            let response = request.send().await;
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(config.upstream_read_timeout_secs.max(1)), request.send(),
+            ).await.map_err(|_| crate::kiro::error::HeaderTimeout)?;
             if let Some(meter) = cost_meter {
                 meter.finish("metering_unavailable").await;
             }
@@ -1019,7 +1021,20 @@ impl KiroProvider {
             } else {
                 None
             };
-            let response = match client.execute(request).await {
+            // The client guards idle body reads. Bound the header wait separately.
+            let send = tokio::time::timeout(
+                std::time::Duration::from_secs(config.upstream_read_timeout_secs.max(1)), client.execute(request),
+            ).await;
+            let response = match send {
+                Err(_) => {
+                    if let Some(meter) = cost_meter { meter.finish("header_timeout").await; }
+                    Self::emit_attempt(sink, attempt, ctx.id, endpoint_name, None,
+                        outcome::NETWORK_ERROR, Some("header timeout"), attempt_start);
+                    return Err(crate::kiro::error::HeaderTimeout.into());
+                }
+                Ok(result) => result,
+            };
+            let response = match response {
                 Ok(resp) => resp,
                 Err(e) => {
                     if let Some(meter) = cost_meter {

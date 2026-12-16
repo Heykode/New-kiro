@@ -665,7 +665,7 @@ pub(super) fn map_provider_error(err: Error) -> Response {
 
     if err
         .downcast_ref::<crate::kiro::error::UpstreamTimeoutError>()
-        .is_some()
+        .is_some() || err.is::<crate::kiro::error::HeaderTimeout>()
     {
         return (
             StatusCode::GATEWAY_TIMEOUT,

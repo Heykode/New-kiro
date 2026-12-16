@@ -1,3 +1,4 @@
+import { AccountGroupField } from '@/components/account-group-field'
 import { useState, useEffect, useRef } from 'react'
 import { toast } from 'sonner'
 import { ExternalLink, CheckCircle, Loader2, Copy, Check } from 'lucide-react'
@@ -59,6 +60,7 @@ async function getClipboardWritePermission(): Promise<PermissionState | 'unsuppo
 }
 
 export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLoginDialogProps) {
+  const [groups, setGroups] = useState<string[]>([])
   const [step, setStep] = useState<Step>('form')
   const [email, setEmail] = useState('')
   const [incognito, setIncognito] = useState(false)
@@ -81,6 +83,7 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
   const handleOpenChange = (v: boolean) => {
     if (!v) {
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
+      setGroups([])
       setStep('form')
       setSession(null)
       setCredentialId(null)
@@ -134,6 +137,7 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
     const loginWindow = incognito ? null : window.open('about:blank', '_blank')
     try {
       const resp = await startSocialLogin({
+        groups,
         email: email.trim() || undefined,
       })
       setSession(resp)
@@ -221,6 +225,7 @@ export function SocialLoginDialog({ open, onOpenChange, onSuccess }: SocialLogin
             通过 Kiro 网页端完成 Social 登录，无需手动导出 refreshToken。
           </DialogDescription>
         </DialogHeader>
+        {step === 'form' && <AccountGroupField value={groups} onChange={setGroups} disabled={isStarting} />}
 
         {step === 'form' && (
           <div className="space-y-4 py-2">

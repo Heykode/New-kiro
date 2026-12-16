@@ -49,7 +49,7 @@ use super::types::{
     AuditSuspendedRequest, AuditSuspendedResponse, AvailableModelItem, AvailableModelsResponse, BalanceResponse, BatchAddProxyRequest,
     BatchImportEvent, CacheMeteringConfigResponse, CacheMeteringStatsResponse,
     CheckRateLimitRequest, CredentialMetadataDetail, CredentialMetadataSchemaConfig,
-    CredentialStateCounts, CredentialStatusItem, CredentialsExportResponse, CredentialsQuery,
+    CredentialPoolMetricsResponse, CredentialStateCounts, CredentialStatusItem, CredentialsExportResponse, CredentialsQuery,
     CredentialsStatusResponse, CustomHeadersConfigResponse, CustomModelItem, CustomModelsConfigResponse, EnableOverageAllResult,
     ExportedAccount, ExportedCredentials, GitHubRateLimitInfo, ImageUpdateResponse,
     LoadBalancingModeResponse, LogGovernanceConfigResponse, ModelApiRetryConfigResponse,
@@ -654,9 +654,106 @@ fn subscription_type_from_title(title: Option<&str>) -> &'static str {
 
 /// GitHub Release 仓库名（owner/repo）。
 /// 在线更新所需的版本号、changelog、二进制资产都从这里取。
-const GITHUB_RELEASES_REPO: &str = "ZyphrZero/kiro.rs";
+const GITHUB_RELEASES_REPO: &str = "Heykode/kiro-rs";
 
 impl AdminService {
+    pub fn model_catalog(&self) -> Vec<super::types::ModelCatalogRow> {
+        self.token_manager.snapshot().entries.into_iter().map(|entry| {
+            let cached = self.token_manager.model_catalog_snapshot(entry.id);
+            super::types::ModelCatalogRow {
+                id: entry.id,
+                groups: entry.groups,
+                disabled: entry.disabled,
+                cooling: entry.throttled_remaining_secs.unwrap_or(0) > 0,
+                age_secs: cached.as_ref().map(|m| m.1),
+                stale: cached.as_ref().is_some_and(|m| m.2),
+                models: cached.map(|m| m.0),
+            }
+        }).collect()
+    }
+
+    /// 汇总凭据池级 KPI 指标（不受分页影响，每 5 秒轮询）
+    pub fn get_credential_pool_metrics(
+        &self,
+        usage_aggregator: &crate::admin::usage_stats::UsageAggregator,
+    ) -> CredentialPoolMetricsResponse {
+        let snapshot = self.token_manager.snapshot();
+        let balance_snapshot: HashMap<u64, CachedBalance> = self.balance_cache.lock().clone();
+        let now_ts = Utc::now().timestamp() as f64;
+
+        let mut enabled_ids = HashSet::new();
+        let mut available_ids = HashSet::new();
+        let mut remaining_credits = 0.0f64;
+        let mut balance_fresh_count = 0usize;
+        let mut balance_stale_count = 0usize;
+        let mut balance_unknown_count = 0usize;
+
+        for entry in &snapshot.entries {
+            if entry.disabled {
+                continue;
+            }
+            enabled_ids.insert(entry.id);
+
+            let cached = balance_snapshot.get(&entry.id);
+            let is_fresh = cached
+                .is_some_and(|c| (now_ts - c.cached_at) < BALANCE_CACHE_TTL_SECS as f64);
+
+            match cached {
+                Some(c) => {
+                    if is_fresh {
+                        balance_fresh_count += 1;
+                    } else {
+                        balance_stale_count += 1;
+                    }
+                    if c.data.remaining.is_finite() && c.data.remaining > 0.0 {
+                        remaining_credits += c.data.remaining;
+                    }
+                }
+                None => {
+                    balance_unknown_count += 1;
+                }
+            }
+
+            let is_throttled = entry.throttled_remaining_secs.unwrap_or(0) > 0;
+            let is_fresh_quota_exceeded = is_fresh
+                && cached.is_some_and(|c| {
+                    c.data.remaining <= 0.0 || c.data.usage_percentage >= 100.0
+                });
+            if !is_throttled && !is_fresh_quota_exceeded {
+                available_ids.insert(entry.id);
+            }
+        }
+
+        let activity = usage_aggregator.query_pool_activity_summary(&enabled_ids, &available_ids);
+        let estimated_remaining_hours = if activity.enabled_burn_rate_per_min > 1e-6
+            && (balance_fresh_count + balance_stale_count) > 0
+        {
+            Some((remaining_credits / activity.enabled_burn_rate_per_min) / 60.0)
+        } else {
+            None
+        };
+
+        CredentialPoolMetricsResponse {
+            total_credentials: snapshot.total,
+            enabled_credentials: enabled_ids.len(),
+            available_credentials: available_ids.len(),
+            remaining_credits,
+            balance_fresh_count,
+            balance_stale_count,
+            balance_unknown_count,
+            estimated_remaining_hours,
+            burn_rate_credits_per_min: activity.enabled_burn_rate_per_min,
+            today_consumed_credits: activity.today_total_credits,
+            enabled_recent_1m_credits: activity.enabled_recent_1m_credits,
+            available_rpm: activity.available_rpm,
+            available_rpm_success: activity.available_rpm_success,
+            available_rpm_errors: activity.available_rpm_errors,
+            load_balancing_mode: self.token_manager.get_load_balancing_mode(),
+            invert_priority: self.token_manager.get_invert_priority(),
+        }
+    }
+
+
     pub fn new(
         token_manager: Arc<MultiTokenManager>,
         known_endpoints: impl IntoIterator<Item = String>,
@@ -912,11 +1009,13 @@ impl AdminService {
             .entries
             .into_iter()
             .map(|entry| {
-                let (balance, balance_updated_at) = balance_snapshot
+                let (balance, balance_updated_at, balance_stale) = balance_snapshot
                     .get(&entry.id)
-                    .filter(|c| (now_ts - c.cached_at) < BALANCE_CACHE_TTL_SECS as f64)
-                    .map(|c| (Some(c.data.clone()), Some(c.cached_at)))
-                    .unwrap_or((None, None));
+                    .map(|c| {
+                        let stale = (now_ts - c.cached_at) >= BALANCE_CACHE_TTL_SECS as f64;
+                        (Some(c.data.clone()), Some(c.cached_at), stale)
+                    })
+                    .unwrap_or((None, None, false));
                 let metadata = credential_metadata_details(&entry.metadata, &metadata_schema);
 
                 CredentialStatusItem {
@@ -951,6 +1050,7 @@ impl AdminService {
                     metadata,
                     balance,
                     balance_updated_at,
+                    balance_stale,
                     created_at: entry.created_at,
                 }
             })
@@ -966,7 +1066,12 @@ impl AdminService {
                 }
             } else if credential.throttled_remaining_secs.unwrap_or(0) > 0 {
                 "throttled"
-            } else if credential.balance.as_ref().is_some_and(|balance| balance.remaining <= 0.0 || balance.usage_percentage >= 100.0) {
+            } else if !credential.balance_stale
+                && credential
+                    .balance
+                    .as_ref()
+                    .is_some_and(|balance| balance.remaining <= 0.0 || balance.usage_percentage >= 100.0)
+            {
                 "quota"
             } else {
                 "healthy"
@@ -1577,7 +1682,7 @@ impl AdminService {
             .token_manager
             .get_available_models_for(id)
             .await
-            .map_err(|e| self.classify_balance_error(e, id))?;
+            .map_err(|error| self.classify_model_list_error(error, id))?;
 
         Ok(available_models_response(
             id,
@@ -1601,7 +1706,7 @@ impl AdminService {
             .token_manager
             .get_available_models_for_current()
             .await
-            .map_err(|error| self.classify_balance_error(error, snapshot.current_id))?;
+            .map_err(|error| self.classify_model_list_error(error, snapshot.current_id))?;
 
         let selection_mode = if is_balanced {
             ModelSelectionMode::Balanced
@@ -3825,7 +3930,7 @@ impl AdminService {
 
         match serde_json::to_string_pretty(&map) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(path, json) {
+                if let Err(e) = crate::common::fs::write_atomic(path, json) {
                     tracing::warn!("保存余额缓存失败: {}", e);
                 }
             }
@@ -4293,6 +4398,19 @@ impl AdminService {
         }
     }
 
+    fn classify_model_list_error(&self, error: anyhow::Error, id: u64) -> AdminServiceError {
+        if error.is::<crate::kiro::token_manager::ModelAccountSuspended>()
+            || error.to_string().contains("暂停查询可用模型") {
+            return AdminServiceError::InvalidCredential(error.to_string());
+        }
+        if error.to_string().contains("Invalid profileArn") {
+            return AdminServiceError::InvalidCredential(
+                "上游不接受该凭据的 Profile ARN，无法查询可用模型".to_string(),
+            );
+        }
+        self.classify_balance_error(error, id)
+    }
+
     /// 分类余额查询错误（可能涉及上游 API 调用）
     fn classify_balance_error(&self, e: anyhow::Error, id: u64) -> AdminServiceError {
         if let Some(error) = classify_rate_limit(&e) {
@@ -4423,6 +4541,7 @@ impl AdminService {
         let session_id = uuid::Uuid::new_v4().to_string();
 
         let cred_template = KiroCredentials {
+            groups: req.groups,
             auth_method: Some("social".to_string()),
             priority: req.priority,
             email: req.email,
@@ -4669,6 +4788,7 @@ impl AdminService {
 
         // 新建凭据独有的字段，其余由设备授权流程统一填充
         let cred_template = KiroCredentials {
+            groups: req.groups,
             priority: req.priority,
             email: req.email,
             proxy_url: req.proxy_url,
@@ -5036,6 +5156,7 @@ fn classify_rate_limit(error: &anyhow::Error) -> Option<AdminServiceError> {
         .downcast_ref::<UpstreamRateLimitError>()
         .map(|rate_limit| AdminServiceError::RateLimited {
             retry_after: rate_limit.retry_after().map(str::to_string),
+            local: rate_limit.is_local(),
         })
 }
 
@@ -5824,12 +5945,33 @@ mod tests {
     }
 
     #[test]
+    fn gateway_limits_are_distinct_from_account_limits() {
+        let err = anyhow::Error::new(UpstreamRateLimitError::local_rpm_limit(30));
+        let local = classify_rate_limit(&err).unwrap();
+        assert!(local.to_string().contains("本地"));
+        assert_eq!(local.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn model_error_and_pool_snapshot_never_invent_activity() {
+        let service = paged_credentials_service();
+        let message = service.classify_model_list_error(anyhow::anyhow!("Invalid profileArn"), 1).to_string();
+        assert!(message.contains("模型") && !message.contains("余额"));
+        let metrics = service.get_credential_pool_metrics(&crate::admin::usage_stats::UsageAggregator::new());
+        let catalog = service.model_catalog();
+        assert_eq!(metrics.total_credentials, catalog.len());
+        assert_eq!(metrics.available_rpm, 0);
+        assert!(metrics.estimated_remaining_hours.is_none());
+        assert!(catalog.iter().all(|r| r.models.is_none() && r.age_secs.is_none()));
+    }
+
+    #[test]
     fn typed_upstream_rate_limit_is_classified_without_losing_retry_after() {
         let error = anyhow::Error::new(UpstreamRateLimitError::new(Some("120".to_string())));
         let classified = classify_rate_limit(&error).expect("应识别类型化上游 429");
 
         match classified {
-            AdminServiceError::RateLimited { retry_after } => {
+            AdminServiceError::RateLimited { retry_after, .. } => {
                 assert_eq!(retry_after.as_deref(), Some("120"));
             }
             other => panic!("预期 RateLimited，实际为 {other:?}"),

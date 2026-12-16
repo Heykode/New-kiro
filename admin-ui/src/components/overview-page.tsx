@@ -1,3 +1,4 @@
+import { PeriodReport } from '@/components/period-report'
 import { useCallback, useMemo, useState } from 'react'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -157,6 +158,7 @@ export function OverviewPage() {
         groupOptions={groupOptions}
         onGroupChange={filters.setGroupFilter}
       />
+      <PeriodReport filter={filters.statsFilter} />
       <TrendCard
         customEndDate={filters.customEndDate}
         customStartDate={filters.customStartDate}

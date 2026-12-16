@@ -136,10 +136,12 @@ export interface CredentialStatusItem {
   sourceChannel?: string
   /** 已关联描述与当前值的凭据 metadata。 */
   metadata: CredentialStatusMetadata
-  /** 后端缓存的最近一次余额（5 分钟内） */
+  /** 后端缓存的最近一次余额（可能为新鲜缓存或上次历史缓存） */
   balance?: BalanceResponse
   /** 余额缓存的更新时间（Unix 秒） */
   balanceUpdatedAt?: number
+  /** 余额缓存是否已超过 5 分钟新鲜 TTL（true 表示展示“上次”历史缓存余额） */
+  balanceStale?: boolean
   /** 凭据添加（创建）时间（RFC3339 格式）；旧凭据缺失时为 undefined */
   createdAt?: string
 }
@@ -472,6 +474,7 @@ export interface UpdateAdminKeyRequest {
 
 // IdC 设备授权登录
 export interface StartIdcLoginRequest {
+  groups?: string[]
   region: string
   startUrl?: string
   priority?: number
@@ -495,6 +498,7 @@ export type PollIdcLoginResponse =
 
 // Social 登录（Portal PKCE OAuth）
 export interface StartSocialLoginRequest {
+  groups?: string[]
   priority?: number
   email?: string
   proxyUrl?: string
@@ -644,6 +648,10 @@ export interface ModelDistribution {
 }
 
 export interface CredentialActivity {
+  todayCredits?: number
+  rpmSuccess?: number
+  rpmErrors?: number
+  recentCredits?: number
   todayCalls: number
   rpm: number
 }
@@ -651,6 +659,7 @@ export interface CredentialActivity {
 export type CredentialActivityResponse = Record<string, CredentialActivity>
 
 export interface CredentialDistribution {
+  credits?: number
   credentialId: number
   email?: string
   calls: number
@@ -910,3 +919,23 @@ export interface RefusalFallbackConfig {
 export type RefusalFallbackConfigPatch = Partial<
   Pick<RefusalFallbackConfig, 'enabled' | 'models' | 'sessionTtlSecs'>
 >
+
+/** 凭据管理顶部池级 KPI 汇总指标 */
+export interface CredentialPoolMetrics {
+  totalCredentials: number
+  enabledCredentials: number
+  availableCredentials: number
+  remainingCredits: number
+  balanceFreshCount: number
+  balanceStaleCount: number
+  balanceUnknownCount: number
+  estimatedRemainingHours: number | null
+  burnRateCreditsPerMin: number
+  todayConsumedCredits: number
+  enabledRecent1mCredits: number
+  availableRpm: number
+  availableRpmSuccess: number
+  availableRpmErrors: number
+  loadBalancingMode: 'priority' | 'balanced' | string
+  invertPriority: boolean
+}

@@ -1,3 +1,5 @@
+import { useQuery } from '@tanstack/react-query'
+import { getModelCatalog } from '@/api/stats'
 import {
   Dialog,
   DialogContent,
@@ -15,6 +17,8 @@ interface BalanceDialogProps {
 }
 
 export function BalanceDialog({ credentialId, open, onOpenChange }: BalanceDialogProps) {
+  const catalog = useQuery({ queryKey: ['model-catalog'], queryFn: getModelCatalog, enabled: open && credentialId !== null, retry: false })
+  const row = catalog.data?.find(item => item.id === credentialId)
   const { data: balance, isLoading, error } = useCredentialBalance(credentialId)
 
   const formatDate = (timestamp: number | null) => {
@@ -118,6 +122,12 @@ export function BalanceDialog({ credentialId, open, onOpenChange }: BalanceDialo
             </div>
           </div>
         )}
+        <div className="border-t pt-3 space-y-2 text-sm">
+          <strong>支持模型 · {row?.stale ? '已过期' : '本地目录'}</strong>
+          <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto text-xs text-muted-foreground">
+            {catalog.isError ? '目录加载失败' : catalog.isLoading ? '正在读取…' : !row?.models ? '暂无缓存，请在模型对比中查询。' : row.models.length === 0 ? '目录为空' : row.models.map(model => <span className="rounded bg-muted px-2 py-1" key={model}>{model}</span>)}
+          </div>
+        </div>
       </DialogContent>
     </Dialog>
   )

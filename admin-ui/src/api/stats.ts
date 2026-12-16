@@ -3,6 +3,7 @@ import { storage } from '@/lib/storage'
 import type {
   CredentialActivityResponse,
   CredentialDistribution,
+  CredentialPoolMetrics,
   KeyDistribution,
   ModelDistribution,
   OverviewStats,
@@ -36,6 +37,23 @@ export async function getCredentialActivity(): Promise<CredentialActivityRespons
     !Number.isSafeInteger(activity.rpm) || activity.rpm < 0
   )) {
     throw new Error('请求统计响应格式无效')
+  }
+  return data
+}
+
+export async function getCredentialPoolMetrics(): Promise<CredentialPoolMetrics> {
+  const { data } = await api.get<CredentialPoolMetrics>('/stats/credential-pool-metrics')
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    !Number.isSafeInteger(data.totalCredentials) ||
+    !Number.isSafeInteger(data.enabledCredentials) ||
+    !Number.isSafeInteger(data.availableCredentials) ||
+    !Number.isFinite(data.remainingCredits) ||
+    !Number.isFinite(data.todayConsumedCredits) ||
+    !Number.isSafeInteger(data.availableRpm)
+  ) {
+    throw new Error('凭据池汇总指标格式无效')
   }
   return data
 }
@@ -74,5 +92,10 @@ export async function getByKey(time: StatsTimeFilter, filter?: StatsFilter): Pro
   const { data } = await api.get<KeyDistribution[]>('/stats/by-key', {
     params: { ...time, ...(filter?.group ? { group: filter.group } : {}) },
   })
+  return data
+}
+
+export async function getModelCatalog() {
+  const { data } = await api.get<import('@/lib/model-catalog').CatalogRow[]>('/stats/model-catalog')
   return data
 }

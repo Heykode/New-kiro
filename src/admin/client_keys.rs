@@ -157,7 +157,7 @@ impl ClientKeyManager {
         list.sort_by_key(|k| k.id);
         match serde_json::to_string_pretty(&list) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(path, json) {
+                if let Err(e) = crate::common::fs::write_atomic(path, json) {
                     tracing::warn!("写入客户端 Key 文件失败: {}", e);
                 }
             }
@@ -966,6 +966,41 @@ mod tests {
         let legacy: CreateClientKeyRequest =
             serde_json::from_value(json!({"name": "legacy"})).unwrap();
         assert_eq!(legacy.billing_mode, BillingMode::Credits);
+    }
+
+    /// 启动时读不出来的 client_api_keys.json：备份后从空表继续，新 Key 照常写回原路径。
+    #[test]
+    fn corrupt_key_file_is_backed_up_and_new_keys_still_persist() {
+        let dir = std::env::temp_dir().join(format!("client-keys-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("client_api_keys.json");
+        std::fs::write(&path, "[{\"id\": 1, \"key\": ").unwrap();
+
+        let manager = crate::common::fs::load_or_quarantine(&path, "客户端 Key ", |p| {
+            ClientKeyManager::load(p)
+        })
+        .expect("备份成功后应得到绑定原路径的空管理器");
+        assert!(manager.list().is_empty());
+        let created = manager.create("after-recovery".into(), None, None);
+
+        let reloaded = ClientKeyManager::load(&path).unwrap();
+        assert_eq!(reloaded.list().len(), 1);
+        assert_eq!(reloaded.list()[0].key, created.key);
+        let backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("client_api_keys.json.corrupt-")
+            })
+            .expect("坏文件应被改名备份");
+        assert_eq!(
+            std::fs::read_to_string(backup).unwrap(),
+            "[{\"id\": 1, \"key\": "
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

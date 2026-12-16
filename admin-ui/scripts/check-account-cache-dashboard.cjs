@@ -48,7 +48,7 @@ async function main() {
   const origin = `http://127.0.0.1:${server.address().port}`
   let browser
   try {
-    browser = await chromium.launch({ headless: true })
+    browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL })
     async function scenario(options = {}) {
       const state = { mode: 'ok', rangeDelay: null, noCredentials: false, cacheRequests: [], ...options }
       const context = await browser.newContext({ viewport: { width: 1440, height: 1100 } })
@@ -81,7 +81,12 @@ async function main() {
               stateCounts: { healthy: state.noCredentials ? 0 : 3, throttled: 0, quota: 0, dead: 0, suspended: 0, total: state.noCredentials ? 0 : 3 },
               metadataSchema: { type: 'object', properties: {}, additionalProperties: true }, credentials: filtered })
           }
+          case '/api/admin/stats/overview': return send({ activeCredentials: 3, activeClientKeys: 1 })
+          case '/api/admin/stats/timeseries':
+          case '/api/admin/stats/by-model': return send([])
+          case '/api/admin/stats/by-key': return send([{...rows[0], keyId: 12, name: 'Test', credits: 5.75}])
           case '/api/admin/stats/by-credential': {
+            if (url.searchParams.has('startDate')) return send([{...rows[0], credits: 3.25}])
             state.cacheRequests.push(url.search)
             if (state.rangeDelay) await state.rangeDelay
             if (state.mode === 'error') return send({ error: 'synthetic outage' }, 503)
@@ -98,6 +103,17 @@ async function main() {
           case '/api/admin/config/self-heal': return send({ enabled: false, rules: [] })
           case '/api/admin/system/update/check': return send({ currentVersion: '0.9.7', latestVersion: '0.9.7', hasUpdate: false })
           case '/api/admin/traces/failure-stats': return send({})
+          case '/api/admin/stats/credential-pool-metrics': return send({
+            totalCredentials: 3, enabledCredentials: 3, availableCredentials: 3, remainingCredits: 1500,
+            balanceFreshCount: 3, balanceStaleCount: 0, balanceUnknownCount: 0, estimatedRemainingHours: null,
+            burnRateCreditsPerMin: 0, todayConsumedCredits: 2.5, enabledRecent1mCredits: 0,
+            availableRpm: 3, availableRpmSuccess: 2, availableRpmErrors: 1, loadBalancingMode: 'balanced', invertPriority: false,
+          })
+          case '/api/admin/stats/model-catalog': return send([
+            { id: 101, groups: ['A'], disabled: false, cooling: false, ageSecs: 2, stale: false, models: ['model-one'] },
+            { id: 102, groups: ['B'], disabled: false, cooling: false, ageSecs: 2, stale: false, models: ['model-two'] },
+          ])
+          case '/api/admin/client-keys': return send({ total: 1, keys: [{ id: 12, name: 'Test', group: 'A', disabled: false }] })
           case '/api/admin/stats/credential-activity': return send({})
           case '/api/admin/groups': return send({ total: 0, groups: [] })
           default:
@@ -122,6 +138,16 @@ async function main() {
     assert.equal(await summary.count(), 1)
     assert.equal(state.cacheRequests.length, 1, 'all cards must share one cache query')
     await assertText(summary, /含 2 次失败/)
+    await page.getByRole('button', { name: '模型对比与 Key 预览' }).click()
+    const dialog = page.getByRole('dialog')
+    await assertText(dialog, /model-two/)
+    await dialog.getByLabel('客户端 Key').selectOption('12')
+    await assertText(dialog, /匹配 1 个账号/)
+    assert.doesNotMatch(await dialog.innerText(), /model-two/)
+    await page.screenshot({ path: path.join(output, 'model-preview.png') })
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+    checks.push('catalog only previews cached models for the selected Key group')
     const search = page.getByPlaceholder('搜索来源渠道 / 备注 / 邮箱')
     await search.fill('no-such-account')
     await page.getByRole('button', { name: '显示全部凭据', exact: true }).waitFor()
@@ -244,6 +270,17 @@ async function main() {
     await emptyPool.context.close()
     checks.push('zero configured credentials hides summary')
 
+    const report = await scenario()
+    await report.page.goto(`${origin}/admin/#/overview`)
+    await report.page.getByText('用量报表 · 日报 / 月报').click()
+    const panel = report.page.locator('details').filter({hasText: '用量报表'})
+    await assertText(panel, /3\.2500 Credit/)
+    await panel.getByLabel('报表周期').selectOption('month')
+    await panel.getByLabel('汇总维度').selectOption('key')
+    await assertText(panel, /5\.7500 Credit/)
+    await report.page.screenshot({path: path.join(output, 'period-report.png'), fullPage: true})
+    await report.context.close()
+    checks.push('daily report by account and calendar month by Key use separate totals')
     assert.deepEqual(pageErrors, [])
     assert.deepEqual(unexpectedRequests, [])
     const result = { checks, pageErrors, unexpectedRequests }

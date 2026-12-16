@@ -91,6 +91,23 @@ pub struct ProcessedImage {
     pub final_bytes: usize,
 }
 
+// Cache only successful conversions. Content and all encoder settings are part of
+// the key; originals never enter the cache. Bound output memory to 16 x 512 KiB.
+type ImageCache = std::collections::VecDeque<([u8; 32], std::time::Instant, ProcessedImage)>;
+static RESIZED: parking_lot::Mutex<ImageCache> = parking_lot::Mutex::new(ImageCache::new());
+
+fn image_cache_key(cfg: ResizeConfig, format: &str, data: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(cfg.max_long_side.to_be_bytes())
+        .chain_update(cfg.max_bytes.to_be_bytes())
+        .chain_update([cfg.jpeg_quality])
+        .chain_update(format.len().to_be_bytes())
+        .chain_update(format)
+        .chain_update(data)
+        .finalize().into()
+}
+
 /// Main entry: processes a single inbound image with the rule "small enough -> pass / large -> shrink"
 ///
 /// `format` is the last segment of the source media-type ("png" / "jpeg" / "gif" / "webp"),
@@ -131,8 +148,23 @@ pub fn maybe_shrink_image(
     }
 
     // 4) Actually shrink the image
+    let key = image_cache_key(cfg, &format_lc, data_base64);
+    {
+        let mut cache = RESIZED.lock();
+        cache.retain(|(_, saved, _)| saved.elapsed().as_secs() < 120);
+        if let Some((_, _, result)) = cache.iter().find(|(hash, _, _)| *hash == key) {
+            return result.clone();
+        }
+    }
     match shrink_static_image(cfg, &format_lc, data_base64) {
-        Ok(processed) => processed,
+        Ok(processed) => {
+            if processed.was_resized && processed.data_base64.len() <= 512 * 1024 {
+                let mut cache = RESIZED.lock();
+                if cache.len() == 16 { cache.pop_front(); }
+                cache.push_back((key, std::time::Instant::now(), processed.clone()));
+            }
+            processed
+        },
         Err(e) => {
             warn!(
                 target: "kiro_rs::image_resize",
@@ -349,6 +381,17 @@ enum ResizeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_image_respects_changed_size_limit() {
+        let cfg = ResizeConfig { enabled: true, max_long_side: 100, max_bytes: 400_000, jpeg_quality: 80 };
+        let data = make_png(240, 240);
+        let a = maybe_shrink_image(cfg, "png", &data);
+        assert!(a.was_resized);
+        assert_eq!(maybe_shrink_image(cfg, "png", &data).data_base64, a.data_base64);
+        let b = maybe_shrink_image(ResizeConfig { max_long_side: 50, ..cfg }, "png", &data);
+        assert_ne!(a.data_base64, b.data_base64);
+    }
 
     fn make_png(w: u32, h: u32) -> String {
         use image::{Rgb, RgbImage};

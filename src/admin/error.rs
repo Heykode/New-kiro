@@ -22,7 +22,7 @@ pub enum AdminServiceError {
     InvalidBalance { id: u64 },
 
     /// 上游明确返回限流，可选携带合法 Retry-After。
-    RateLimited { retry_after: Option<String> },
+    RateLimited { retry_after: Option<String>, local: bool },
 
     /// 内部状态错误
     InternalError(String),
@@ -39,6 +39,7 @@ impl fmt::Display for AdminServiceError {
             }
             AdminServiceError::UpstreamError(_) => write!(f, "上游服务请求失败"),
             AdminServiceError::InvalidBalance { id } => write!(f, "凭据 #{id} 的上游额度数据缺失或无效"),
+            AdminServiceError::RateLimited { local: true, .. } => write!(f, "本地网关限流，请稍后重试"),
             AdminServiceError::RateLimited { .. } => write!(f, "上游请求过于频繁，请稍后重试"),
             AdminServiceError::InternalError(msg) => write!(f, "内部错误: {}", msg),
             AdminServiceError::InvalidCredential(msg) => write!(f, "凭据无效: {}", msg),
@@ -84,7 +85,7 @@ impl AdminServiceError {
             tracing::warn!(error = %message, "Admin 上游服务请求失败");
         }
         let retry_after = match &self {
-            AdminServiceError::RateLimited { retry_after } => retry_after.clone(),
+            AdminServiceError::RateLimited { retry_after, .. } => retry_after.clone(),
             _ => None,
         };
         let status = self.status_code();
@@ -103,6 +104,7 @@ mod tests {
     #[tokio::test]
     async fn rate_limit_response_has_status_header_and_stable_body() {
         let response = AdminServiceError::RateLimited {
+            local: false,
             retry_after: Some("120".to_string()),
         }
         .into_http_response();

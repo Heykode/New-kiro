@@ -145,6 +145,9 @@ pub struct Config {
     /// Maximum silence while waiting for headers or the next upstream body read.
     #[serde(default = "default_upstream_read_timeout_secs")]
     pub upstream_read_timeout_secs: u64,
+    /// Silence between body chunks. Zero keeps the existing read timeout.
+    #[serde(default)]
+    pub upstream_stream_idle_timeout_secs: u64,
 
     /// Deadline for a whole upstream API request, body included. An active
     /// stream cannot reset it, so it also caps how long an answer may be.
@@ -631,6 +634,7 @@ impl Default for Config {
             tls_backend: default_tls_backend(),
             upstream_connect_timeout_secs: default_upstream_connect_timeout_secs(),
             upstream_read_timeout_secs: default_upstream_read_timeout_secs(),
+            upstream_stream_idle_timeout_secs: 0,
             upstream_total_timeout_secs: default_upstream_total_timeout_secs(),
             count_tokens_api_url: None,
             count_tokens_api_key: None,
@@ -690,6 +694,13 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn stream_idle_secs(&self) -> u64 {
+        match self.upstream_stream_idle_timeout_secs {
+            0 => self.upstream_read_timeout_secs.max(1),
+            seconds => seconds.clamp(self.upstream_read_timeout_secs.clamp(1, 3600), 3600),
+        }
+    }
+
     pub fn resolve_balance_refresh_interval(
         &self,
         env_value: Result<String, std::env::VarError>,
@@ -766,7 +777,9 @@ impl Config {
             .ok_or_else(|| anyhow::anyhow!("配置文件路径未知，无法保存配置"))?;
 
         let content = serde_json::to_string_pretty(self).context("序列化配置失败")?;
-        fs::write(path, content)
+        // 原子写入：写到一半崩溃 / 断电 / 磁盘写满时不会留下半截 JSON
+        // （半截的 config.json 会让下次启动直接退出）。
+        crate::common::fs::write_atomic(path, content)
             .with_context(|| format!("写入配置文件失败: {}", path.display()))?;
         Ok(())
     }
@@ -914,6 +927,15 @@ mod tests {
     }
 
     #[test]
+    fn stream_idle_deadline_is_independent_and_backwards_compatible() {
+        let old: Config = serde_json::from_str(r#"{"upstreamReadTimeoutSecs":45}"#).unwrap();
+        assert_eq!(old.stream_idle_secs(), 45);
+        let new: Config = serde_json::from_str(r#"{"upstreamReadTimeoutSecs":45,"upstreamStreamIdleTimeoutSecs":600}"#).unwrap();
+        assert_eq!(new.upstream_read_timeout_secs, 45);
+        assert_eq!(new.stream_idle_secs(), 600);
+    }
+
+    #[test]
     fn upstream_deadlines_accept_explicit_values() {
         let config: Config = serde_json::from_str(
             r#"{"upstreamConnectTimeoutSecs":7,"upstreamReadTimeoutSecs":45}"#,
@@ -1012,6 +1034,27 @@ mod tests {
     fn model_api_429_retry_accepts_explicitly_disabled() {
         let config: Config = serde_json::from_str(r#"{"modelApi429RetryEnabled":false}"#).unwrap();
         assert!(!config.model_api_429_retry_enabled);
+    }
+
+    #[test]
+    fn save_writes_atomically_without_leftover_temp_files() {
+        let dir = std::env::temp_dir().join(format!("config-save-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        let mut config = Config::load(&path).unwrap();
+        config.account_rpm_limit = 77;
+        config.save().unwrap();
+        config.account_rpm_limit = 88;
+        config.save().unwrap();
+
+        assert_eq!(Config::load(&path).unwrap().account_rpm_limit, 88);
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config.json".to_string()], "不应残留临时文件");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

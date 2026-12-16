@@ -431,6 +431,7 @@ impl QuotaAlerts {
         }
         let permit = self.send_gate.clone().try_acquire_owned().map_err(|_| {
             AdminServiceError::RateLimited {
+                local: true,
                 retry_after: Some("10".into()),
             }
         })?;

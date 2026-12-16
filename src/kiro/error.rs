@@ -41,6 +41,10 @@ impl std::error::Error for UpstreamRateLimitError {}
 #[error("upstream context window exceeded")]
 pub struct UpstreamContextOverflowError;
 
+#[derive(Debug, thiserror::Error)]
+#[error("upstream response headers timed out")]
+pub struct HeaderTimeout;
+
 /// Model capacity is temporarily unavailable, independently of account health.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("upstream model temporarily unavailable")]
