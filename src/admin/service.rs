@@ -183,6 +183,15 @@ struct CachedBalance {
     retired_quota_exceeded_episode: Option<String>,
 }
 
+impl CachedBalance {
+    /// 重启后仍需保留旧快照和重置点，但不能把上个周期的用量当作当前余额。
+    fn is_fresh(&self, now: f64) -> bool {
+        now - self.cached_at < BALANCE_CACHE_TTL_SECS as f64
+            && valid_reset_timestamp(self.data.next_reset_at).is_none_or(|reset| now < reset)
+            && self.valid_until.is_none_or(|expiry| now < expiry)
+    }
+}
+
 type BalanceFlight = tokio::sync::OnceCell<Result<CachedBalance, AdminServiceError>>;
 
 #[derive(Default)]
@@ -768,8 +777,7 @@ impl AdminService {
             enabled_ids.insert(id);
 
             let cached = balance_snapshot.entries.get(&id);
-            let is_fresh = cached
-                .is_some_and(|c| (now_ts - c.cached_at) < BALANCE_CACHE_TTL_SECS as f64);
+            let is_fresh = cached.is_some_and(|c| c.is_fresh(now_ts));
 
             match cached {
                 Some(c) => {
@@ -1088,7 +1096,7 @@ impl AdminService {
                 let (balance, balance_updated_at, balance_stale) = balance_snapshot
                     .get(&entry.id)
                     .map(|c| {
-                        let stale = (now_ts - c.cached_at) >= BALANCE_CACHE_TTL_SECS as f64;
+                        let stale = !c.is_fresh(now_ts);
                         (Some(c.data.clone()), Some(c.cached_at), stale)
                     })
                     .unwrap_or((None, None, false));
@@ -1463,7 +1471,7 @@ impl AdminService {
                 continue;
             }
             let cached = match cache_snapshot.get(&entry.id) {
-                Some(c) if (now_ts - c.cached_at) < BALANCE_CACHE_TTL_SECS as f64 => c,
+                Some(c) if c.is_fresh(now_ts) => c,
                 _ => continue,
             };
             let exceeded = cached.data.remaining <= 0.0 || cached.data.usage_percentage >= 100.0;
@@ -1666,7 +1674,7 @@ impl AdminService {
             let mut cache = self.balance_cache.lock();
             if !refresh
                 && let Some(cached) = cache.entries.get(&id)
-                && balance_timestamp() - cached.cached_at < BALANCE_CACHE_TTL_SECS as f64
+                && cached.is_fresh(balance_timestamp())
             {
                 tracing::debug!("凭据 #{} 余额命中缓存", id);
                 return Ok((cached.data.clone(), cached.cached_at));
