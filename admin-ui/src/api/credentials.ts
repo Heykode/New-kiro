@@ -450,8 +450,10 @@ export interface EnableOverageAllResult {
   failedIds: number[]
   failureMessages: string[]
 }
-export async function enableOverageForAllCapable(): Promise<EnableOverageAllResult> {
-  const { data } = await api.post<EnableOverageAllResult>('/credentials/overage/enable-all')
+export async function enableOverageForAllCapable(revision: string): Promise<EnableOverageAllResult> {
+  const { data } = await api.post<EnableOverageAllResult>('/credentials/overage/enable-all', null, {
+    params: { revision },
+  })
   return data
 }
 

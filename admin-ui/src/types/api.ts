@@ -4,6 +4,8 @@ export interface CredentialStateCounts {
   throttled: number
   quota: number
   quotaDisableCandidates?: number
+  overageEnableCandidates?: number
+  overageEnableRevision?: string
   dead: number
   suspended?: number
   total: number

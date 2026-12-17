@@ -81,6 +81,17 @@ fn balance_timestamp() -> f64 {
     Utc::now().timestamp_micros() as f64 / 1_000_000.0
 }
 
+fn overage_revision(ids: &[u64]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    let mut digest = Sha256::new();
+    for id in ids {
+        digest.update(id.to_be_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
 /// 将原始 metadata 与 schema 合并为客户端可直接消费的字段列表。
 ///
 /// Schema 字段保持其配置顺序，未登记的扩展字段按 key 排序追加；旧凭据缺失的字段
@@ -1169,14 +1180,18 @@ impl AdminService {
         let mut throttled_count = 0;
         let mut quota_count = 0;
         let mut quota_disable_candidates = 0;
+        let mut overage_targets = Vec::new();
         let mut dead_count = 0;
         let mut suspended_count = 0;
         for c in &credentials {
             if !c.disabled
                 && !c.balance_stale
-                && c.balance.as_ref().is_some_and(BalanceResponse::is_quota_exceeded)
+                && let Some(balance) = &c.balance
             {
-                quota_disable_candidates += 1;
+                quota_disable_candidates += usize::from(balance.is_quota_exceeded());
+                if balance.can_enable_overage() {
+                    overage_targets.push(c.id);
+                }
             }
             match credential_state(c) {
                 "healthy" => healthy_count += 1,
@@ -1191,6 +1206,8 @@ impl AdminService {
             throttled: throttled_count,
             quota: quota_count,
             quota_disable_candidates,
+            overage_enable_candidates: overage_targets.len(),
+            overage_enable_revision: overage_revision(&overage_targets),
             dead: dead_count,
             suspended: suspended_count,
             total: credentials.len(),
@@ -3935,40 +3952,34 @@ impl AdminService {
         Ok(())
     }
 
-    /// 一键开启所有"可开启超额且当前未开启"凭据的超额
-    /// 数据来源是 balance_cache（5 分钟有效）；若缓存缺失或 capable 状态未知则乐观尝试，
-    /// 由上游 setUserPreference 接口本身决定是否成功（不支持的订阅会返回 4xx 失败）。
-    pub async fn enable_overage_for_all_capable(&self) -> EnableOverageAllResult {
-        let snapshot = self.token_manager.snapshot();
-        let cache_snapshot = self.balance_cache.lock().entries.clone();
-        let now_ts = balance_timestamp();
-
-        // 选出需要操作的 ID 列表
-        let mut targets: Vec<u64> = Vec::new();
-        let mut skipped: Vec<u64> = Vec::new();
-        for entry in snapshot.entries.iter() {
-            if entry.disabled {
-                skipped.push(entry.id);
-                continue;
+    /// 可能产生额外费用：仅使用有效且明确可开、未开的余额，不通过写请求探测能力。
+    fn overage_targets(&self) -> (Vec<u64>, Vec<u64>) {
+        let accounts = self.token_manager.pool_activity_states();
+        let cache = self.balance_cache.lock();
+        let now = balance_timestamp();
+        let mut targets = Vec::new();
+        let mut skipped = Vec::new();
+        for (id, disabled, _) in accounts {
+            if !disabled
+                && cache.entries.get(&id).is_some_and(|c| {
+                    c.is_fresh(now) && c.data.can_enable_overage()
+                })
+            {
+                targets.push(id);
+            } else {
+                skipped.push(id);
             }
-            let cached = cache_snapshot
-                .get(&entry.id)
-                .filter(|c| (now_ts - c.cached_at) < BALANCE_CACHE_TTL_SECS as f64);
+        }
+        (targets, skipped)
+    }
 
-            match cached {
-                // 缓存命中：明确不可开启，跳过
-                Some(c) if c.data.overage_capable == Some(false) => {
-                    skipped.push(entry.id);
-                    continue;
-                }
-                // 缓存命中：明确已开启，跳过
-                Some(c) if c.data.overage_enabled == Some(true) => {
-                    skipped.push(entry.id);
-                    continue;
-                }
-                // 其它（缓存缺失 / 状态未知 / 明确可开启未开启）— 乐观尝试
-                _ => targets.push(entry.id),
-            }
+    pub async fn enable_overage_for_all_capable(
+        &self,
+        revision: &str,
+    ) -> Result<EnableOverageAllResult, AdminServiceError> {
+        let (targets, mut skipped) = self.overage_targets();
+        if revision != overage_revision(&targets) {
+            return Err(AdminServiceError::BalanceInvalidated);
         }
 
         let mut enabled_ids: Vec<u64> = Vec::new();
@@ -3976,6 +3987,15 @@ impl AdminService {
         let mut failure_messages: Vec<String> = Vec::new();
 
         for id in targets {
+            // 前面的请求及节流可能已使后续账号跨过重置点或被管理员禁用。
+            if !self.token_manager.credential_enabled(id)
+                || !self.balance_cache.lock().entries.get(&id).is_some_and(|c| {
+                    c.is_fresh(balance_timestamp()) && c.data.can_enable_overage()
+                })
+            {
+                skipped.push(id);
+                continue;
+            }
             match self
                 .token_manager
                 .set_user_preference_for(id, "ENABLED")
@@ -4000,12 +4020,12 @@ impl AdminService {
             self.save_balance_cache();
         }
 
-        EnableOverageAllResult {
+        Ok(EnableOverageAllResult {
             enabled_ids,
             skipped_ids: skipped,
             failed_ids,
             failure_messages,
-        }
+        })
     }
 
     /// 强制刷新指定凭据的 Token

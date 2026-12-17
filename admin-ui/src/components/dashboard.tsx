@@ -877,31 +877,16 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   // 批量操作作用于全池，不能用当前页的条数确认。旧后端没有排除已开启超额的保护。
   const quotaExceededCount = data?.stateCounts?.quotaDisableCandidates ?? 0;
 
-  // 超额统计：分别计算"已开 / 未开 / 待确定"三类，便于按钮文案与决策
-  const overageStats = (() => {
-    let enabled = 0;
-    let disabledOff = 0;
-    let unknown = 0;
-    let total = 0;
-    for (const c of data?.credentials || []) {
-      if (c.disabled) continue;
-      total += 1;
-      const b = balanceMap.get(c.id)?.data ?? (!c.balanceStale ? c.balance : undefined);
-      if (!b) {
-        // 还没拉到余额，无法判断 — 视为待定
-        unknown += 1;
-        continue;
-      }
-      // 不可开启的订阅（FREE）不参与统计
-      if (b.overageCapable === false) continue;
-      if (b.overageEnabled === true) enabled += 1;
-      else if (b.overageCapable === true) disabledOff += 1;
-      else unknown += 1;
-    }
-    return { enabled, disabledOff, unknown, total };
-  })();
-  const overageEnableableCount = overageStats.disabledOff;
-  const overageRetryableCount = overageStats.disabledOff + overageStats.unknown;
+  // 写操作按全池名单确认；状态不明的账号仅在当前页重查余额。
+  const overageRevision = data?.stateCounts?.overageEnableRevision;
+  const overageEnableableCount = overageRevision ? (data?.stateCounts?.overageEnableCandidates ?? 0) : 0;
+  const unknownOverageIds = currentCredentials.filter((c) => {
+    if (c.disabled) return false;
+    const b = balanceMap.get(c.id)?.data ?? (!c.balanceStale ? c.balance : undefined);
+    return !b || (b.overageCapable !== false && b.overageEnabled !== true &&
+      (b.overageCapable == null || b.overageEnabled == null));
+  }).map((c) => c.id);
+  const overageRetryableCount = overageEnableableCount + unknownOverageIds.length;
 
   // 当总页数变小（如删除凭据后）且当前页超出总页数时，自动修正到最后一页，
   // 避免停留在空页触发反复请求的翻页循环。
@@ -1423,27 +1408,28 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   // 一键开启超额：调用上游 setUserPreference 把所有"可开启且未开启"的凭据开启
   const [enablingOverage, setEnablingOverage] = useState(false);
   const handleEnableOverageAll = async () => {
-    if (overageEnableableCount === 0) {
+    if (!overageRevision || overageEnableableCount === 0) {
       toast.info("当前没有明确「未开启超额」的凭据");
       return;
     }
     if (
       !(await confirm({
-        title: "开启超额",
-        description: `确定要为 ${overageEnableableCount} 个凭据开启超额吗？开启后超出额度将按 overageRate 计费。`,
+        title: "全池开启超额",
+        description: `确定为全池 ${overageEnableableCount} 个可开启且未开启超额的凭据开启超额吗？包含其他页及筛选范围外的凭据，跳过余额过期或状态未知的凭据。超出额度将按 overageRate 计费。`,
         confirmText: "开启",
       }))
     )
       return;
     setEnablingOverage(true);
     try {
-      const res = await enableOverageForAllCapable();
+      const res = await enableOverageForAllCapable(overageRevision);
       for (const id of res.enabledIds ?? []) {
         queryClient.removeQueries({ queryKey: ["credential-balance", id] });
       }
       const ok = res.enabledIds?.length || 0;
       const fail = res.failedIds?.length || 0;
-      if (ok > 0 && fail === 0) toast.success(`已为 ${ok} 个凭据开启超额`);
+      if (ok > 0 && ok === overageEnableableCount) toast.success(`已为 ${ok} 个凭据开启超额`);
+      else if (ok > 0 && fail === 0) toast.warning(`已开启 ${ok} 个，状态变更跳过 ${overageEnableableCount - ok} 个`);
       else if (ok > 0 && fail > 0)
         toast.warning(
           `成功 ${ok} 个，失败 ${fail} 个：${overageFailureMessage(res.failureMessages?.[0])}`,
@@ -1453,10 +1439,10 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
           `全部失败：${overageFailureMessage(res.failureMessages?.[0])}`,
         );
       else toast.info("没有需要操作的凭据");
-      refreshPoolSummary();
     } catch (err) {
       toast.error("一键开启超额失败: " + extractErrorMessage(err));
     } finally {
+      refreshPoolSummary();
       setEnablingOverage(false);
     }
   };
@@ -1469,14 +1455,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     total: 0,
   });
   const handleRefreshOverageStatus = async () => {
-    const targets = (data?.credentials || [])
-      .filter((c) => {
-        if (c.disabled) return false;
-        const b = balanceMap.get(c.id)?.data ?? (!c.balanceStale ? c.balance : undefined);
-        if (!b) return true;
-        return b.overageCapable === undefined || b.overageCapable === null;
-      })
-      .map((c) => c.id);
+    const targets = unknownOverageIds;
     if (targets.length === 0) {
       toast.info("没有状态待确定的凭据");
       return;
@@ -2240,9 +2219,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                       }
                     }}
                     title={
-                      overageRetryableCount === 0
-                        ? `全部 ${overageStats.enabled} 个 PRO/ENTERPRISE 凭据均已开启超额`
-                        : `已开 ${overageStats.enabled} 个 / 未开 ${overageStats.disabledOff} 个 / 待确定 ${overageStats.unknown} 个`
+                      `全池可开启 ${overageEnableableCount} 个 / 当前页待确定 ${unknownOverageIds.length} 个`
                     }
                   >
                     <Zap
@@ -2255,10 +2232,10 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                     {refreshingOverage
                       ? `刷新中… ${refreshingOverageProgress.current}/${refreshingOverageProgress.total}`
                       : overageRetryableCount === 0
-                        ? `全部已开启超额（${overageStats.enabled}）`
+                        ? "暂无可批量开启超额的凭据"
                         : overageEnableableCount > 0
-                          ? `一键开启超额（${overageEnableableCount}）`
-                          : `重试拉取超额状态（${overageStats.unknown}）`}
+                          ? `全池开启超额（${overageEnableableCount}）`
+                          : `重试当前页超额状态（${unknownOverageIds.length}）`}
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
