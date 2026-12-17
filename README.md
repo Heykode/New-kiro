@@ -1,6 +1,6 @@
 # New kiro
 
-由 [Heykode/New-kiro](https://github.com/Heykode/New-kiro) 独立维护，以 [ZyphrZero/kiro.rs v0.9.11](https://github.com/ZyphrZero/kiro.rs/tree/v0.9.11) 为基线。改动、来源与验证见 [合并执行表](docs/integration-matrix.md)。私有仓库未发布 Release 前，请从源码构建，保持在线自动更新关闭。
+由 [Heykode/New-kiro](https://github.com/Heykode/New-kiro) 独立维护，以 [ZyphrZero/kiro.rs v0.9.11](https://github.com/ZyphrZero/kiro.rs/tree/v0.9.11) 为基线。查看[最新版本](https://github.com/Heykode/New-kiro/releases/latest)、[更新日志](CHANGELOG.md)和[合并执行表](docs/integration-matrix.md)。
 
 **该项目基于 [hank9999/kiro.rs](https://github.com/hank9999/kiro.rs) 进行的二次开发**
 
@@ -64,7 +64,7 @@ Telegram 讨论群组：[kiro.rs](https://t.me/+SXAjVkZDWFUyMWVl)
 - **Admin UI**：概览、凭据管理、客户端 Key、请求日志四个主视图。
 - 代理能力：全局代理、凭据级代理、代理池、健康检查、轮询分配、在用代理自动检测与不可用时自动轮换。
 - **在线更新**：下载本仓库 GitHub Release 中的二进制文件，校验后暂存，支持回退到本地备份。私有 Release 需配置有读取权限的 GitHub Token。
-- **多平台发布**：GitHub Release 构建 Windows、Linux、macOS 和 Docker Hub 多架构镜像。
+- **多平台发布**：GitHub Release 提供 Windows、Linux 和 macOS 二进制包及 SHA256 校验清单。
 
 <a id="quick-start"></a>
 ## 🚀 快速开始
@@ -1062,10 +1062,9 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - 校验 `Cargo.toml` 版本和 tag 一致。
 - 构建 Admin UI。
 - 构建多平台二进制。
-- 构建并推送 Docker Hub 多架构镜像。
-- 创建 GitHub Release。
+- 生成 `SHA256SUMS.txt`，从 `CHANGELOG.md` 提取该版本说明并创建 GitHub Release。
 
-当前仓库未配置公共镜像发布。原项目的 Docker Hub 标签不包含本仓库的本地改动。
+Docker Hub 推送默认关闭。仅当维护者配置好 Docker Hub 发布凭据并将仓库变量 `PUBLISH_DOCKERHUB` 设为 `true` 时，发布流程才会推送多架构镜像。原项目的 Docker Hub 标签不包含本仓库的改动。只读容器应通过替换镜像升级，保持容器内自动更新关闭。
 
 容器内在线更新会下载对应平台二进制并替换当前可执行文件；替换后进程退出，由 Docker `restart: unless-stopped` 拉起新进程。回退依赖本地 `<exe>.backup`。
 

@@ -238,6 +238,7 @@ jobs:
 
   build-images:
     name: Build and push Docker Hub images
+    if: vars.PUBLISH_DOCKERHUB == 'true'
     needs:
       - prepare
       - build-artifacts
@@ -335,6 +336,11 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      needs.build-artifacts.result == 'success' &&
+      (needs.publish-image-manifest.result == 'success' ||
+       (vars.PUBLISH_DOCKERHUB != 'true' && needs.publish-image-manifest.result == 'skipped'))
     needs:
       - prepare
       - build-artifacts
@@ -353,6 +359,8 @@ jobs:
 
       - name: Write release notes
         shell: bash
+        env:
+          IMAGE_PUBLISHED: ${{ needs.publish-image-manifest.result == 'success' }}
         run: |
           set -euo pipefail
           VERSION="${{ needs.prepare.outputs.version }}"
@@ -371,18 +379,11 @@ jobs:
             ' CHANGELOG.md > RELEASE_NOTES.md
           fi
 
-          if [ ! -s RELEASE_NOTES.md ]; then
-            cat > RELEASE_NOTES.md <<EOF
-          Docker image:
-
-          \`\`\`text
-          ${IMAGE}:${VERSION}
-          ${IMAGE}:latest
-          \`\`\`
-
-          Release assets include \`SHA256SUMS.txt\` for checksum verification.
-          EOF
-          else
+          if ! grep -q '[^[:space:]]' RELEASE_NOTES.md; then
+            echo "::error::Missing release notes for ${VERSION} in CHANGELOG.md"
+            exit 1
+          fi
+          if [ "$IMAGE_PUBLISHED" = "true" ]; then
             {
               echo
               echo "---"
@@ -393,8 +394,6 @@ jobs:
               echo "${IMAGE}:${VERSION}"
               echo "${IMAGE}:latest"
               echo '```'
-              echo
-              echo "Release assets include \`SHA256SUMS.txt\` for checksum verification."
             } >> RELEASE_NOTES.md
           fi
 
@@ -420,6 +419,6 @@ jobs:
           gh release create "${{ needs.prepare.outputs.tag }}" release-assets/* \
             --repo "${{ github.repository }}" \
             --target "${{ needs.prepare.outputs.target }}" \
-            --title "Kiro.rs ${{ needs.prepare.outputs.version }}" \
+            --title "New kiro v${{ needs.prepare.outputs.version }}" \
             --notes-file RELEASE_NOTES.md \
             "${PRERELEASE_ARGS[@]}"
