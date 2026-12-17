@@ -253,6 +253,7 @@ fn import_error_category(error: &AdminServiceError) -> &'static str {
         AdminServiceError::InvalidCredential(_) => "凭据或配置无效",
         AdminServiceError::UpstreamError(_) => "上游请求失败",
         AdminServiceError::InvalidBalance { .. } => "余额数据无效",
+        AdminServiceError::BuilderBalanceProfileRejected => "余额查询参数被拒绝",
         AdminServiceError::RateLimited { .. } => "请求受限",
         AdminServiceError::NotFound { .. } => "账号已移除",
         AdminServiceError::InternalError(_) => "服务端处理失败",
@@ -1697,47 +1698,19 @@ impl AdminService {
             })?;
 
         let now = Utc::now().timestamp() as f64;
-        let (current_usage, usage_limit) = usage
-            .credit_totals_at(now)
+        let balance = BalanceResponse::from_usage(id, &usage, now)
             .ok_or(AdminServiceError::InvalidBalance { id })?;
-        // 允许 remaining 显示为负值：开启超额后实际使用可能超过限额，
-        // 直接保留差值便于在 UI 中体现"已欠多少"。
-        let remaining = usage_limit - current_usage;
         if let Some(store) = self.cost_store() {
             store.observe_balance(id, serde_json::json!({
-                "usedCredits": current_usage,
-                "totalCredits": usage_limit,
-                "remainingCredits": remaining,
-                "nextResetAt": usage.next_reset_at(),
-                "overageEnabled": usage.overage_enabled(),
+                "usedCredits": balance.current_usage,
+                "totalCredits": balance.usage_limit,
+                "remainingCredits": balance.remaining,
+                "nextResetAt": balance.next_reset_at,
+                "overageEnabled": balance.overage_enabled,
                 "buckets": usage.cost_balance_buckets(now),
             }));
         }
-        // usage_percentage 同理保留真实值，超额时 > 100%。
-        let usage_percentage = if usage_limit > 0.0 {
-            current_usage / usage_limit * 100.0
-        } else {
-            0.0
-        };
-
-        Ok((
-            BalanceResponse {
-                id,
-                subscription_title: usage.subscription_title().map(|s| s.to_string()),
-                current_usage,
-                usage_limit,
-                remaining,
-                usage_percentage,
-                next_reset_at: usage.next_reset_at(),
-                overage_enabled: usage.overage_enabled(),
-                overage_capable: usage.overage_capable(),
-                overage_capability_raw: usage
-                    .subscription_info
-                    .as_ref()
-                    .and_then(|s| s.overage_capability.clone()),
-            },
-            usage.credit_expiry_at(now),
-        ))
+        Ok((balance, usage.credit_expiry_at(now)))
     }
 
     /// 获取指定凭据当前可用的模型列表（实时查询上游，成功后更新共享模型缓存）
@@ -4537,6 +4510,9 @@ impl AdminService {
 
     /// 分类余额查询错误（可能涉及上游 API 调用）
     fn classify_balance_error(&self, e: anyhow::Error, id: u64) -> AdminServiceError {
+        if e.is::<crate::kiro::token_manager::BuilderBalanceProfileRejected>() {
+            return AdminServiceError::BuilderBalanceProfileRejected;
+        }
         if let Some(error) = classify_rate_limit(&e) {
             return error;
         }
@@ -6355,6 +6331,18 @@ mod tests {
         assert_eq!(metrics.available_rpm, 0);
         assert!(metrics.estimated_remaining_hours.is_none());
         assert!(catalog.iter().all(|r| r.models.is_none() && r.age_secs.is_none()));
+    }
+
+    #[tokio::test]
+    async fn rejected_builder_balance_is_not_a_relogin_instruction() {
+        let error = anyhow::Error::new(crate::kiro::token_manager::BuilderBalanceProfileRejected)
+            .context("Invalid profileArn: private details");
+        let classified = paged_credentials_service().classify_balance_error(error, 1);
+        assert_eq!(classified.status_code(), axum::http::StatusCode::BAD_GATEWAY);
+        let response = classified.into_response();
+        assert_eq!(response.error.error_type, "balance_profile_rejected");
+        assert!(!response.error.message.contains("重新登录"));
+        assert!(!response.error.message.contains("private"));
     }
 
     #[test]
