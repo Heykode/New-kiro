@@ -1,6 +1,6 @@
-# kiro-rs · Heykode 自维护版
+# New kiro
 
-以 [ZyphrZero/kiro.rs v0.9.11](https://github.com/ZyphrZero/kiro.rs/tree/v0.9.11) 为基线。改动、来源与验证见 [合并执行表](docs/integration-matrix.md)。私有仓库未发布 Release 前，请从源码构建，保持在线自动更新关闭。
+由 [Heykode/New-kiro](https://github.com/Heykode/New-kiro) 独立维护，以 [ZyphrZero/kiro.rs v0.9.11](https://github.com/ZyphrZero/kiro.rs/tree/v0.9.11) 为基线。改动、来源与验证见 [合并执行表](docs/integration-matrix.md)。私有仓库未发布 Release 前，请从源码构建，保持在线自动更新关闭。
 
 **该项目基于 [hank9999/kiro.rs](https://github.com/hank9999/kiro.rs) 进行的二次开发**
 
@@ -129,7 +129,7 @@ KIRO_RS_IMAGE=kiro-rs-self:local docker compose build
 
 ### 下载二进制
 
-[自维护 Release](https://github.com/Heykode/kiro-rs/releases) 仅在发布后提供以下平台产物：
+[自维护 Release](https://github.com/Heykode/New-kiro/releases) 仅在发布后提供以下平台产物：
 
 - Windows x64
 - Linux x64 / arm64

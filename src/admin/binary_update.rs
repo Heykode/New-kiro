@@ -24,7 +24,7 @@ use crate::http_client::ProxyConfig;
 const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
 
 /// GitHub Releases 仓库 owner/repo。
-pub(super) const GITHUB_REPO: &str = "Heykode/kiro-rs";
+pub(super) const GITHUB_REPO: &str = "Heykode/New-kiro";
 
 /// release 包内（解压后）二进制文件名。Linux/macOS 是 `kiro-rs`，
 /// Windows 是 `kiro-rs.exe`。
