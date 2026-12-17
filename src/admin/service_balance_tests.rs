@@ -214,3 +214,39 @@ async fn invalidated_background_balance_cannot_overwrite_a_new_observation() {
     scheduled.await;
     assert_eq!(service.get_balance(1).await.unwrap().current_usage, 70.0);
 }
+
+#[tokio::test]
+async fn restart_preserves_fresh_balance_but_never_reuses_the_previous_cycle() {
+    let path = Some(std::env::temp_dir().join(format!("kiro-restart-{}.json", Uuid::new_v4())));
+    let mut before = fixture(Box::new(|id| Box::pin(async move { row(id, 100.0) })));
+    before.cache_path = path.clone();
+    before.get_balance(1).await.unwrap();
+    let now = balance_timestamp();
+    for (reset, expiry, stale) in [
+        (now + 120.0, None, false),
+        (now - 10.0, None, true),
+        (now + 120.0, Some(now - 10.0), true),
+    ] {
+        {
+            let mut cache = before.balance_cache.lock();
+            let sample = cache.entries.get_mut(&1).unwrap();
+            sample.cached_at = now - 30.0;
+            sample.data.next_reset_at = Some(reset);
+            sample.valid_until = expiry;
+        }
+        before.save_balance_cache();
+        let after = fixture(Box::new(|id| Box::pin(async move { row(id, 0.0) })));
+        after.balance_cache.lock().entries = AdminService::load_balance_cache_from(&path);
+        std::fs::remove_file(path.as_ref().unwrap()).unwrap();
+        let list = after.get_all_credentials();
+        let cached = &list.credentials[0];
+        assert_eq!(cached.balance.as_ref().unwrap().current_usage, 100.0);
+        assert_eq!(cached.balance_stale, stale);
+        assert_eq!(list.state_counts.unwrap().quota, usize::from(!stale));
+        if stale {
+            assert!(after.disable_quota_exceeded().disabled_ids.is_empty());
+        }
+        let balance = after.get_balance(1).await.unwrap();
+        assert_eq!(balance.current_usage, if stale { 0.0 } else { 100.0 });
+    }
+}
