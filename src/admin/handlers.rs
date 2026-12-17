@@ -325,9 +325,30 @@ pub async fn set_credential_overage(
 
 /// POST /api/admin/credentials/overage/enable-all
 /// 一键开启所有"可开启超额且当前未开启"凭据的超额（基于 balance_cache 判断）
-pub async fn enable_overage_all(State(state): State<AdminState>) -> impl IntoResponse {
-    let result = state.service.enable_overage_for_all_capable().await;
-    Json(result).into_response()
+pub async fn enable_overage_all(
+    State(state): State<AdminState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(revision) = params.get("revision") else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(super::types::AdminErrorResponse::invalid_request(
+                "缺少全池账号确认版本，请刷新列表后重新确认",
+            )),
+        )
+            .into_response();
+    };
+    match state.service.enable_overage_for_all_capable(revision).await {
+        Ok(result) => Json(result).into_response(),
+        Err(super::error::AdminServiceError::BalanceInvalidated) => (
+            StatusCode::CONFLICT,
+            Json(super::types::AdminErrorResponse::invalid_request(
+                "可开启超额的账号已变更，请刷新列表后重新确认",
+            )),
+        )
+            .into_response(),
+        Err(e) => e.into_http_response(),
+    }
 }
 
 /// POST /api/admin/credentials

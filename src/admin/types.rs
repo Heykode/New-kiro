@@ -49,6 +49,9 @@ pub struct CredentialStateCounts {
     pub quota: usize,
     /// 全池可批量禁用的凭据数，独立于状态分组（含冷却中，不含已禁用）。
     pub quota_disable_candidates: usize,
+    /// 批量开启超额的全池候选数和名单版本，避免确认后换成另一批账号。
+    pub overage_enable_candidates: usize,
+    pub overage_enable_revision: String,
     pub dead: usize,
     pub suspended: usize,
     pub total: usize,
@@ -577,6 +580,10 @@ pub struct BalanceResponse {
 }
 
 impl BalanceResponse {
+    pub(crate) fn can_enable_overage(&self) -> bool {
+        self.overage_capable == Some(true) && self.overage_enabled == Some(false)
+    }
+
     /// 仅用于新鲜余额的管理端判定。已启用超额时，基础额度用完不代表上游拒绝请求。
     pub(crate) fn is_quota_exceeded(&self) -> bool {
         self.overage_enabled != Some(true)

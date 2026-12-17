@@ -2705,6 +2705,10 @@ impl MultiTokenManager {
             .unwrap_or(0)
     }
 
+    pub(crate) fn credential_enabled(&self, id: u64) -> bool {
+        self.entries.lock().iter().any(|e| e.id == id && !e.disabled)
+    }
+
     /// 所有凭据当前进行中的请求数（Admin 活跃度轮询用）。
     pub fn pool_activity_states(&self) -> Vec<(u64, bool, bool)> {
         let now = Instant::now();

@@ -137,6 +137,101 @@ async fn bulk_disable_excludes_only_confirmed_overage_among_exhausted_plans() {
     );
 }
 
+#[tokio::test]
+async fn paid_overage_preview_ignores_pagination_and_rejects_changed_membership() {
+    use crate::admin::middleware::AdminState;
+    use axum::{
+        extract::{Query, State},
+        http::StatusCode,
+        response::IntoResponse,
+    };
+
+    let accounts = (1..=10)
+        .map(|id| KiroCredentials {
+            id: Some(id),
+            ..Default::default()
+        })
+        .collect();
+    let manager = MultiTokenManager::new(Config::default(), accounts, None, None, false).unwrap();
+    let mut service = AdminService::new(Arc::new(manager), Vec::new());
+    service.test_balance_fetcher = Some(Box::new(|id| {
+        Box::pin(async move {
+            let (mut balance, _) = row(id, 50.0)?;
+            balance.overage_capable = (id != 3).then_some(id != 4);
+            balance.overage_enabled = (id != 5).then_some(id == 6);
+            let expired = balance_timestamp() - 1.0;
+            balance.next_reset_at = (id == 7).then_some(expired);
+            Ok((balance, (id == 8).then_some(expired)))
+        })
+    }));
+    for id in 1..=9 {
+        service.get_balance(id).await.unwrap();
+    }
+    service.token_manager.set_disabled(9, true).unwrap();
+    let page = service.get_credentials_paged(&CredentialsQuery {
+        page_size: Some(1),
+        ..Default::default()
+    });
+    assert_eq!(page.credentials.len(), 1);
+    let counts = serde_json::to_value(page.state_counts.unwrap()).unwrap();
+    assert_eq!(counts["overageEnableCandidates"], 2);
+    let revision = counts["overageEnableRevision"].as_str().unwrap();
+    let (mut targets, _) = service.overage_targets();
+    targets.sort_unstable();
+    assert_eq!(targets, [1, 2]);
+
+    // 同为两条，但 1 号已禁用，9 号恢复；不可用新名单代替管理员确认过的名单。
+    service.token_manager.set_disabled(1, true).unwrap();
+    service.token_manager.set_disabled(9, false).unwrap();
+    let (mut changed, _) = service.overage_targets();
+    changed.sort_unstable();
+    assert_eq!(changed, [2, 9]);
+    let state = AdminState::new(
+        "fixture-admin",
+        service,
+        Arc::new(crate::admin::client_keys::ClientKeyManager::new()),
+        Arc::new(crate::admin::usage_stats::UsageAggregator::new()),
+        Arc::new(crate::admin::trace_db::TraceStore::open_in_memory().unwrap()),
+        Arc::new(crate::admin::groups::GroupManager::new()),
+    );
+    let uri = "/api/admin/credentials/overage/enable-all"
+        .parse()
+        .unwrap();
+    let response = crate::admin::handlers::enable_overage_all(
+        State(state.clone()),
+        Query::try_from_uri(&uri).unwrap(),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let uri = format!("/api/admin/credentials/overage/enable-all?revision={revision}")
+        .parse()
+        .unwrap();
+    let response = crate::admin::handlers::enable_overage_all(
+        State(state),
+        Query::try_from_uri(&uri).unwrap(),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn unknown_overage_is_skipped_with_confirmed_empty_preview() {
+    let service = fixture(Box::new(|id| Box::pin(async move { row(id, 50.0) })));
+    service.get_balance(1).await.unwrap();
+    let preview = service.get_all_credentials().state_counts.unwrap();
+    assert_eq!(preview.overage_enable_candidates, 0);
+    let result = service
+        .enable_overage_for_all_capable(&preview.overage_enable_revision)
+        .await
+        .unwrap();
+    assert_eq!(result.skipped_ids, [1]);
+    assert!(result.enabled_ids.is_empty());
+    assert!(result.failed_ids.is_empty());
+}
+
 fn delayed_first() -> (AdminService, Arc<Notify>, Arc<AtomicUsize>) {
     let release = Arc::new(Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));

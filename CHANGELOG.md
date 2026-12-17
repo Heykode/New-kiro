@@ -7,6 +7,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 - 适配 Builder ID 的额度查询（参考 [OpenCodex #5937](https://github.com/lidge-jun/opencodex/pull/5937)）。使用 `kiro` 域名且账号来源明确、没有专属 Profile 时，直接用服务 Profile 查询，不再先请求企业 Profile 列表。缺少额度明细时显示查询失败，不将其当作零用量。
+- 修正一键开启超额的确认范围：全池统计与目标名单一致，仅处理余额新鲜、订阅明确支持且尚未开启的账号；提交时校验名单未变化，并在每个上游写请求前再次检查账号状态。直接调用 `POST /api/admin/credentials/overage/enable-all` 的客户端需将凭据列表返回的 `stateCounts.overageEnableRevision` 作为 `revision` 查询参数传入，缺少时返回 400，名单变更时返回 409。
 
 ## [0.10.0] - 2026-12-17
 
