@@ -24,7 +24,7 @@ function parseRow(input: unknown, kam: boolean, skipErrors: boolean, existing: C
   if (!object(input)) return { note: '应为账号对象' }
   if (input.credentials != null && (!kam || !object(input.credentials))) return { note: '请检查嵌套格式或选择 KAM' }
   const c = object(input.credentials) ? input.credentials : input
-  const error = input.status === 'error' || input.disabled === true
+  const error = input.status === 'error' || input.disabled === true || c.status === 'error' || c.disabled === true
   if (error && skipErrors) return { status: 'skipped', note: '来源标记异常或停用' }
   const raw = text(c.authMethod)
   const key = text(c.kiroApiKey)

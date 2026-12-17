@@ -220,16 +220,16 @@ pub async fn get_credential_balance(
     State(state): State<AdminState>,
     Path(id): Path<u64>,
 ) -> impl IntoResponse {
-    match state.service.get_balance(id).await {
-        Ok(response) => {
+    match state.service.get_balance_observation(id).await {
+        Ok((balance, observed_at)) => {
             #[derive(serde::Serialize)]
-            #[serde(rename_all="camelCase")]
+            #[serde(rename_all = "camelCase")]
             struct Observation {
                 #[serde(flatten)]
                 balance: super::types::BalanceResponse,
-                observed_at: Option<f64>,
+                observed_at: f64,
             }
-            Json(Observation { balance: response, observed_at: state.service.balance_observation(id) }).into_response()
+            Json(Observation { balance, observed_at }).into_response()
         },
         Err(e) => e.into_http_response(),
     }

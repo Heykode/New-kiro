@@ -1606,13 +1606,16 @@ impl AdminService {
             .map_err(|e| self.classify_error(e, id.unwrap_or(0)))
     }
 
-    /// 余额接口保留服务端实际采集时刻，缓存命中不能刷新采集时间。
-    pub(super) fn balance_observation(&self, id: u64) -> Option<f64> {
-        self.balance_cache.lock().get(&id).map(|c| c.cached_at)
-    }
-
     /// 获取凭据余额（带缓存）
     pub async fn get_balance(&self, id: u64) -> Result<BalanceResponse, AdminServiceError> {
+        self.get_balance_observation(id).await.map(|(data, _)| data)
+    }
+
+    /// 余额和采集时刻必须来自同一次读取，避免并发刷新把旧结果标成新数据。
+    pub(super) async fn get_balance_observation(
+        &self,
+        id: u64,
+    ) -> Result<(BalanceResponse, f64), AdminServiceError> {
         // 先查缓存
         {
             let cache = self.balance_cache.lock();
@@ -1620,7 +1623,7 @@ impl AdminService {
                 let now = Utc::now().timestamp() as f64;
                 if (now - cached.cached_at) < BALANCE_CACHE_TTL_SECS as f64 {
                     tracing::debug!("凭据 #{} 余额命中缓存", id);
-                    return Ok(cached.data.clone());
+                    return Ok((cached.data.clone(), cached.cached_at));
                 }
             }
         }
@@ -1631,8 +1634,8 @@ impl AdminService {
         let post_episode = self.current_quota_exceeded_episode(id);
 
         // 更新缓存：若查询前后凭据始终处于同一 QuotaExceeded 周期且未跨过重置点，保留/标记禁用后确认快照
+        let now_ts = Utc::now().timestamp() as f64;
         {
-            let now_ts = Utc::now().timestamp() as f64;
             let mut cache = self.balance_cache.lock();
             let previous = cache.get(&id);
             let same_episode = pre_episode
@@ -1672,7 +1675,7 @@ impl AdminService {
         }
         self.save_balance_cache();
 
-        Ok(balance)
+        Ok((balance, now_ts))
     }
 
     fn current_quota_exceeded_episode(&self, id: u64) -> Option<String> {
@@ -3876,6 +3879,7 @@ impl AdminService {
                     AdminServiceError::NotFound { id }
                 } else if msg.contains("只能为已禁用")
                     || msg.contains("refreshToken 重复")
+                    || msg.contains("refreshToken 与其他凭据重复")
                     || msg.contains("已被截断")
                     || msg.contains("refreshToken 为空")
                     || msg.contains("缺少 refreshToken")
@@ -3884,7 +3888,9 @@ impl AdminService {
                 } else {
                     AdminServiceError::InternalError(msg)
                 }
-            })
+            })?;
+        self.invalidate_balance_cache(id);
+        Ok(())
     }
 
     /// 一键开启所有"可开启超额且当前未开启"凭据的超额
@@ -4832,7 +4838,7 @@ impl AdminService {
                         )
                     })?;
                     self.check_relogin_identity(target_id, &token.access_token, token.profile_arn.as_deref())?;
-                    self.do_relogin_update(target_id, refresh_token)
+                    self.do_relogin_update(target_id, refresh_token).await
                         .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
                     tracing::info!("Social 重新登录成功，凭据 #{} Token 已更新", target_id);
                     return Ok(PollIdcLoginResponse::Success {
@@ -5351,15 +5357,11 @@ impl AdminService {
         Ok(())
     }
 
-    /// 内部：重新登录完成后更新已有凭据的 Token（禁用→更新→重置→启用）
-    fn do_relogin_update(&self, target_id: u64, refresh_token: String) -> anyhow::Result<()> {
-        // 先禁用（update_refresh_token 要求凭据处于禁用状态）
-        self.token_manager.set_disabled(target_id, true)?;
-        // 更新 refreshToken（同时清空 accessToken 和 expiresAt，系统会在下次使用时自动刷新）
+    /// 登录回调的校验和持久化全部成功后才更新账号状态并作废余额。
+    async fn do_relogin_update(&self, target_id: u64, refresh_token: String) -> anyhow::Result<()> {
         self.token_manager
-            .update_refresh_token(target_id, refresh_token, None, None)?;
-        // 重置失败计数并重新启用
-        self.token_manager.reset_and_enable(target_id)?;
+            .replace_social_relogin_credentials(target_id, refresh_token)
+            .await?;
         self.invalidate_balance_cache(target_id);
         Ok(())
     }
@@ -5483,6 +5485,42 @@ fn classify_rate_limit(error: &anyhow::Error) -> Option<AdminServiceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_portal_relogin_preserves_original_account() {
+        let credential = |id| KiroCredentials {
+            id: Some(id),
+            refresh_token: Some(format!("synthetic-{id}-").repeat(12)),
+            groups: vec!["team-a".into()],
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(
+                Config::default(),
+                vec![credential(1), credential(2)],
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let service = AdminService::new(manager.clone(), Vec::new());
+        for invalid in ["short".into(), credential(2).refresh_token.unwrap()] {
+            assert!(service.do_relogin_update(1, invalid).await.is_err());
+            let original = manager.clone_credential(1).unwrap();
+            assert!(!original.disabled);
+            assert_eq!(original.refresh_token, credential(1).refresh_token);
+        }
+        manager.set_disabled(1, true).unwrap();
+        service
+            .do_relogin_update(1, "replacement".repeat(12))
+            .await
+            .unwrap();
+        let updated = manager.clone_credential(1).unwrap();
+        assert!(!updated.disabled);
+        assert_eq!(updated.groups, ["team-a"]);
+        assert_eq!(updated.refresh_token, Some("replacement".repeat(12)));
+    }
 
     #[test]
     fn quota_recovery_probe_waits_for_upstream_reset_time() {

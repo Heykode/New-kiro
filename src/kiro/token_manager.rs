@@ -1109,7 +1109,10 @@ pub(crate) async fn set_user_preference(
 // 多凭据 Token 管理器
 // ============================================================================
 
+type CredentialSelection = (u64, KiroCredentials, Option<Arc<InFlightGuard>>);
+
 /// 单个凭据条目的状态
+#[derive(Clone)]
 struct CredentialEntry {
     /// 凭据唯一 ID
     id: u64,
@@ -1161,6 +1164,12 @@ struct CredentialEntry {
 }
 
 impl CredentialEntry {
+    /// 在持有 entries 锁时完成选择和占位，避免检查后再读取已经改变的账号。
+    fn select(&self, claim_slot: bool) -> CredentialSelection {
+        let guard = claim_slot.then(|| Arc::new(InFlightGuard::new(Arc::clone(&self.in_flight))));
+        (self.id, self.credentials.clone(), guard)
+    }
+
     fn ensure_not_pending(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.disabled_reason != Some(DisabledReason::PendingVerification), "账号仍在待验证状态，无法修改或启用");
         Ok(())
@@ -2622,10 +2631,8 @@ impl MultiTokenManager {
             .collect()
     }
 
-    /// 为指定凭据占用一个并发名额并返回在途请求守卫。
-    ///
-    /// 在 `entries` 锁内重新检查并发上限：选号检查与占用之间名额可能已被其它请求占走，
-    /// 此时返回 `None`。所有占用都在这把锁内完成，检查与计数不会被并发穿透。
+    /// 测试时模拟指定账号已有请求在途。
+    #[cfg(test)]
     fn acquire_in_flight_guard(&self, id: u64) -> Option<InFlightGuard> {
         let entries = self.entries.lock();
         let entry = entries.iter().find(|e| e.id == id)?;
@@ -2661,7 +2668,7 @@ impl MultiTokenManager {
         group: Option<&str>,
         update_state: bool,
         claim_in_flight: bool,
-    ) -> Option<(u64, KiroCredentials, Option<Arc<InFlightGuard>>)> {
+    ) -> Option<CredentialSelection> {
         let mut entries = self.entries.lock();
         let now = Instant::now();
 
@@ -2672,66 +2679,55 @@ impl MultiTokenManager {
                 // 1. 先按在途并发避让，只在并发最少的候选集中选号
                 // 2. 在候选集中按凭据负载因子 (load_factor) 执行平滑加权轮询
                 // 3. 平局时优先选择已确认支持该模型的凭据与高优先级凭据
-                let mut candidates: Vec<(usize, CachedModelSupport)> = entries
+                // 已完成的请求释放名额不需要 entries 锁。对每个候选只采样一次，
+                // 防止求最小值和筛选之间计数下降，导致所有候选被误删。
+                let mut candidates: Vec<_> = entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, e)| self.entry_selectable(e, model, group, now, claim_in_flight))
-                    .map(|(idx, e)| (idx, self.cached_model_support(e.id, model)))
+                    .filter_map(|(idx, e)| {
+                        if !self.entry_available_for_request(e, model, group, now) {
+                            return None;
+                        }
+                        let active = e.in_flight.load(Ordering::Relaxed);
+                        let limit = self.effective_max_concurrency(&e.credentials);
+                        if claim_in_flight && limit.is_some_and(|max| active >= max) {
+                            return None;
+                        }
+                        Some((idx, self.cached_model_support(e.id, model), active, limit))
+                    })
                     .collect();
 
-                if candidates.is_empty() {
-                    return None;
-                }
-
-                // 并发避让优先：只在负载最轻的候选中选号。设了并发上限时按占用比例
-                // （进行中 / 上限）比较，避免上限小的账号先被占满；不限制的凭据按候选里
-                // 最大的上限计容量。没有任何上限时容量都为 1，等同于比较进行中请求数（原行为）。
-                {
-                    let unlimited_capacity = candidates
-                        .iter()
-                        .filter_map(|(idx, _)| {
-                            self.effective_max_concurrency(&entries[*idx].credentials)
-                        })
-                        .max()
-                        .unwrap_or(1);
-                    let load = |idx: usize| -> (u64, u64) {
-                        let entry = &entries[idx];
-                        let capacity = self
-                            .effective_max_concurrency(&entry.credentials)
-                            .unwrap_or(unlimited_capacity);
-                        (
-                            u64::from(entry.in_flight.load(Ordering::Relaxed)),
-                            u64::from(capacity.max(1)),
-                        )
-                    };
-                    // a.0 / a.1 与 b.0 / b.1 交叉相乘比较，避免浮点误差
-                    let min_load = candidates
-                        .iter()
-                        .map(|(idx, _)| load(*idx))
-                        .min_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)))
-                        .unwrap();
-                    candidates.retain(|(idx, _)| {
-                        let current = load(*idx);
-                        current.0 * min_load.1 == min_load.0 * current.1
-                    });
-                }
+                // 无上限的账号沿用候选中的最大容量；全部不限时按请求数量比较。
+                let unlimited_capacity = candidates.iter().filter_map(|c| c.3).max().unwrap_or(1);
+                let load = |active: u32, limit: Option<u32>| {
+                    (
+                        u64::from(active),
+                        u64::from(limit.unwrap_or(unlimited_capacity).max(1)),
+                    )
+                };
+                let min_load = candidates
+                    .iter()
+                    .map(|c| load(c.2, c.3))
+                    .min_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)))?;
+                candidates.retain(|c| {
+                    let current = load(c.2, c.3);
+                    current.0 * min_load.1 == min_load.0 * current.1
+                });
 
                 let total_weight: i64 = candidates
                     .iter()
-                    .map(|(idx, _)| {
-                        entries[*idx].credentials.effective_load_factor() as i64
-                    })
+                    .map(|(idx, ..)| entries[*idx].credentials.effective_load_factor() as i64)
                     .sum();
 
                 // SWRR 步进：每个候选的 current_weight += effective_load_factor
                 if update_state {
-                    for (idx, _) in &candidates {
+                    for (idx, ..) in &candidates {
                         let weight = entries[*idx].credentials.effective_load_factor() as i64;
                         entries[*idx].current_weight += weight;
                     }
                 }
 
-                let best_candidate = candidates.iter().max_by_key(|(idx, support)| {
+                let best_candidate = candidates.iter().max_by_key(|(idx, support, ..)| {
                     let e = &entries[*idx];
                     let weight = e.credentials.effective_load_factor() as i64;
                     let current_weight = if update_state {
@@ -2748,14 +2744,11 @@ impl MultiTokenManager {
                     )
                 });
 
-                let &(best_idx, _) = best_candidate?;
+                let &(best_idx, ..) = best_candidate?;
                 if update_state {
                     entries[best_idx].current_weight -= total_weight;
                 }
-                let best_id = entries[best_idx].id;
-                let best_creds = entries[best_idx].credentials.clone();
-                let guard = claim_in_flight.then(|| Arc::new(InFlightGuard::new(Arc::clone(&entries[best_idx].in_flight))));
-                Some((best_id, best_creds, guard))
+                Some(entries[best_idx].select(claim_in_flight))
             }
             _ => {
                 // priority 模式（默认）：严格按 (priority_key, id) 升序固定顺序选择。
@@ -2763,7 +2756,7 @@ impl MultiTokenManager {
                     .iter()
                     .filter(|e| self.entry_selectable(e, model, group, now, claim_in_flight))
                     .min_by_key(|e| (priority_key(e.credentials.priority, invert), e.id))
-                    .map(|entry| (entry.id, entry.credentials.clone(), claim_in_flight.then(|| Arc::new(InFlightGuard::new(Arc::clone(&entry.in_flight))))))
+                    .map(|entry| entry.select(claim_in_flight))
             }
         }
     }
@@ -2879,7 +2872,7 @@ impl MultiTokenManager {
         model: Option<&str>,
         group: Option<&str>,
         claim_slot: bool,
-    ) -> (Option<(u64, KiroCredentials)>, RouteDecision) {
+    ) -> (Option<CredentialSelection>, RouteDecision) {
         let Some(session) = session else {
             return (None, RouteDecision::none());
         };
@@ -2901,7 +2894,7 @@ impl MultiTokenManager {
             .iter()
             .find(|e| e.id == bound_id)
             .filter(|e| self.entry_selectable(e, model, group, now, claim_slot))
-            .map(|e| (e.id, e.credentials.clone()));
+            .map(|e| e.select(claim_slot));
         let outcome = if pick.is_some() {
             StickyOutcome::Hit
         } else {
@@ -2948,23 +2941,9 @@ impl MultiTokenManager {
                 // 会话粘性优先：绑定凭据仍可用就沿用，保住上游按账号隔离的 prompt cache。
                 // 粘性未命中时两种模式都按当前请求重新选择。priority 模式不能复用 current_id，
                 // 否则高优先级凭据从 RPM/冷却恢复后无法在下一次请求立即回切。
-                let (sticky_pick, mut route) =
+                let (sticky_pick, route) =
                     self.sticky_candidate(session, model, group, update_current);
-                let sticky_claimed = match sticky_pick {
-                    Some((id, credentials)) if update_current => {
-                        match self.acquire_in_flight_guard(id) {
-                            Some(guard) => Some((id, credentials, Some(Arc::new(guard)))),
-                            None => {
-                                // 检查后、占用前并发名额被其它请求占满：按「绑定不可用」重新选号
-                                route.sticky_outcome = StickyOutcome::MissUnavailable;
-                                None
-                            }
-                        }
-                    }
-                    Some((id, credentials)) => Some((id, credentials, None)),
-                    None => None,
-                };
-                let mut best = sticky_claimed.or_else(|| {
+                let mut best = sticky_pick.or_else(|| {
                     self.select_next_credential_impl(model, group, update_current, update_current)
                 });
 
@@ -3293,7 +3272,6 @@ impl MultiTokenManager {
         // 加锁规则：任何地方获取 persist_lock，都必须先拿 persist_lock、再拿 entries.lock
         // （中间可以夹其它锁，如 `apply_proxy_rotation` 的 proxy 锁），且不得在持有
         // entries.lock 时去拿 persist_lock，否则会与其它获取点互相等待而死锁。
-        // 目前的获取点：这里、`set_max_concurrency`、`apply_proxy_rotation`。
         let _write_guard = self.persist_lock.lock();
         self.persist_credentials_holding_lock()
     }
@@ -4342,33 +4320,59 @@ impl MultiTokenManager {
         }
     }
 
+    /// 管理员对同一账号的登录、停用和重置必须按写盘顺序生效。
+    /// 只在副本上准备变更；保存期间释放 entries，成功后仅重放本次修改的字段。
+    /// `apply` 只能修改条目本身，不能产生额外副作用。
+    fn commit_admin_edit(
+        &self,
+        id: u64,
+        validate: impl FnOnce(&[CredentialEntry], usize) -> anyhow::Result<()>,
+        apply: impl Fn(&mut CredentialEntry),
+    ) -> anyhow::Result<()> {
+        let _write = self.persist_lock.lock();
+        let mut entries = self.entries.lock();
+        let idx = entries
+            .iter()
+            .position(|entry| entry.id == id)
+            .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+        entries[idx].ensure_not_pending()?;
+        validate(&entries, idx)?;
+        if self.credentials_path.is_none() {
+            apply(&mut entries[idx]);
+            return Ok(());
+        }
+        let mut candidate = entries[idx].clone();
+        apply(&mut candidate);
+        let snapshot: Vec<_> = entries
+            .iter()
+            .map(|entry| (if entry.id == id { &candidate } else { entry }).credentials_snapshot())
+            .collect();
+        drop(entries);
+        self.persist_credentials_snapshot(&snapshot)?;
+        // 增删也由 persist_lock 串行化，索引在发布前不会变化。
+        apply(&mut self.entries.lock()[idx]);
+        Ok(())
+    }
+
     /// 设置凭据禁用状态（Admin API）
     pub fn set_disabled(&self, id: u64, disabled: bool) -> anyhow::Result<()> {
-        {
-            let mut entries = self.entries.lock();
-            let entry = entries
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
-
-            anyhow::ensure!(entry.disabled_reason != Some(DisabledReason::PendingVerification), "待验证账号不能直接启用；如导入中断，请删除后重新验证");
-            entry.disabled = disabled;
-            entry.quota_exceeded_at = None;
-            if !disabled {
-                // 启用时重置失败计数
-                entry.failure_count = 0;
-                entry.refresh_failure_count = 0;
-                entry.disabled_reason = None;
-                entry.throttled_until = None;
+        self.commit_admin_edit(
+            id,
+            |_, _| Ok(()),
+            |entry| {
+                entry.disabled = disabled;
+                entry.quota_exceeded_at = None;
+                if !disabled {
+                    entry.failure_count = 0;
+                    entry.refresh_failure_count = 0;
+                    entry.disabled_reason = None;
+                    entry.throttled_until = None;
+                } else {
+                    entry.disabled_reason = Some(DisabledReason::Manual);
+                }
                 entry.clear_self_heal_streak();
-            } else {
-                entry.disabled_reason = Some(DisabledReason::Manual);
-                entry.clear_self_heal_streak();
-            }
-        }
-        // 持久化更改
-        self.persist_credentials()?;
-        Ok(())
+            },
+        )
     }
 
     /// 标记凭据进入临时冷却期（账号级 429 限流触发）
@@ -4606,21 +4610,16 @@ impl MultiTokenManager {
 
     /// 重置凭据失败计数并重新启用（Admin API）
     pub fn reset_and_enable(&self, id: u64) -> anyhow::Result<()> {
-        {
-            let mut entries = self.entries.lock();
-            let entry = entries
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
-            entry.ensure_not_pending()?;
-            if entry.disabled_reason == Some(DisabledReason::InvalidConfig) {
-                anyhow::bail!("凭据 #{} 因配置无效被禁用，请修正配置后重启服务", id);
-            }
-            entry.reset_health();
-        }
-        // 持久化更改
-        self.persist_credentials()?;
-        Ok(())
+        self.commit_admin_edit(
+            id,
+            |entries, idx| {
+                if entries[idx].disabled_reason == Some(DisabledReason::InvalidConfig) {
+                    anyhow::bail!("凭据 #{} 因配置无效被禁用，请修正配置后重启服务", id);
+                }
+                Ok(())
+            },
+            CredentialEntry::reset_health,
+        )
     }
 
     pub fn reset_success_count(&self, id: Option<u64>) -> anyhow::Result<u32> {
@@ -5588,43 +5587,74 @@ impl MultiTokenManager {
         new_access_token: Option<String>,
         new_expires_at: Option<String>,
     ) -> anyhow::Result<()> {
-        {
-            let mut entries = self.entries.lock();
-
-            // 用索引定位，避免两次线性扫描和后续 unwrap
-            let idx = entries
-                .iter()
-                .position(|e| e.id == id)
-                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
-            entries[idx].ensure_not_pending()?;
-
-            if !entries[idx].disabled {
-                anyhow::bail!(
-                    "只能为已禁用的凭据更新 refreshToken（请先禁用凭据 #{}）",
-                    id
-                );
-            }
-
-            // 验证新 refreshToken 格式
-            validate_refresh_token_str(&new_refresh_token)?;
-
-            // 检查是否与现有其他凭据重复
-            if refresh_token_duplicate_exists(&entries, &new_refresh_token, Some(idx)) {
-                anyhow::bail!("refreshToken 与其他凭据重复");
-            }
-
-            let entry = &mut entries[idx];
-            entry.credentials.refresh_token = Some(new_refresh_token);
-            // 若调用方提供了 accessToken（来自导入/导出），则直接保留，无需立即调认证服务器
-            // 否则清空，下次使用时系统会自动刷新
-            entry.credentials.access_token = new_access_token;
-            entry.credentials.expires_at = new_expires_at;
-            entry.refresh_failure_count = 0;
-        }
+        self.commit_admin_edit(
+            id,
+            |entries, idx| {
+                if !entries[idx].disabled {
+                    anyhow::bail!(
+                        "只能为已禁用的凭据更新 refreshToken（请先禁用凭据 #{}）",
+                        id
+                    );
+                }
+                validate_refresh_token_str(&new_refresh_token)?;
+                if refresh_token_duplicate_exists(entries, &new_refresh_token, Some(idx)) {
+                    anyhow::bail!("refreshToken 与其他凭据重复");
+                }
+                Ok(())
+            },
+            |entry| {
+                entry.credentials.refresh_token = Some(new_refresh_token.clone());
+                entry.credentials.access_token = new_access_token.clone();
+                entry.credentials.expires_at = new_expires_at.clone();
+                entry.refresh_failure_count = 0;
+            },
+        )?;
         self.invalidate_model_cache(id);
-        self.persist_credentials()?;
         tracing::info!("凭据 #{} refreshToken 已更新", id);
         Ok(())
+    }
+
+    /// 在同一把刷新锁下验证并提交网页登录。先只对副本做变更，写盘失败不影响原条目。
+    /// 持久化期间释放 entries；发布时仅重放登录字段，保留同期的分组、备注与计数。
+    async fn commit_relogin(
+        &self,
+        id: u64,
+        refresh_token: &str,
+        update: impl Fn(&mut KiroCredentials),
+    ) -> anyhow::Result<()> {
+        validate_refresh_token_str(refresh_token)?;
+        {
+            let _refresh = self.refresh_lock.lock().await;
+            self.commit_admin_edit(
+                id,
+                |entries, idx| {
+                    if refresh_token_duplicate_exists(entries, refresh_token, Some(idx)) {
+                        anyhow::bail!("refreshToken 与其他凭据重复");
+                    }
+                    Ok(())
+                },
+                |entry| {
+                    entry.credentials.refresh_token = Some(refresh_token.to_owned());
+                    update(&mut entry.credentials);
+                    entry.reset_health();
+                },
+            )?;
+        }
+        self.invalidate_model_cache(id);
+        self.select_highest_priority();
+        Ok(())
+    }
+
+    pub(crate) async fn replace_social_relogin_credentials(
+        &self,
+        id: u64,
+        refresh_token: String,
+    ) -> anyhow::Result<()> {
+        self.commit_relogin(id, &refresh_token, |cred| {
+            cred.access_token = None;
+            cred.expires_at = None;
+        })
+        .await
     }
 
     /// Replaces an existing account with the complete credential set from one AWS IdC login.
@@ -5633,8 +5663,6 @@ impl MultiTokenManager {
         id: u64,
         update: IdcReloginCredentials,
     ) -> anyhow::Result<()> {
-        validate_refresh_token_str(&update.refresh_token)?;
-
         if update.access_token.is_empty()
             || update.client_id.is_empty()
             || update.client_secret.is_empty()
@@ -5644,45 +5672,23 @@ impl MultiTokenManager {
             anyhow::bail!("IdC 重新登录返回的凭据不完整");
         }
 
-        {
-            // The refresh token is bound to its OIDC client registration. Serialize the
-            // mutation with refreshes so an in-flight old refresh cannot overwrite this login.
-            // Released before persisting so disk I/O does not stall every other refresh.
-            let _guard = self.refresh_lock.lock().await;
-            let mut entries = self.entries.lock();
-            let idx = entries
-                .iter()
-                .position(|entry| entry.id == id)
-                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
-            entries[idx].ensure_not_pending()?;
-
-            if refresh_token_duplicate_exists(&entries, &update.refresh_token, Some(idx)) {
-                anyhow::bail!("refreshToken 与其他凭据重复");
-            }
-
-            let entry = &mut entries[idx];
-            entry.credentials.access_token = Some(update.access_token);
-            entry.credentials.refresh_token = Some(update.refresh_token);
-            entry.credentials.expires_at = update.expires_at;
-            entry.credentials.auth_method = Some("idc".to_string());
-            entry.credentials.provider = Some(update.provider);
-            entry.credentials.client_id = Some(update.client_id);
-            entry.credentials.client_secret = Some(update.client_secret);
-            entry.credentials.region = Some(update.region.clone());
-            entry.credentials.auth_region = Some(update.region);
-            entry.credentials.start_url = Some(update.start_url);
-            entry.credentials.profile_arn = None;
-            entry.credentials.token_endpoint = None;
-            entry.credentials.issuer_url = None;
-            entry.credentials.scopes = None;
-            entry.credentials.kiro_api_key = None;
-
-            entry.reset_health();
-        }
-
-        self.invalidate_model_cache(id);
-        self.persist_credentials()?;
-        self.select_highest_priority();
+        self.commit_relogin(id, &update.refresh_token, |cred| {
+            cred.access_token = Some(update.access_token.clone());
+            cred.expires_at = update.expires_at.clone();
+            cred.auth_method = Some("idc".to_string());
+            cred.provider = Some(update.provider.clone());
+            cred.client_id = Some(update.client_id.clone());
+            cred.client_secret = Some(update.client_secret.clone());
+            cred.region = Some(update.region.clone());
+            cred.auth_region = Some(update.region.clone());
+            cred.start_url = Some(update.start_url.clone());
+            cred.profile_arn = None;
+            cred.token_endpoint = None;
+            cred.issuer_url = None;
+            cred.scopes = None;
+            cred.kiro_api_key = None;
+        })
+        .await?;
         tracing::info!("凭据 #{} IdC 登录凭据已完整更新", id);
         Ok(())
     }
@@ -5693,8 +5699,6 @@ impl MultiTokenManager {
         id: u64,
         update: ExternalIdpReloginCredentials,
     ) -> anyhow::Result<()> {
-        validate_refresh_token_str(&update.refresh_token)?;
-
         if update.access_token.is_empty()
             || update.client_id.is_empty()
             || update.token_endpoint.is_empty()
@@ -5705,47 +5709,28 @@ impl MultiTokenManager {
         crate::kiro::model::credentials::validate_external_idp_endpoint(&update.token_endpoint)
             .map_err(|e| anyhow::anyhow!("External IdP tokenEndpoint 被拒绝: {}", e))?;
 
-        {
-            let _guard = self.refresh_lock.lock().await;
-            let mut entries = self.entries.lock();
-            let idx = entries
-                .iter()
-                .position(|entry| entry.id == id)
-                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
-            entries[idx].ensure_not_pending()?;
-
-            if refresh_token_duplicate_exists(&entries, &update.refresh_token, Some(idx)) {
-                anyhow::bail!("refreshToken 与其他凭据重复");
+        self.commit_relogin(id, &update.refresh_token, |cred| {
+            cred.access_token = Some(update.access_token.clone());
+            cred.expires_at = update.expires_at.clone();
+            cred.auth_method = Some("external_idp".to_string());
+            cred.provider = Some(update.provider.clone());
+            cred.client_id = Some(update.client_id.clone());
+            cred.client_secret = None;
+            cred.token_endpoint = Some(update.token_endpoint.clone());
+            cred.issuer_url = Some(update.issuer_url.clone());
+            cred.scopes = update.scopes.clone().filter(|s| !s.trim().is_empty());
+            if let Some(region) = update.region.clone().filter(|s| !s.trim().is_empty()) {
+                cred.region = Some(region.clone());
+                cred.auth_region = Some(region);
             }
-
-            let entry = &mut entries[idx];
-            entry.credentials.access_token = Some(update.access_token);
-            entry.credentials.refresh_token = Some(update.refresh_token);
-            entry.credentials.expires_at = update.expires_at;
-            entry.credentials.auth_method = Some("external_idp".to_string());
-            entry.credentials.provider = Some(update.provider);
-            entry.credentials.client_id = Some(update.client_id);
-            entry.credentials.client_secret = None;
-            entry.credentials.token_endpoint = Some(update.token_endpoint);
-            entry.credentials.issuer_url = Some(update.issuer_url);
-            entry.credentials.scopes = update.scopes.filter(|s| !s.trim().is_empty());
-            if let Some(region) = update.region.filter(|s| !s.trim().is_empty()) {
-                entry.credentials.region = Some(region.clone());
-                entry.credentials.auth_region = Some(region);
+            if let Some(email) = update.email.clone().filter(|s| !s.trim().is_empty()) {
+                cred.email = Some(email);
             }
-            if let Some(email) = update.email.filter(|s| !s.trim().is_empty()) {
-                entry.credentials.email = Some(email);
-            }
-            entry.credentials.start_url = None;
-            entry.credentials.profile_arn = None;
-            entry.credentials.kiro_api_key = None;
-
-            entry.reset_health();
-        }
-
-        self.invalidate_model_cache(id);
-        self.persist_credentials()?;
-        self.select_highest_priority();
+            cred.start_url = None;
+            cred.profile_arn = None;
+            cred.kiro_api_key = None;
+        })
+        .await?;
         tracing::info!("凭据 #{} 企业 SSO (external_idp) 凭据已完整更新", id);
         Ok(())
     }
@@ -7117,17 +7102,22 @@ mod tests {
         assert_eq!(id, 2);
     }
 
-    #[test]
-    fn in_flight_claim_rechecks_limit_under_lock() {
-        // 粘性路径先检查可用、再单独占用名额；占用时必须重新校验上限
-        let mgr = concurrency_test_manager(Some(1), &[None]);
-        let guard = mgr.acquire_in_flight_guard(1).expect("空闲时应能占用");
-        assert!(
-            mgr.acquire_in_flight_guard(1).is_none(),
-            "已占满时不得再占用"
-        );
-        drop(guard);
-        assert!(mgr.acquire_in_flight_guard(1).is_some());
+    #[tokio::test]
+    async fn sticky_selection_reserves_one_slot_and_releases_on_drop() {
+        let mgr = concurrency_test_manager(Some(1), &[None, None]);
+        mgr.bind_session("session", 2);
+        let acquire = || mgr.acquire_context_routed(None, None, Some("session"));
+        let (first, hit) = acquire().await.unwrap();
+        assert_eq!(hit.sticky_outcome, StickyOutcome::Hit);
+        assert_eq!(first.id, 2);
+        assert_eq!(mgr.get_in_flight(2), 1);
+        let (second, miss) = acquire().await.unwrap();
+        assert_eq!(miss.sticky_outcome, StickyOutcome::MissUnavailable);
+        assert_eq!(second.id, 1);
+        assert_eq!(mgr.get_in_flight(2), 1);
+        drop(first);
+        assert_eq!(mgr.get_in_flight(2), 0);
+        assert_eq!(acquire().await.unwrap().0.id, 2);
     }
 
     #[tokio::test]
@@ -7271,6 +7261,52 @@ mod tests {
             "期望错误消息包含 'API Key 凭据不支持刷新'，实际: {}",
             err_msg
         );
+    }
+
+    #[tokio::test]
+    async fn relogin_write_error_preserves_memory_and_file() {
+        let path = tmp_creds_path(&format!("relogin-{}", fastrand::u64(..)));
+        let cred = KiroCredentials {
+            id: Some(1),
+            refresh_token: Some("synthetic-old".repeat(12)),
+            disabled: true,
+            disabled_reason: Some("Manual".into()),
+            ..Default::default()
+        };
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![cred],
+            None,
+            Some(path.clone()),
+            true,
+        )
+        .unwrap();
+        manager.persist_credentials().unwrap();
+        let previous = std::fs::read(&path).unwrap();
+        let original = manager.clone_credential(1).unwrap();
+        let blocker = path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(manager.set_disabled(1, false).is_err());
+        assert!(manager.reset_and_enable(1).is_err());
+        let replacement = "synthetic-new".repeat(12);
+        assert!(
+            manager
+                .replace_social_relogin_credentials(1, replacement.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .update_refresh_token(1, replacement, None, None)
+                .is_err()
+        );
+        let after = manager.clone_credential(1).unwrap();
+        assert_eq!(original.refresh_token, after.refresh_token);
+        assert_eq!(original.disabled_reason, after.disabled_reason);
+        assert!(after.disabled);
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        std::fs::remove_dir(blocker).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

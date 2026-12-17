@@ -243,7 +243,8 @@ export function useDeleteCredential() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: (id: number) => deleteCredential(id),
-    onSuccess: () => {
+    onSuccess: (_, id) => {
+      queryClient.removeQueries({ queryKey: ['credential-balance', id] })
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
       queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
@@ -278,7 +279,8 @@ export function useUpdateRefreshToken() {
   return useMutation({
     mutationFn: ({ id, req }: { id: number; req: UpdateRefreshTokenRequest }) =>
       updateRefreshToken(id, req),
-    onSuccess: () => {
+    onSuccess: (_, { id }) => {
+      queryClient.removeQueries({ queryKey: ['credential-balance', id] })
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
       queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
@@ -580,8 +582,10 @@ export function useSetCustomModels() {
   return useMutation({
     mutationFn: (req: { models: CustomModelItem[] }) =>
       setCustomModels(req),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['custom-models'] })
+    onSuccess: async (saved) => {
+      // 由保存结果直接回填，在草稿解除保护前取消可能返回旧配置的查询。
+      await queryClient.cancelQueries({ queryKey: ['custom-models'] })
+      queryClient.setQueryData(['custom-models'], saved)
     },
   })
 }

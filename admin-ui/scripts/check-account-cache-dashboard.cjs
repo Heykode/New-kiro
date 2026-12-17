@@ -86,7 +86,7 @@ async function main() {
           ] : Array.from({length: state.mode === 'cut' ? 1 : n}, (_, i) => ({status:'imported', credentialId:i+300, index:i}))
           if (state.mode === 'duplicate') events.push(events[0])
           if (state.mode === 'invalid') events.push({status:'failed', index:n})
-          if (state.mode !== 'cut') events.push({status:'summary', summary:{total:n, verified:0, duplicate:0,
+          if (!['cut', 'missing-summary'].includes(state.mode)) events.push({status:'summary', summary:{total:n, verified:0, duplicate:0,
             imported:fail ? 0 : n, failed:fail ? 3 : 0, rolledBack:fail ? 1 : 0}})
           return route.fulfill({contentType:'text/event-stream', body:events.map(e => `data: ${JSON.stringify(e)}\r\n\r\n`).join('')})
         }
@@ -95,7 +95,9 @@ async function main() {
         }
         switch (url.pathname) {
           case '/api/admin/proxy-pool': return send({proxies: []})
-          case '/api/admin/credentials/101/balance': return send({...credentials[0].balance, currentUsage: 175, remaining: 325, usagePercentage: 35})
+          case '/api/admin/credentials/101/balance':
+            if (state.balanceRemoved) return send({error: {message:'模拟余额失败'}}, 503)
+            return send({...credentials[0].balance, currentUsage: 175, remaining: 325, usagePercentage: 35, observedAt: Math.floor(Date.now()/1000)})
           case '/api/admin/credentials/101/models':
             state.modelQueries++
             if (state.modelQueries > 1) return send({error: {message:'模拟查询失败'}}, 503)
@@ -119,10 +121,13 @@ async function main() {
             return send({ total: state.noCredentials ? 0 : 3, filteredTotal: state.legacyPagination ? undefined : filtered.length,
               available: state.noCredentials ? 0 : 3, currentId: 0, page: 1, pageSize: 12,
               stateCounts: { healthy: state.noCredentials ? 0 : 3, throttled: 0, quota: 0, dead: 0, suspended: 0, total: state.noCredentials ? 0 : 3 },
-              metadataSchema: { type: 'object', properties: {}, additionalProperties: true }, credentials: filtered })
+              metadataSchema: { type: 'object', properties: {}, additionalProperties: true },
+              credentials: filtered.map(c => state.balanceRemoved && c.id === 101 ? {...c, balance:undefined} : c) })
           }
           case '/api/admin/stats/overview': return send({ activeCredentials: 3, activeClientKeys: 1 })
           case '/api/admin/stats/timeseries':
+            state.seriesParams = Object.fromEntries(url.searchParams)
+            return send([])
           case '/api/admin/stats/by-model': return send([])
           case '/api/admin/stats/by-key': return send([{...rows[0], keyId: 12, name: 'Test', credits: 5.75}])
           case '/api/admin/stats/by-credential': {
@@ -179,7 +184,7 @@ async function main() {
 
     const samples = {100: [], 500: []}
     const sizes = [1, ...Array.from({length: process.env.BENCH_IMPORT ? 5 : 1}, () => [100,500]).flat()]
-    for (const mode of ['mixed', 'cut', 'duplicate', 'invalid', 'network', 'stopped', 'kam', ...sizes]) {
+    for (const mode of ['mixed', 'cut', 'duplicate', 'invalid', 'missing-summary', 'network', 'stopped', 'kam', ...sizes]) {
       const { page, context, state } = await scenario({ mode })
       page.setDefaultTimeout(8000)
       const trigger = page.getByRole('button', { name: '登录 / 导入 / 导出' })
@@ -190,10 +195,15 @@ async function main() {
       let release
       if (mode === 'stopped') state.wait = new Promise(resolve => {release = resolve})
       if (mode === 'kam') {
-        const rows = [{ credentials:{refreshToken:'synthetic-a'} }, {}, {refreshToken:'synthetic-a'}, {refreshToken:'synthetic-b',status:'error'}]
+        const rows = [{ credentials:{refreshToken:'synthetic-a'} }, {}, {refreshToken:'synthetic-a'}, {refreshToken:'synthetic-b',status:'error'}, {credentials:{refreshToken:'synthetic-c',disabled:true}}]
         const file = (name, text) => ({name, mimeType:'application/json', buffer:Buffer.from(text)})
-        await dlg.locator('input[type=file]').setInputFiles([file('test.json', JSON.stringify({accounts:rows})), file('bad.json', '{')])
-        await dlg.getByText('共 5 条 · 可导入 1 · 无效 2 · 重复 1 · 跳过 1').waitFor()
+        const picker = dlg.locator('input[type=file]')
+        const files = [file('test.json', JSON.stringify({accounts:rows})), file('bad.json', '{')]
+        await picker.setInputFiles(files)
+        await dlg.getByRole('button', {name:'移除 2 个文件'}).click()
+        assert.equal(await picker.evaluate(el => el.files.length), 0)
+        await picker.setInputFiles(files)
+        await dlg.getByText('共 6 条 · 可导入 1 · 无效 2 · 重复 1 · 跳过 2').waitFor()
         assert.match(await dlg.innerText(), /test.json #2/)
         assert.match(await dlg.innerText(), /与本批第 1 条重复/)
         await dlg.getByPlaceholder(/批次来源/).fill('synthetic')
@@ -219,6 +229,10 @@ async function main() {
         assert.equal(text.match(/未创建/g).length, 1)
       }
       if (mode === 'cut') assert.match(text, /已确认 1，待核对 2/)
+      if (['missing-summary', 'duplicate', 'invalid'].includes(mode)) {
+        assert.doesNotMatch(text, /待核对 0/)
+        assert.match(text, /已收到 3 条回执，汇总待核对/)
+      }
       if (mode === 'kam') {
         assert.equal(state.batch.credentials.length, 1)
         assert.equal(state.batch.credentials[0].sourceChannel, 'synthetic')
@@ -303,6 +317,15 @@ async function main() {
     await page.locator('[data-credential-id="101"]').filter({hasText:/35(?:\.0)?%/}).first().waitFor()
     checks.push('balance details show only the requested cached metadata without a model query or invented limits')
     const search = page.getByPlaceholder('搜索来源渠道 / 备注 / 邮箱')
+    state.balanceRemoved = true
+    await search.fill('review.101')
+    const account = page.locator('[data-credential-id="101"]').first()
+    await account.getByText('尚未获取余额数据').waitFor()
+    await account.getByRole('button', {name:'查询余额', exact:true}).click()
+    await account.getByText('余额查询失败，暂无可用数据').waitFor()
+    assert.doesNotMatch(await account.innerText(), /35(?:\.0)?%/)
+    state.balanceRemoved = false
+    checks.push('a newer empty snapshot clears old balance and failed refresh shows no invented value')
     await search.fill('no-such-account')
     await page.getByRole('button', { name: '显示全部凭据', exact: true }).waitFor()
     await page.getByText('当前筛选条件下没有凭据', { exact: true }).waitFor()
@@ -430,6 +453,23 @@ async function main() {
     const report = await scenario()
     await report.page.goto(`${origin}/admin/#/overview`)
     await report.page.getByText('用量报表 · 日报 / 月报').click()
+    assert.deepEqual(report.state.seriesParams, {range:'24h', granularity:'hour'})
+    for (const [label, range] of [['今天','today'], ['7 天','7d'], ['30 天','30d']]) {
+      const pending = report.page.waitForRequest(req => req.url().includes('/stats/timeseries?'))
+      await report.page.getByRole('button', {name:label, exact:true}).click()
+      assert.deepEqual(Object.fromEntries(new URL((await pending).url()).searchParams), {range, granularity:'hour'})
+    }
+    // 快速切回 24h 会复用首次请求的有效缓存，不能依赖下一次自动刷新。
+    await report.page.getByRole('button', {name:'24 小时', exact:true}).click()
+    await report.page.getByText('近 24 小时 · 按小时', {exact:true}).first().waitFor()
+    const trendDates = report.page.locator('input[type=date]')
+    await trendDates.last().fill('2026-10-02')
+    await trendDates.nth(-2).fill('2026-10-01')
+    const custom = report.page.waitForRequest(req => req.url().includes('/stats/timeseries?'))
+    await report.page.getByRole('button', {name:'应用', exact:true}).click()
+    assert.deepEqual(Object.fromEntries(new URL((await custom).url()).searchParams),
+      {startDate:'2026-10-01', endDate:'2026-10-02', granularity:'hour'})
+    checks.push('overview presets use server ranges instead of inclusive calendar dates')
     const panel = report.page.locator('details').filter({hasText: '用量报表'})
     await assertText(panel, /3\.2500 Credit/)
     await assertText(panel, /归档合计/)

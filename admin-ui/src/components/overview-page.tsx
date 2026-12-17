@@ -192,9 +192,7 @@ export function OverviewPage() {
 
 function useOverviewFilters() {
   const today = useMemo(() => toDateInputValue(new Date()), [])
-  const [timeFilter, setTimeFilter] = useState<StatsTimeFilter>(() =>
-    customTimeFilter(presetStartDate('24h', today), today, 'hour'),
-  )
+  const [timeFilter, setTimeFilter] = useState<StatsTimeFilter>({ range: '24h', granularity: 'hour' })
   const [customStartDate, setCustomStartDate] = useState(() => presetStartDate('24h', today))
   const [customEndDate, setCustomEndDate] = useState(today)
   const [draftGranularity, setDraftGranularity] = useState<StatsGranularity>('hour')
@@ -208,7 +206,9 @@ function useOverviewFilters() {
     return f
   }, [keyFilter, groupFilter])
   const applyCustomRange = () => {
-    setTimeFilter(draftRange === 'today' ? { range: 'today', granularity: draftGranularity } : customTimeFilter(customStartDate, customEndDate, draftGranularity))
+    setTimeFilter(draftRange
+      ? { range: draftRange, granularity: draftGranularity }
+      : customTimeFilter(customStartDate, customEndDate, draftGranularity))
   }
   const updateCustomStartDate = (value: string) => {
     setCustomStartDate(value)
@@ -223,7 +223,7 @@ function useOverviewFilters() {
     setCustomStartDate(presetStartDate(range, endDate))
     setCustomEndDate(endDate)
     setDraftRange(range)
-    if (range === 'today') setTimeFilter({ range, granularity: draftGranularity })
+    setTimeFilter({ range, granularity: draftGranularity })
   }
   return {
     applyCustomRange,
@@ -491,7 +491,7 @@ function PresetRangeButtons({
   onChange: (value: StatsRange) => void
 }) {
   return (
-    <div className="grid grid-cols-3 gap-1 rounded-md border border-border/60 p-0.5 lg:flex lg:items-center">
+    <div className="grid grid-cols-4 gap-1 rounded-md border border-border/60 p-0.5 lg:flex lg:items-center">
       {RANGES.map((r) => (
         <Button
           key={r.value}

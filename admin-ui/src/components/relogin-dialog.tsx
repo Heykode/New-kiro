@@ -132,7 +132,11 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
     }
   }, [])
 
-  const invalidate = () => queryClient.invalidateQueries({ queryKey: ['credentials'] })
+  const invalidate = () => {
+    queryClient.removeQueries({ queryKey: ['credential-balance', credential.id] })
+    queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
+    return queryClient.invalidateQueries({ queryKey: ['credentials'] })
+  }
 
   const handleClose = () => {
     if (pollTimerRef.current) clearTimeout(pollTimerRef.current)
@@ -332,9 +336,12 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
       invalidate()
       toast.success(`凭据 #${credential.id} 重新导入完成，已自动启用`)
     } catch (error) {
-      addLog(`✗ 失败: ${extractErrorMessage(error)}`)
-      setStep('select')
-      toast.error(`操作失败: ${extractErrorMessage(error)}`)
+      // 手动更新由旧版管理接口分步完成。断连时无法判断最后一步是否已提交。
+      void invalidate()
+      const message = `手动更新未完成，请核对账号是否仍停用：${extractErrorMessage(error)}`
+      addLog(`✗ ${message}`)
+      setStep('form')
+      toast.error(message)
     }
   }
 

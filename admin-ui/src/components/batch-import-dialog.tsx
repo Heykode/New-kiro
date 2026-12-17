@@ -42,6 +42,7 @@ function ImportForm({ onOpenChange, privacyMode, trigger, initialFormat = 'auto'
   const [skip, setSkip] = useState(true)
   const [input, setInput] = useState('')
   const [files, setFiles] = useState<File[]>([])
+  const picker = useRef<HTMLInputElement>(null)
   const [rows, setRows] = useState<PreviewRow[]>([])
   const [phase, setPhase] = useState<'preview' | 'running' | 'done' | 'incomplete' | 'stopped'>('preview')
   const [verify, setVerify] = useState(false)
@@ -58,9 +59,9 @@ function ImportForm({ onOpenChange, privacyMode, trigger, initialFormat = 'auto'
   const running = phase === 'running'
   const hasInput = !!(input.trim() || files.length)
   useEffect(() => () => abort.current?.abort(), [])
+  useEffect(() => { setPage(0) }, [files, format, input, skip])
   useEffect(() => {
     if (!preview) return
-    setPage(0)
     setRows([])
     setPreparing(hasInput)
     if (!hasInput || !existing) return
@@ -70,7 +71,10 @@ function ImportForm({ onOpenChange, privacyMode, trigger, initialFormat = 'auto'
         const sources = await Promise.all(files.map(async file => ({ name: file.name, text: await file.text().catch(() => undefined) })))
         if (input.trim()) sources.unshift({ name: '粘贴', text: input })
         const next = await previewImport(sources, format, skip, existing)
-        if (active) setRows(next)
+        if (active) {
+          setRows(next)
+          setPage(current => Math.min(current, Math.max(0, Math.ceil(next.length / PAGE) - 1)))
+        }
       } catch { if (active) toast.error('无法生成预览，请检查文件和字段类型') }
       finally { if (active) setPreparing(false) }
     }, 80)
@@ -126,6 +130,7 @@ function ImportForm({ onOpenChange, privacyMode, trigger, initialFormat = 'auto'
   const validConcurrency = Number.isInteger(+concurrency) && +concurrency >= 1 && +concurrency <= 16
   const blocked = !stats.ready || preparing || !validConcurrency || isError
   const pages = Math.ceil(rows.length / PAGE)
+  const summaryUnconfirmed = (phase === 'incomplete' || phase === 'stopped') && counts.received === stats.ready
   const title = running ? '导入中' : phase === 'done' ? (verify ? '验活完成' : '导入完成') : phase === 'stopped' ? '已停止，结果待核对' : '结果不完整'
   return <Dialog open onOpenChange={open => { if (!open && running) abort.current?.abort(); else onOpenChange(open) }}>
     <DialogContent onCloseAutoFocus={event => {
@@ -142,10 +147,15 @@ function ImportForm({ onOpenChange, privacyMode, trigger, initialFormat = 'auto'
             <label><input type="checkbox" checked={skip} onChange={e => setSkip(e.target.checked)} /> 跳过异常或停用账号</label>
           </div>
           <div className="rounded-lg border border-dashed p-2 space-y-2" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); setFiles(Array.from(e.dataTransfer.files)) }}>
-            <input aria-label="选择 JSON 文件" type="file" multiple accept=".json,application/json" className="max-w-full text-xs" onChange={e => setFiles(Array.from(e.target.files ?? []))} />
+            <input ref={picker} aria-label="选择 JSON 文件" type="file" multiple accept=".json,application/json" hidden onChange={e => {
+              setFiles(Array.from(e.target.files ?? []))
+              e.target.value = ''
+            }} />
+            <Button size="sm" variant="outline" onClick={() => picker.current?.click()}>选择 JSON 文件</Button>
             {files.length > 0 && <Button size="sm" variant="ghost" onClick={() => setFiles([])}>移除 {files.length} 个文件</Button>}
-            <textarea spellCheck={false} autoComplete="off" aria-label="JSON 格式凭据" className="block w-full rounded-md bg-secondary/40 p-2 text-xs font-mono" rows={4}
+            <textarea spellCheck={false} autoComplete="off" aria-label="JSON 格式凭据" className={`block w-full rounded-md bg-secondary/40 p-2 text-xs font-mono ${privacyMode ? 'text-transparent selection:text-transparent caret-foreground placeholder:text-muted-foreground' : ''}`} rows={4}
               placeholder="粘贴 JSON 对象、数组或 KAM 导出内容，也可拖入多个 JSON 文件。" value={input} onChange={e => setInput(e.target.value)} />
+            {privacyMode && input && <p className="text-xs text-muted-foreground">隐私防护已隐藏粘贴内容（{input.length} 字符）</p>}
           </div>
           <AccountGroupField value={groups} onChange={setGroups} importing />
           <div className="grid grid-cols-2 gap-2">
@@ -159,7 +169,9 @@ function ImportForm({ onOpenChange, privacyMode, trigger, initialFormat = 'auto'
         {!preview && <div className="space-y-1" role="status">
           <strong>{title}</strong>
           <progress className="block w-full" value={counts.received} max={stats.ready} />
-          <p>已确认 {counts.received}，{running ? '处理中' : '待核对'} {stats.ready - counts.received} · 成功 {counts.success} · 失败 {counts.failed} · 服务端重复 {counts.duplicate} · 本地未提交 {rows.length - stats.ready}</p>
+          <p>{summaryUnconfirmed
+            ? `已收到 ${counts.received} 条回执，汇总待核对`
+            : `已确认 ${counts.received}，${running ? '处理中' : '待核对'} ${stats.ready - counts.received}`} · 成功 {counts.success} · 失败 {counts.failed} · 服务端重复 {counts.duplicate} · 本地未提交 {rows.length - stats.ready}</p>
           {!!counts.cleanup && <p className="text-destructive">清理未确认 {counts.cleanup} 条，请按账号编号核对。</p>}
           {!running && phase !== 'done' && <p className="text-destructive">回执缺失或不一致，在途操作可能仍会完成。请刷新列表核对，不要重复提交。</p>}
         </div>}
@@ -174,7 +186,7 @@ function ImportForm({ onOpenChange, privacyMode, trigger, initialFormat = 'auto'
             const e = results.current.get(number)
             const state = e ? describe(e) : row.status !== 'ready' || preview ? labels[row.status] : running ? '处理中' : '待核对'
             return <li key={number} className="flex flex-wrap gap-2 py-2 break-all">
-              <span className="text-muted-foreground">{number + 1}. {privacyMode ? '来源' : row.file} #{row.row} · {row.format} {row.identity}</span>
+              <span className="text-muted-foreground">{number + 1}. {privacyMode ? '来源' : row.file} #{row.row} · {row.format} {!privacyMode && row.identity}</span>
               <span className={row.status === 'invalid' || e?.status === 'failed' ? 'text-destructive' : ''}>{state} {row.note} {e?.credentialId != null && `账号 #${e.credentialId}`}</span>
             </li>
           })}

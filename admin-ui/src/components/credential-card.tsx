@@ -539,6 +539,7 @@ function CredentialCardImpl({
     setOverageBusy(true);
     try {
       await setCredentialOverage(credential.id, enabled);
+      queryClient.removeQueries({ queryKey: ["credential-balance", credential.id] });
       toast.success(enabled ? "已开启超额" : "已关闭超额");
       queryClient.invalidateQueries({ queryKey: ["credentials"] });
     } catch (err) {
@@ -1159,7 +1160,7 @@ function CredentialCardImpl({
           </div>
         ) : (
           <div className="text-center text-[11px] text-muted-foreground/70">
-            余额未查询
+            {balanceFailed ? "余额查询失败" : "余额未查询"}
           </div>
         )}
       </div>
@@ -1548,7 +1549,7 @@ function CredentialCardImpl({
                 </>
               ) : (
                 <div className="flex min-h-16 flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="text-muted-foreground">尚未获取余额数据</span>
+                  <span className="text-muted-foreground">{balanceFailed ? "余额查询失败，暂无可用数据" : "尚未获取余额数据"}</span>
                   <Button
                     size="sm"
                     variant="outline"

@@ -493,7 +493,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   ]);
 
   const queryClient = useQueryClient();
-  const { data, isLoading, error, refetch } = useCredentials(credentialQueryParams);
+  const { data, dataUpdatedAt: listUpdatedAt, isLoading, error, refetch } = useCredentials(credentialQueryParams);
   const importTrigger = useRef<HTMLButtonElement>(null);
   const fetchBalance = useCallback((id: number) => queryClient.fetchQuery({
     queryKey: ["credential-balance", id], queryFn: () => getCredentialBalance(id), retry: false, staleTime: 0,
@@ -503,20 +503,26 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     queries: (data?.credentials ?? []).map(({ id }) => ({
       queryKey: ["credential-balance", id], queryFn: () => getCredentialBalance(id), enabled: false,
     })),
-    combine: (results) => results.map(r => ({ value: r.data, updated: r.dataUpdatedAt, error: r.isError })),
+    combine: (results) => results.map(r => ({
+      value: r.data, updated: r.dataUpdatedAt, failedAt: r.isError ? r.errorUpdatedAt : 0,
+    })),
   });
   const { balanceMap, failedBalances } = useMemo(() => {
     const balanceMap = new Map<number, { data: import("@/types/api").BalanceResponse; updatedAt: number }>();
     const failedBalances = new Set<number>();
     data?.credentials.forEach((c, i) => {
       const q = balances[i];
-      if (q?.error) failedBalances.add(c.id);
+      if (q?.failedAt && q.failedAt >= (c.balanceUpdatedAt ?? 0) * 1000) failedBalances.add(c.id);
       if (q?.value?.id !== c.id) return;
+      // 新列表明确没有余额（例如重新登录后），旧查询不能再把已作废的数据盖回去。
+      if (!c.balance && listUpdatedAt > q.updated) return;
       const updatedAt = q.value.observedAt ?? q.updated / 1000;
-      if (updatedAt > (c.balanceUpdatedAt ?? 0)) balanceMap.set(c.id, { data: q.value, updatedAt });
+      if (updatedAt > (c.balanceUpdatedAt ?? 0) && listUpdatedAt - q.updated < 300_000) {
+        balanceMap.set(c.id, { data: q.value, updatedAt });
+      }
     });
     return { balanceMap, failedBalances };
-  }, [balances, data?.credentials]);
+  }, [balances, data?.credentials, listUpdatedAt]);
   const { mutate: deleteCredential } = useDeleteCredential();
   const { mutate: resetFailure } = useResetFailure();
   const { data: loadBalancingData, isLoading: isLoadingMode } =
@@ -1417,6 +1423,9 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     setEnablingOverage(true);
     try {
       const res = await enableOverageForAllCapable();
+      for (const id of res.enabledIds ?? []) {
+        queryClient.removeQueries({ queryKey: ["credential-balance", id] });
+      }
       const ok = res.enabledIds?.length || 0;
       const fail = res.failedIds?.length || 0;
       if (ok > 0 && fail === 0) toast.success(`已为 ${ok} 个凭据开启超额`);
