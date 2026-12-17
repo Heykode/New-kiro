@@ -5,7 +5,7 @@
 //! tool_use calls other than web_search (exec, etc.) are returned to the client as usual: they do not enter the loop and are not swallowed.
 //!
 //! Reuses: converter::convert_request (feedback), provider.call_api_stream, EventStreamDecoder,
-//! websearch::{create_mcp_request, call_mcp_api, parse_search_results, generate_search_summary}。
+//! websearch::{create_mcp_request, call_mcp_api, generate_search_summary}。
 //!
 //! Cache metering is computed independently for every internal model round. Provider
 //! tokenUsage remains authoritative; otherwise the round's total prompt is split by
@@ -75,14 +75,52 @@ enum EmptyToolResultDisposition {
     Fail,
 }
 
-/// Result of buffer-decoding one round of the upstream response
+// Each Kiro signature belongs to exactly one uninterrupted reasoning block.
+// Keep byte offsets into the existing usage/summary buffer. Never reuse a
+// signature across text, tools, a redaction, a retry, or a new model round.
+#[derive(Default)]
+struct SearchReasoning {
+    start: usize,
+    signature: String,
+    blocks: Vec<Value>,
+    sent_blocks: usize,
+    unsigned: bool,
+}
+
+impl SearchReasoning {
+    fn close(&mut self, thinking: &str) {
+        let text = &thinking[self.start..];
+        self.start = thinking.len();
+        let signature = std::mem::take(&mut self.signature);
+        if signature.trim().is_empty() || super::signature::is_local(&signature) {
+            self.unsigned |= !text.is_empty();
+            return;
+        }
+        self.blocks.push(json!({"type":"thinking","thinking":text,"signature":signature}));
+    }
+
+    fn for_display(&self, mode: ThinkingOutput) -> Vec<Value> {
+        match mode {
+            ThinkingOutput::Disabled => vec![],
+            ThinkingOutput::Summarized => self.blocks[self.sent_blocks..].to_vec(),
+            ThinkingOutput::Omitted => self.blocks[self.sent_blocks..].iter()
+                .filter(|b| b["type"] == "thinking")
+                .map(|b| json!({"type":"thinking","thinking":"","signature":b["signature"]}))
+                .collect(),
+        }
+    }
+}
+
+/// Result of decoding one round of the upstream response
 struct RoundOutcome {
     /// Accumulated assistant text
     text: String,
-    /// Accumulated thinking / reasoning text (Kiro reasoningContentEvent).
-    /// Surfaced out-of-band via render_json's `kiro_thinking` so Anthropic
+    /// Accumulated reasoning text. Unsigned summaries stay out-of-band
+    /// via render_json's `kiro_thinking` so Anthropic
     /// clients never see (and never replay) an unsigned thinking block.
     thinking: String,
+    reasoning: SearchReasoning,
+    streamed_bytes: usize,
     /// The complete tool_use for this round (name already restored via tool_name_map)
     tool_uses: Vec<CompletedToolUse>,
     /// Actual input tokens computed from contextUsageEvent
@@ -268,19 +306,68 @@ fn empty_tool_result_disposition(
     }
 }
 
-/// Buffer-decode one round of the upstream streaming response
+/// Like Lyozc, delay any possible XML/tool preamble until full tool recovery.
+/// Only scan the pending suffix. Never split UTF-8 or stream trailing whitespace
+/// which the invoke parser may still consume.
+#[derive(Default)]
+struct TextPrefix {
+    sent: usize,
+    held: bool,
+}
+
+impl TextPrefix {
+    fn take<'a>(&mut self, text: &'a str) -> &'a str {
+        if self.held { return ""; }
+        let pending = &text[self.sent..];
+        let mut end = pending.find('<').unwrap_or(pending.len());
+        self.held = end != pending.len();
+        let mut offset = 0;
+        for line in pending[..end].split_inclusive('\n') {
+            let word = line.trim();
+            if !word.is_empty() && ["call", "count", "card"].iter().any(|t| {
+                word == *t || (!line.ends_with('\n') && t.starts_with(word))
+            }) {
+                end = offset;
+                break;
+            }
+            offset += line.len();
+        }
+        let delta = pending[..end].trim_end();
+        self.sent += delta.len();
+        delta
+    }
+}
+
+/// Tool recovery works on the complete answer. Remove exactly the bytes
+/// already sent, and only from a matching text prefix.
+fn remove_sent_text(content: &mut Vec<Value>, sent: &str) {
+    if sent.is_empty() { return; }
+    let Some(pos) = content.iter().position(|b| b["type"] == "text") else { return };
+    if let Some(rest) = content[pos]["text"].as_str().and_then(|s| s.strip_prefix(sent)) {
+        if rest.is_empty() {
+            content.remove(pos);
+        } else {
+            content[pos]["text"] = json!(rest);
+        }
+    }
+}
+
+/// Decode one round of the upstream streaming response
 async fn decode_round(
     response: reqwest::Response,
     cost_meter: Option<crate::admin::costs::CallMeter>,
     model: &str,
     tool_name_map: &std::collections::HashMap<String, String>,
     tracer: &RequestTracer,
+    mut progress: Option<(&mut WebSearchSseEmitter, ThinkingOutput)>,
 ) -> RoundOutcome {
+    let mut prefix = TextPrefix::default();
     let mut body_stream = response.bytes_stream();
     let mut decoder = EventStreamDecoder::new().with_cost_meter(cost_meter);
 
     let mut text = String::new();
     let mut thinking = String::new();
+    let mut reasoning = SearchReasoning::default();
     // id -> (name, json_buffer), preserving the order of appearance
     let mut buffers: std::collections::HashMap<String, (String, String)> =
         std::collections::HashMap::new();
@@ -329,13 +416,39 @@ async fn decode_round(
                 }
             };
             match event {
-                Event::AssistantResponse(resp) => text.push_str(&resp.content),
+                Event::AssistantResponse(resp) => {
+                    if !resp.content.is_empty() {
+                        reasoning.close(&thinking);
+                        text.push_str(&resp.content);
+                        if let Some((out, mode)) = progress.as_mut() {
+                            let delta = prefix.take(&text);
+                            if !delta.is_empty() {
+                                // Stable visible text rules out an empty-turn retry.
+                                out.send_reasoning(&mut reasoning, *mode).await;
+                                out.text_delta(delta).await;
+                            }
+                        }
+                    }
+                }
                 Event::ReasoningContent(r) => {
+                    // A late reasoning block must not interleave with an open text block.
+                    if prefix.sent > 0 {
+                        progress = None;
+                    }
                     if let Some(t) = &r.text {
                         thinking.push_str(t);
                     }
+                    if let Some(fragment) = r.signature {
+                        reasoning.signature.push_str(&fragment);
+                    }
+                    if let Some(data) = r.redacted_content.filter(|s| !s.is_empty()) {
+                        reasoning.close(&thinking);
+                        reasoning.blocks.push(json!({"type":"redacted_thinking","data":data}));
+                    }
                 }
                 Event::ToolUse(tu) => {
+                    progress = None;
+                    reasoning.close(&thinking);
                     let entry = buffers.entry(tu.tool_use_id.clone()).or_insert_with(|| {
                         order.push(tu.tool_use_id.clone());
                         (String::new(), String::new())
@@ -444,9 +557,12 @@ async fn decode_round(
         stream_error = Some(super::stream::REPEAT_GUARD_ERROR_MESSAGE.to_string());
     }
 
+    reasoning.close(&thinking);
     RoundOutcome {
         text,
         thinking,
+        reasoning,
+        streamed_bytes: prefix.sent,
         tool_uses,
         context_input_tokens,
         provider_token_usage,
@@ -485,6 +601,7 @@ async fn run_round(
     tracer: &RequestTracer,
     group: Option<&str>,
     tool_compatibility_mode: ToolCompatibilityMode,
+    progress: Option<(&mut WebSearchSseEmitter, ThinkingOutput)>,
 ) -> Result<(RoundOutcome, u64), RoundFailure> {
     let conversion = match convert_request_with_mode(payload, tool_compatibility_mode) {
         Ok(c) => c,
@@ -585,6 +702,7 @@ async fn run_round(
         &payload.model,
         &conversion.tool_name_map,
         tracer,
+        progress,
     )
     .await;
     // Carry the declared tool schemas so the flush step runs the shared `<invoke>` text
@@ -630,6 +748,11 @@ fn append_search_round(
 ) {
     // assistant: text + this round's web_search tool_use (Kiro history requires tool_use<->tool_result pairing)
     let mut assistant_content: Vec<Value> = Vec::new();
+    // The converter accepts just one complete native block in the current
+    // tool turn. Partial or interleaved reasoning stays out of Kiro history.
+    if !round.reasoning.unsigned && round.reasoning.blocks.len() == 1 {
+        assistant_content.extend_from_slice(&round.reasoning.blocks);
+    }
     if !round.text.is_empty() {
         assistant_content.push(json!({"type": "text", "text": round.text}));
     }
@@ -982,6 +1105,7 @@ struct WebSearchSseEmitter {
     sender: mpsc::Sender<Bytes>,
     next_block_index: i32,
     active_blocks: BTreeSet<i32>,
+    text_block: Option<i32>,
     terminal: bool,
 }
 
@@ -991,6 +1115,7 @@ impl WebSearchSseEmitter {
             sender,
             next_block_index: 0,
             active_blocks: BTreeSet::new(),
+            text_block: None,
             terminal: false,
         }
     }
@@ -1003,6 +1128,46 @@ impl WebSearchSseEmitter {
             .is_err()
         {
             tracing::debug!("web_search SSE receiver disconnected");
+        }
+    }
+
+    async fn send_reasoning(&mut self, reasoning: &mut SearchReasoning, mode: ThinkingOutput) {
+        if reasoning.sent_blocks == reasoning.blocks.len() { return; }
+        let blocks = reasoning.for_display(mode);
+        let (events, next) = build_sse_content_events(&blocks, self.next_block_index);
+        self.next_block_index = next;
+        reasoning.sent_blocks = reasoning.blocks.len();
+        for event in events {
+            self.send(event).await;
+        }
+    }
+
+    async fn text_delta(&mut self, text: &str) {
+        if text.is_empty() { return; }
+        let index = match self.text_block {
+            Some(index) => index,
+            None => {
+                let index = self.next_block_index;
+                self.next_block_index += 1;
+                self.active_blocks.insert(index);
+                self.text_block = Some(index);
+                self.send(SseEvent::new("content_block_start", json!({
+                    "type":"content_block_start","index":index,"content_block":{"type":"text","text":""}
+                }))).await;
+                index
+            }
+        };
+        self.send(SseEvent::new("content_block_delta", json!({
+            "type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}
+        }))).await;
+    }
+
+    async fn close_text(&mut self) {
+        if let Some(index) = self.text_block.take() {
+            self.active_blocks.remove(&index);
+            self.send(SseEvent::new("content_block_stop", json!({
+                "type":"content_block_stop","index":index
+            }))).await;
         }
     }
 
@@ -1296,6 +1461,7 @@ fn prepare_search(query: Option<String>, remaining: &mut Option<usize>) -> Resul
 }
 
 async fn execute_web_search(
+    policy: &super::search_policy::SearchPolicy,
     provider: &Arc<KiroProvider>,
     tool_use: &CompletedToolUse,
     tracer: &RequestTracer,
@@ -1320,9 +1486,12 @@ async fn execute_web_search(
         }
         Ok(query) => {
             log_normalized_web_search_query(tool_use, &query);
-            let (_, mcp_request) = websearch::create_mcp_request(&query);
+            let (_, mcp_request) = websearch::create_mcp_request(&policy.query(&query));
             Ok(match websearch::call_mcp_api(provider, &mcp_request, Some(tracer), group).await {
-                Ok(response) => websearch::parse_search_results(&response),
+                Ok(mut results) => {
+                    policy.process(&query, &mut results);
+                    Some(results)
+                }
                 Err(error) if websearch::is_no_results_mcp_error(&error) => {
                     tracing::warn!(
                         final_round,
@@ -1392,6 +1561,12 @@ pub(super) struct WebSearchRefusalFallback {
     pub conversation_id: String,
 }
 
+pub(super) struct SearchOptions {
+    pub policy: super::search_policy::SearchPolicy,
+    pub structured_schema: Option<Value>,
+    pub messages: bool,
+}
+
 /// web_search loop entry point
 ///
 /// Respect the same reasoning display policy across all rounds.
@@ -1408,6 +1583,7 @@ pub(super) async fn run_web_search_loop(
     key_id: u64,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<WebSearchRefusalFallback>,
+    options: SearchOptions,
 ) -> Response {
     if !payload.stream {
         let mut resp = run_web_search_loop_inner(
@@ -1422,6 +1598,7 @@ pub(super) async fn run_web_search_loop(
             thinking_output,
             None,
             refusal_fallback,
+            options,
         )
         .await;
         super::handlers::attach_custom_headers(
@@ -1463,6 +1640,7 @@ pub(super) async fn run_web_search_loop(
                 thinking_output,
                 Some(&mut emitter),
                 refusal_fallback,
+                options,
             ))
             .catch_unwind(),
         )
@@ -1514,6 +1692,7 @@ async fn run_web_search_loop_inner(
     thinking_output: ThinkingOutput,
     mut emitter: Option<&mut WebSearchSseEmitter>,
     mut refusal_fallback: Option<WebSearchRefusalFallback>,
+    options: SearchOptions,
 ) -> Response {
     let mut remaining = websearch::search_limit(&payload);
     let mut presentation: Vec<Value> = Vec::new();
@@ -1545,6 +1724,12 @@ async fn run_web_search_loop_inner(
                 tracer.as_ref(),
                 group.as_deref(),
                 tool_compatibility_mode,
+                // Once text has left the gateway a fallback cannot retract it.
+                if options.messages && options.structured_schema.is_none() && refusal_fallback.is_none() {
+                    emitter.as_deref_mut().map(|out| (out, thinking_output))
+                } else {
+                    None
+                },
             )
             .await
             {
@@ -1668,7 +1853,9 @@ async fn run_web_search_loop_inner(
             // or contradict the successful attempt's summary.
             // 追踪上游实际返回的字符数，与客户端是否显示正文无关。
             native_thinking_chars += round.thinking.chars().count() as u64;
-            if thinking_output == ThinkingOutput::Summarized && !round.thinking.is_empty() {
+            if thinking_output == ThinkingOutput::Summarized && !round.thinking.is_empty()
+                && (!options.messages || round.reasoning.blocks.is_empty() || round.reasoning.unsigned)
+            {
                 if !all_thinking.is_empty() {
                     all_thinking.push_str("\n\n");
                 }
@@ -1678,6 +1865,26 @@ async fn run_web_search_loop_inner(
             break round;
         };
 
+        let cite_answer = options.messages && options.structured_schema.is_none()
+            && round.stop_reason_override.is_none() && round.tool_uses.is_empty();
+        if let Some(out) = emitter.as_deref_mut() {
+            if cite_answer && let Some(index) = out.text_block {
+                for citation in options.policy.citations(&round.text[..round.streamed_bytes], &presentation) {
+                    out.send(citation_event(index, citation)).await;
+                }
+            }
+            out.close_text().await;
+        }
+        if options.messages {
+            if let Some(emitter) = emitter.as_deref_mut() {
+                emitter.send_reasoning(&mut round.reasoning, thinking_output).await;
+            } else {
+                presentation.extend(round.reasoning.for_display(thinking_output));
+            }
+        }
+        if !options.messages || thinking_output != ThinkingOutput::Summarized {
+            round.reasoning.blocks.clear();
+        }
         if thinking_output == ThinkingOutput::Omitted {
             super::stream::omit_initial_thinking(&mut round.text);
         }
@@ -1699,6 +1906,7 @@ async fn run_web_search_loop_inner(
                 Vec::with_capacity(round.tool_uses.len());
             for tu in &round.tool_uses {
                 match execute_web_search(
+                    &options.policy,
                     &provider,
                     tu,
                     tracer.as_ref(),
@@ -1744,6 +1952,7 @@ async fn run_web_search_loop_inner(
         for tu in &round.tool_uses {
             if tu.name == "web_search" {
                 match execute_web_search(
+                    &options.policy,
                     &provider,
                     tu,
                     tracer.as_ref(),
@@ -1771,8 +1980,9 @@ async fn run_web_search_loop_inner(
                 searched.push(Ok(None));
             }
         }
-        let content = build_flush_content(
-            presentation.clone(),
+        let answer_start = presentation.len();
+        let mut content = build_flush_content(
+            std::mem::take(&mut presentation),
             &round.text,
             &round.tool_uses,
             &searched,
@@ -1789,6 +1999,25 @@ async fn run_web_search_loop_inner(
             &content,
         );
 
+        // Never turn an incomplete answer, refusal, or a pending client tool call into JSON.
+        if stop_reason == "end_turn" && let Some(schema) = &options.structured_schema {
+            super::structured_rewrite::rewrite_content(&mut content, schema, &payload.model);
+        }
+
+        if round.streamed_bytes > 0 {
+            remove_sent_text(&mut content, &round.text[..round.streamed_bytes]);
+        }
+        if cite_answer && stop_reason == "end_turn" {
+            let (sources, answer) = content.split_at_mut(answer_start);
+            for block in answer {
+                if let Some(text) = block["text"].as_str() {
+                    let citations = options.policy.citations(text, sources);
+                    if !citations.is_empty() {
+                        block["citations"] = Value::Array(citations);
+                    }
+                }
+            }
+        }
         let final_usage = settlement.usage();
         let final_metering = settlement.response_metering(latest_metering.as_ref());
         use crate::admin::trace_db::returned_thinking_mode as rtm;
@@ -1948,6 +2177,13 @@ fn build_sse_events(
     events
 }
 
+fn citation_event(index: i32, citation: Value) -> SseEvent {
+    SseEvent::new("content_block_delta", json!({
+        "type":"content_block_delta", "index":index,
+        "delta":{"type":"citations_delta","citation":citation}
+    }))
+}
+
 fn build_sse_content_events(content: &[Value], start_index: i32) -> (Vec<SseEvent>, i32) {
     let mut events = Vec::new();
     let mut next_index = start_index;
@@ -1955,13 +2191,30 @@ fn build_sse_content_events(content: &[Value], start_index: i32) -> (Vec<SseEven
         let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if !matches!(
             btype,
-            "text" | "tool_use" | "server_tool_use" | "web_search_tool_result"
+            "text" | "thinking" | "redacted_thinking" | "tool_use" | "server_tool_use" | "web_search_tool_result"
         ) {
             continue;
         }
         let index = next_index;
         next_index += 1;
         match btype {
+            "thinking" => {
+                events.push(SseEvent::new("content_block_start", json!({
+                    "type":"content_block_start","index":index,
+                    "content_block":{"type":"thinking","thinking":"","signature":""}
+                })));
+                for delta in [
+                    json!({"type":"thinking_delta","thinking":block["thinking"]}),
+                    json!({"type":"signature_delta","signature":block["signature"]}),
+                ] {
+                    events.push(SseEvent::new("content_block_delta", json!({
+                        "type":"content_block_delta","index":index,"delta":delta
+                    })));
+                }
+                events.push(SseEvent::new("content_block_stop", json!({
+                    "type":"content_block_stop","index":index
+                })));
+            }
             "text" => {
                 let text = block.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 events.push(SseEvent::new(
@@ -1978,6 +2231,9 @@ fn build_sse_content_events(content: &[Value], start_index: i32) -> (Vec<SseEven
                         "delta": {"type": "text_delta", "text": text}
                     }),
                 ));
+                for citation in block["citations"].as_array().into_iter().flatten() {
+                    events.push(citation_event(index, citation.clone()));
+                }
                 events.push(SseEvent::new(
                     "content_block_stop",
                     json!({
@@ -2011,7 +2267,7 @@ fn build_sse_content_events(content: &[Value], start_index: i32) -> (Vec<SseEven
                     }),
                 ));
             }
-            "server_tool_use" | "web_search_tool_result" => {
+            "redacted_thinking" | "server_tool_use" | "web_search_tool_result" => {
                 events.push(SseEvent::new(
                     "content_block_start",
                     json!({
@@ -2100,6 +2356,23 @@ mod tests {
         assert_eq!(tool_query(&tu_with_input(json!({"query": "   "}))), None);
         assert_eq!(tool_query(&tu_with_input(json!({"query": 42}))), None);
         assert_eq!(tool_query(&tu_with_input(json!({"other": true}))), None);
+    }
+
+    #[test]
+    fn incremental_prefix_does_not_emit_partial_xml_or_invoke_preambles() {
+        for tail in ["<inv", "call\n<invoke", "car", "count", "<tool_use>"] {
+            let mut prefix = TextPrefix::default();
+            let mut answer = String::new();
+            let mut shown = String::new();
+            for ch in format!("工具 📚\n{tail}").chars() {
+                answer.push(ch);
+                shown.push_str(prefix.take(&answer));
+            }
+            assert_eq!(shown, "工具 📚");
+            let mut blocks = vec![json!({"type":"text","text":answer})];
+            remove_sent_text(&mut blocks,&shown);
+            assert_eq!(blocks[0]["text"],format!("\n{tail}"));
+        }
     }
 
     #[test]
@@ -2486,6 +2759,8 @@ mod tests {
         RoundOutcome {
             text: text.to_string(),
             thinking: String::new(),
+            reasoning: Default::default(),
+            streamed_bytes: 0,
             tool_uses,
             context_input_tokens: None,
             provider_token_usage: None,
@@ -2634,6 +2909,7 @@ mod tests {
                 published_date: None,
                 id: None,
                 domain: None,
+                context: None,
                 max_verbatim_word_limit: None,
                 public_domain: None,
             }],
@@ -2743,6 +3019,7 @@ mod tests {
                 published_date: None,
                 id: None,
                 domain: None,
+                context: None,
                 max_verbatim_word_limit: None,
                 public_domain: None,
             }],

@@ -255,6 +255,7 @@ pub async fn post_responses(
         Extension(key_ctx),
         MessagesJson(anthropic_req, None),
         MessageSource::Responses,
+        false,
     )
     .await;
 
@@ -457,6 +458,8 @@ fn responses_to_anthropic(
                 description: "Placeholder tool; never call this.".to_string(),
                 input_schema: Default::default(),
                 max_uses: None,
+                allowed_domains: None,
+                blocked_domains: None,
                 cache_control: None,
             });
             tool_list.push(native_web_search_tool());
@@ -538,6 +541,8 @@ fn native_web_search_tool() -> Tool {
         description: String::new(),
         input_schema: Default::default(),
         max_uses: Some(5),
+        allowed_domains: None,
+        blocked_domains: None,
         cache_control: None,
     }
 }
@@ -604,6 +609,8 @@ fn convert_responses_tools(
                     description,
                     input_schema,
                     max_uses: None,
+                    allowed_domains: None,
+                    blocked_domains: None,
                     cache_control: None,
                 });
             }
@@ -661,6 +668,8 @@ fn convert_responses_tools(
                     description,
                     input_schema,
                     max_uses: None,
+                    allowed_domains: None,
+                    blocked_domains: None,
                     cache_control: None,
                 });
             }

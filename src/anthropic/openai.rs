@@ -151,6 +151,7 @@ pub async fn post_chat_completions(
         MessageSource::Chat {
             stream_native_reasoning: want_stream && !reasoning_explicitly_disabled,
         },
+        false,
     )
     .await;
 
@@ -583,6 +584,8 @@ pub(super) fn convert_tools(tools: &[Value]) -> Vec<Tool> {
             description,
             input_schema,
             max_uses: None,
+            allowed_domains: None,
+            blocked_domains: None,
             cache_control,
         });
     }

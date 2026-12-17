@@ -77,7 +77,7 @@ pub struct McpContent {
 }
 
 /// WebSearch 搜索结果
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[allow(dead_code)]
 pub struct WebSearchResults {
     pub results: Vec<WebSearchResult>,
@@ -98,6 +98,8 @@ pub struct WebSearchResult {
     pub published_date: Option<i64>,
     pub id: Option<String>,
     pub domain: Option<String>,
+    #[serde(skip)]
+    pub context: Option<String>,
     #[serde(rename = "maxVerbatimWordLimit")]
     pub max_verbatim_word_limit: Option<i32>,
     #[serde(rename = "publicDomain")]
@@ -266,13 +268,17 @@ pub fn create_mcp_request(query: &str) -> (String, McpRequest) {
 /// 解析 MCP 响应中的搜索结果
 pub fn parse_search_results(mcp_response: &McpResponse) -> Option<WebSearchResults> {
     let result = mcp_response.result.as_ref()?;
+    if result.is_error {
+        return None;
+    }
     let content = result.content.first()?;
 
     if content.content_type != "text" {
         return None;
     }
 
-    serde_json::from_str(&content.text).ok()
+    let parsed: WebSearchResults = serde_json::from_str(&content.text).ok()?;
+    parsed.error.as_deref().is_none_or(|e| e.trim().is_empty()).then_some(parsed)
 }
 
 /// 生成 WebSearch SSE 响应流
@@ -511,7 +517,7 @@ fn websearch_result_content(search_results: &Option<WebSearchResults>) -> Vec<Va
                         "type": "web_search_result",
                         "title": result.title,
                         "url": result.url,
-                        "encrypted_content": result.snippet.clone().unwrap_or_default(),
+                        "encrypted_content": result.context.as_ref().or(result.snippet.as_ref()).map(String::as_str).unwrap_or_default(),
                         "page_age": page_age
                     })
                 })
@@ -545,10 +551,11 @@ fn build_websearch_content(
 }
 
 fn finish_mcp_call(
-    result: anyhow::Result<McpResponse>,
+    result: anyhow::Result<WebSearchResults>,
 ) -> Result<Option<WebSearchResults>, Response> {
     match result {
-        Ok(response) => Ok(parse_search_results(&response)),
+        Ok(results) => Ok(Some(results)),
+        Err(error) if is_no_results_mcp_error(&error) => Ok(None),
         Err(error) => {
             tracing::warn!("MCP API 调用失败: {}", error);
             Err(super::handlers::map_provider_error(error))
@@ -601,6 +608,7 @@ pub async fn handle_websearch_request(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     payload: &MessagesRequest,
     input_tokens: i32,
+    policy: &super::search_policy::SearchPolicy,
     group: Option<&str>,
 ) -> Response {
     // 1. 提取搜索查询
@@ -621,14 +629,19 @@ pub async fn handle_websearch_request(
     tracing::info!(query = %query, "处理 WebSearch 请求");
 
     // 2. 创建 MCP 请求
-    let (tool_use_id, mcp_request) = create_mcp_request(&query);
+    let (tool_use_id, mcp_request) = create_mcp_request(&policy.query(&query));
 
     // 3. 纯搜索只调用一次 MCP，同样遵守请求上限。
     let search_results = if search_limit(payload) == Some(0) {
         Err("max_uses_exceeded")
     } else {
         match finish_mcp_call(call_mcp_api(&provider, &mcp_request, None, group).await) {
-            Ok(results) => Ok(results),
+            Ok(mut results) => {
+                if let Some(found) = &mut results {
+                    policy.process(&query, found);
+                }
+                Ok(results)
+            }
             Err(response) => return response,
         }
     };
@@ -650,34 +663,22 @@ pub(crate) async fn call_mcp_api(
     request: &McpRequest,
     sink: Option<&dyn TraceSink>,
     group: Option<&str>,
-) -> anyhow::Result<McpResponse> {
+) -> anyhow::Result<WebSearchResults> {
     let request_body = serde_json::to_string(request)?;
-
-    tracing::debug!("MCP request: {}", request_body);
-
-    if let Some(sink) = sink {
-        return provider
-            .call_mcp_with_trace(
-                &request_body,
-                sink,
-                group,
-                parse_mcp_response,
-                is_no_results_mcp_error,
-            )
-            .await;
-    }
-
-    let result = provider.call_mcp(&request_body, group).await?;
-    let _in_flight = result._in_flight;
-    let body = result.response.text().await?;
-    parse_mcp_response(&body)
+    provider.call_mcp_with_trace(
+        &request_body,
+        sink,
+        group,
+        |body| parse_mcp_response(body, &request.id),
+        is_no_results_mcp_error,
+    ).await
 }
 
-fn parse_mcp_response(body: &str) -> anyhow::Result<McpResponse> {
-    tracing::debug!("MCP response: {}", body);
-
-    let mcp_response: McpResponse = serde_json::from_str(body)?;
-
+fn parse_mcp_response(body: &str, expected_id: &str) -> anyhow::Result<WebSearchResults> {
+    let mcp_response: McpResponse = serde_json::from_str(body)
+        .map_err(|_| anyhow::anyhow!("MCP error: malformed response"))?;
+    anyhow::ensure!(mcp_response.jsonrpc == "2.0" && mcp_response.id == expected_id,
+        "MCP error: response version or request ID mismatch");
     if let Some(ref error) = mcp_response.error {
         anyhow::bail!(
             "MCP error: {} - {}",
@@ -686,13 +687,12 @@ fn parse_mcp_response(body: &str) -> anyhow::Result<McpResponse> {
         );
     }
 
-    Ok(mcp_response)
+    parse_search_results(&mcp_response)
+        .ok_or_else(|| anyhow::anyhow!("MCP error: failed tool call or invalid search results"))
 }
 
 pub(crate) fn is_no_results_mcp_error(error: &anyhow::Error) -> bool {
-    error
-        .to_string()
-        .contains("MCP error: -32602 - Tool returned no results")
+    error.to_string().trim() == "MCP error: -32602 - Tool returned no results"
 }
 
 #[cfg(test)]
@@ -711,7 +711,7 @@ mod tests {
     #[test]
     fn parse_mcp_response_rejects_json_rpc_errors() {
         let error = parse_mcp_response(
-            r#"{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"search failed"}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"search failed"}}"#, "1",
         )
         .unwrap_err();
 
@@ -720,18 +720,40 @@ mod tests {
 
     #[test]
     fn parse_mcp_response_rejects_malformed_bodies() {
-        assert!(parse_mcp_response("not-json").is_err());
+        assert!(parse_mcp_response("not-json", "1").is_err());
+    }
+
+    #[test]
+    fn search_does_not_treat_a_wrong_envelope_or_invalid_payload_as_no_results() {
+        let valid = json!({"jsonrpc":"2.0","id":"x","result":{
+            "isError":false, "content":[{"type":"text","text":r#"{"results":[]}"#}]
+        }});
+        for (pointer, bad) in [
+            ("/id",json!("other")), ("/jsonrpc",json!("1.0")),
+            ("/result/isError",json!(true)), ("/result/content",json!([])),
+            ("/result/content/0/type",json!("image")),
+            ("/result/content/0/text",json!(r#"{"results":[],"error":"failed"}"#)),
+            ("/result/content/0/text",json!("{")),
+        ] {
+            let mut body = valid.clone();
+            *body.pointer_mut(pointer).unwrap() = bad;
+            let error = parse_mcp_response(&body.to_string(),"x").unwrap_err();
+            assert!(!is_no_results_mcp_error(&error));
+        }
+        let empty = json!({"jsonrpc":"2.0","id":"x","error":{
+            "code":-32602,"message":"Tool returned no results"
+        }});
+        assert!(finish_mcp_call(parse_mcp_response(&empty.to_string(),"x")).unwrap().is_none());
     }
 
     #[test]
     fn parse_mcp_response_accepts_successful_results() {
         let response = parse_mcp_response(
-            r#"{"jsonrpc":"2.0","id":"1","error":null,"result":{"content":[],"isError":false}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","error":null,"result":{"content":[{"type":"text","text":"{\"results\":[]}"}],"isError":false}}"#, "1",
         )
         .unwrap();
 
-        assert!(response.error.is_none());
-        assert!(response.result.is_some());
+        assert!(response.results.is_empty());
     }
 
     #[tokio::test]
@@ -824,6 +846,8 @@ mod tests {
                 description: String::new(),
                 input_schema: Default::default(),
                 max_uses: Some(8),
+                allowed_domains: None,
+                blocked_domains: None,
                 cache_control: None,
             }]),
             tool_choice: None,
@@ -857,6 +881,8 @@ mod tests {
                     description: String::new(),
                     input_schema: Default::default(),
                     max_uses: Some(8),
+                    allowed_domains: None,
+                    blocked_domains: None,
                     cache_control: None,
                 },
                 Tool {
@@ -865,6 +891,8 @@ mod tests {
                     description: "Other tool".to_string(),
                     input_schema: Default::default(),
                     max_uses: None,
+                    allowed_domains: None,
+                    blocked_domains: None,
                     cache_control: None,
                 },
             ]),
@@ -901,6 +929,8 @@ mod tests {
                     description: "Regular client-side search tool".to_string(),
                     input_schema: Default::default(),
                     max_uses: None,
+                    allowed_domains: None,
+                    blocked_domains: None,
                     cache_control: None,
                 },
                 Tool {
@@ -909,6 +939,8 @@ mod tests {
                     description: "Other tool".to_string(),
                     input_schema: Default::default(),
                     max_uses: None,
+                    allowed_domains: None,
+                    blocked_domains: None,
                     cache_control: None,
                 },
             ]),
@@ -1055,6 +1087,7 @@ mod tests {
                 published_date: None,
                 id: None,
                 domain: None,
+                context: None,
                 max_verbatim_word_limit: None,
                 public_domain: None,
             }],

@@ -30,6 +30,7 @@ mod nonstream;
 mod openai;
 mod pdf;
 mod responses;
+mod search_policy;
 mod signature;
 pub(crate) mod router;
 mod structured_output;

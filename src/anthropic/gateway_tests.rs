@@ -31,6 +31,7 @@ use serde_json::json;
 
 #[path = "chat_stream_gateway_tests.rs"]
 mod chat_stream_tests;
+mod search_tests;
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
@@ -45,6 +46,9 @@ use std::{
 #[derive(Clone, Copy)]
 enum Mode {
     SearchAfterInvalidInput,
+    SearchSigned,
+    SearchGated,
+    SearchToolError,
     ReviewSuspended,
     ReviewRepetition,
     ReviewEndTurn,
@@ -561,6 +565,45 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
             if let Some(value) = parsed_body.clone() { seen_bodies.lock().push(value); }
             connections.lock().insert(peer);
             if headers.get("connection").is_some_and(|v| v == "close") { close.fetch_add(1, Ordering::Relaxed); }
+            if matches!(mode, Mode::SearchSigned | Mode::SearchGated | Mode::SearchToolError) {
+                let request = parsed_body.as_ref().unwrap();
+                if request["method"] == "tools/call" {
+                    let results = json!({"results":[
+                        {"url":"https://www.example.org/a","title":"Reference","snippet":"verified evidence"},
+                        {"url":"https://blocked.example.org/a","title":"Forbidden","snippet":"blocked evidence"},
+                        {"url":"https://fakeexample.org/a","title":"Impostor","domain":"example.org"}
+                    ]});
+                    return Response::new(Body::from(json!({
+                        "id":request["id"],"jsonrpc":"2.0",
+                        "result":{"isError":matches!(mode, Mode::SearchToolError),
+                            "content":[{"type":"text","text":results.to_string()}]}
+                    }).to_string()));
+                }
+                let first = calls.load(Ordering::Relaxed) == 1;
+                if matches!(mode, Mode::SearchGated) && !first {
+                    let chunks = stream::once(async {
+                        Ok::<_, Infallible>(frame("assistantResponseEvent", json!({"content":"搜索答案 🌏"})))
+                    }).chain(stream::once(async move {
+                        release_arguments.notified().await;
+                        Ok::<_, Infallible>(frame("assistantResponseEvent", json!({"content":" 结束。"})))
+                    }));
+                    return Response::new(Body::from_stream(chunks));
+                }
+                let mut bytes = Vec::new();
+                if matches!(mode, Mode::SearchSigned) {
+                    let (text, sig) = if first { ("initial plan", "a-") } else { ("final plan", "b-") };
+                    bytes.extend(frame("reasoningContentEvent", json!({"text":text,"signature":sig})));
+                    bytes.extend(frame("reasoningContentEvent", json!({"signature":"tail"})));
+                }
+                if first {
+                    bytes.extend(frame("toolUseEvent", json!({
+                        "name":"web_search","toolUseId":"lookup","input":r#"{"query":"rust"}"#,"stop":true
+                    })));
+                } else {
+                    bytes.extend(frame("assistantResponseEvent", json!({"content":r#"Answer: {"ok":true} [source](https://www.example.org/a) [other](https://elsewhere.test/)"#})));
+                }
+                return Response::new(Body::from(bytes));
+            }
             if matches!(mode, Mode::SearchAfterInvalidInput) {
                 let request = parsed_body.as_ref().unwrap();
                 if request["method"] == "tools/call" {

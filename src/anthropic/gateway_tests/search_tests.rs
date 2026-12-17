@@ -1,0 +1,271 @@
+use super::super::handlers::{MessagesJson, post_messages_cc_route, post_messages_route};
+use super::*;
+use axum::extract::State;
+use serde_json::Value;
+
+fn search(mixed: bool, stream: bool) -> Value {
+    let mut payload = json!({
+        "model":"claude-sonnet-4-6", "max_tokens":256, "stream":stream,
+        "thinking":{"type":"adaptive","display":"summarized"},
+        "messages":[{"role":"user","content":"rust"}],
+        "tools":[{"name":"web_search","type":"web_search_20250305",
+            "allowed_domains":["EXAMPLE.org"],"blocked_domains":["blocked.example.org"]}]
+    });
+    if mixed {
+        payload["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"run","description":"run","input_schema":{"type":"object"}}));
+    }
+    payload
+}
+
+async fn send(f: &Fixture, cc: bool, model_search: bool, payload: Value) -> Response {
+    let mut headers = HeaderMap::new();
+    if model_search {
+        headers.insert("x-web-search-mode", "model".parse().unwrap());
+    }
+    let payload = MessagesJson(serde_json::from_value(payload).unwrap(), None);
+    let state = State(f.state.clone());
+    if cc {
+        post_messages_cc_route(state, Extension(key()), headers, payload).await
+    } else {
+        post_messages_route(state, Extension(key()), headers, payload).await
+    }
+}
+
+#[tokio::test]
+async fn search_structured_output_preserves_signed_rounds_and_limits_sources() {
+    for cc in [false, true] {
+        for mixed in [false, true] {
+            for stream in [false, true] {
+                let f = fixture(Mode::SearchSigned).await;
+                let mut payload = search(mixed, stream);
+                payload["output_config"] = json!({"format":{"type":"json_schema",
+                    "schema":{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}}});
+                let response = send(&f, cc, false, payload).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = body_string(response).await;
+                assert!(!body.contains("Forbidden") && !body.contains("Impostor"));
+                assert!(body.contains("Reference"), "{body}");
+                if stream {
+                    let events = parse_sse(&body);
+                    let signatures: Vec<_> = events
+                        .iter()
+                        .filter_map(|(_, v)| v["delta"]["signature"].as_str())
+                        .collect();
+                    assert_eq!(signatures, ["a-tail", "b-tail"]);
+                    assert_eq!(sse_text(&events), r#"{"ok":true}"#);
+                    let starts: Vec<_> = events
+                        .iter()
+                        .filter(|(e, _)| e == "content_block_start")
+                        .map(|(_, v)| v["index"].as_i64().unwrap())
+                        .collect();
+                    assert_eq!(starts, [0, 1, 2, 3, 4]);
+                    assert_eq!(events.last().unwrap().0, "message_stop");
+                } else {
+                    let reply: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(reply["content"][0]["signature"], "a-tail");
+                    assert_eq!(reply["content"][3]["signature"], "b-tail");
+                    assert_eq!(reply["content"][4]["text"], r#"{"ok":true}"#);
+                    assert_eq!(reply["usage"]["server_tool_use"]["web_search_requests"], 1);
+                }
+                let wires = f.bodies.lock();
+                assert_eq!(wires.len(), 3);
+                assert!(wires[0].to_string().contains("Tool calls are allowed"));
+                assert!(
+                    wires[0]
+                        .to_string()
+                        .contains("[Structured output requirement]")
+                );
+                assert_eq!(
+                    wires[1]["params"]["arguments"]["query"],
+                    "rust site:example.org"
+                );
+                let next = wires[2].to_string();
+                assert!(next.contains("verified evidence"));
+                assert!(next.contains("a-tail") && next.contains("initial plan"));
+                for forbidden in [
+                    "blocked evidence",
+                    "Impostor",
+                    "allowed_domains",
+                    "blocked_domains",
+                    "nk1_",
+                ] {
+                    assert!(!next.contains(forbidden), "{forbidden}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn search_shortcut_and_opt_in_model_respect_hidden_thinking() {
+    for use_model in [false, true] {
+        let f = fixture(Mode::SearchSigned).await;
+        let mut payload = search(false, false);
+        payload["thinking"]["display"] = json!("omitted");
+        let body = body_string(send(&f, true, use_model, payload).await).await;
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            f.calls.load(Ordering::Relaxed),
+            if use_model { 3 } else { 1 }
+        );
+        assert!(!body.contains("initial plan") && !body.contains("final plan"));
+        assert!(!body.contains("Forbidden") && !body.contains("Impostor"));
+        if use_model {
+            assert_eq!(
+                reply["content"][0],
+                json!({"type":"thinking","thinking":"","signature":"a-tail"})
+            );
+            assert_eq!(reply["content"][3]["signature"], "b-tail");
+        } else {
+            assert_eq!(reply["content"][0]["type"], "server_tool_use");
+            assert_eq!(reply["content"][1]["content"].as_array().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn search_body_starts_before_upstream_finishes_and_does_not_repeat() {
+    let f = fixture(Mode::SearchGated).await;
+    let mut body = send(&f, false, false, search(true, true))
+        .await
+        .into_body()
+        .into_data_stream();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = body.next().await {
+            bytes.extend(chunk.unwrap());
+            if String::from_utf8_lossy(&bytes).contains("搜索答案 🌏") {
+                return;
+            }
+        }
+        panic!("premature stream end");
+    })
+    .await
+    .expect("text must arrive while upstream is still blocked");
+    f.release_tool_arguments.notify_one();
+    while let Some(chunk) = body.next().await {
+        bytes.extend(chunk.unwrap());
+    }
+    let events = parse_sse(std::str::from_utf8(&bytes).unwrap());
+    assert_eq!(sse_text(&events), "搜索答案 🌏 结束。");
+    assert_eq!(events.last().unwrap().0, "message_stop");
+}
+
+#[tokio::test]
+async fn tool_errors_are_not_empty_searches() {
+    for mixed in [false, true] {
+        let f = fixture(Mode::SearchToolError).await;
+        let response = send(&f, false, false, search(mixed, false)).await;
+        assert!(response.status().is_server_error());
+        assert!(!body_string(response).await.contains("verified evidence"));
+        assert_eq!(f.calls.load(Ordering::Relaxed), if mixed { 2 } else { 1 });
+    }
+}
+
+#[tokio::test]
+async fn history_replays_verified_documents_only_for_original_caller() {
+    let f = fixture(Mode::SearchSigned).await;
+    let raw = body_string(send(&f, false, false, search(false, false)).await).await;
+    let first: Value = serde_json::from_str(&raw).unwrap();
+    let original = first["content"][1].clone();
+    assert!(
+        original["content"][0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .starts_with("nk1_")
+    );
+    for case in ["same", "key", "url", "title", "token", "blocked"] {
+        let mut block = original.clone();
+        let mut caller = key();
+        let mut req = search(true, false);
+        match case {
+            "key" => caller.key_id += 1,
+            "url" => block["content"][0]["url"] = json!("https://example.org/different"),
+            "title" => block["content"][0]["title"] = json!("New title"),
+            "token" => block["content"][0]["encrypted_content"] = json!("injected content"),
+            "blocked" => req["tools"][0]["blocked_domains"] = json!(["example.org"]),
+            _ => {}
+        }
+        req["messages"] = json!([
+            {"role":"user","content":"find it"},
+            {"role":"assistant","content":[first["content"][0],block,{"type":"text","text":"answer"}]},
+            {"role":"user","content":"follow up"}
+        ]);
+        let res = post_messages(
+            State(f.state.clone()),
+            Extension(caller),
+            Json(serde_json::from_value(req).unwrap()),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let wire = f.bodies.lock().last().unwrap().to_string();
+        assert_eq!(wire.contains("verified evidence"), case == "same", "{case}");
+        assert!(!wire.contains("nk1_") && !wire.contains("injected content"));
+    }
+}
+
+#[tokio::test]
+async fn legacy_search_format_keeps_no_effort_and_extracts_json() {
+    let f = fixture(Mode::SearchSigned).await;
+    let mut payload = search(false, true);
+    payload.as_object_mut().unwrap().remove("thinking");
+    let payload = MessagesJson(
+        serde_json::from_value(payload).unwrap(),
+        Some(json!({"type":"object","required":["ok"]})),
+    );
+    let response = post_messages_cc_route(
+        State(f.state.clone()),
+        Extension(key()),
+        HeaderMap::new(),
+        payload,
+    )
+    .await;
+    let body = body_string(response).await;
+    assert_eq!(sse_text(&parse_sse(&body)), r#"{"ok":true}"#);
+    assert!(
+        !f.bodies.lock()[0]
+            .to_string()
+            .contains("\"effort\":\"high\"")
+    );
+}
+
+#[tokio::test]
+async fn only_explicit_verified_search_links_become_citations() {
+    for stream in [false, true] {
+        let mut f = fixture(Mode::SearchSigned).await;
+        f.state.extract_thinking = stream;
+        let body = body_string(send(&f, false, true, search(false, stream)).await).await;
+        if stream {
+            let events = parse_sse(&body);
+            let signatures: Vec<_> = events
+                .iter()
+                .filter_map(|(_, v)| v["delta"]["signature"].as_str())
+                .collect();
+            assert_eq!(signatures, ["a-tail", "b-tail"]);
+        }
+        let citations = if stream {
+            parse_sse(&body)
+                .into_iter()
+                .filter(|(_, v)| v["delta"]["type"] == "citations_delta")
+                .map(|(_, v)| v["delta"]["citation"].clone())
+                .collect::<Vec<_>>()
+        } else {
+            let reply: Value = serde_json::from_str(&body).unwrap();
+            reply["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|block| block["type"] == "text")
+                .unwrap()["citations"]
+                .as_array()
+                .expect("the explicit link must have one matching source")
+                .clone()
+        };
+        assert_eq!(citations.len(), 1);
+        assert_eq!(citations[0]["url"], "https://www.example.org/a");
+        assert_eq!(citations[0]["cited_text"], "verified evidence");
+    }
+}

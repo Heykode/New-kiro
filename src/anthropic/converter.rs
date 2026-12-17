@@ -3994,6 +3994,8 @@ mod tests {
             input_schema: schema,
             tool_type: None,
             max_uses: None,
+            allowed_domains: None,
+            blocked_domains: None,
             cache_control: None,
         }
     }
@@ -4313,6 +4315,8 @@ mod tests {
                 input_schema: schema,
                 tool_type: None,
                 max_uses: None,
+                allowed_domains: None,
+                blocked_domains: None,
                 cache_control: None,
             }]),
             thinking: None,
@@ -4381,6 +4385,8 @@ mod tests {
                 input_schema: schema,
                 tool_type: None,
                 max_uses: None,
+                allowed_domains: None,
+                blocked_domains: None,
                 cache_control: None,
             }]),
             thinking: None,
