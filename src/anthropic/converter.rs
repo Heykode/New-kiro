@@ -2471,6 +2471,7 @@ fn merge_trailing_user_messages(
     }
     let mut out = messages[..start].to_vec();
     out.push(super::types::Message {
+        clear_at: None,
         role: "user".to_string(),
         content: serde_json::Value::Array(blocks),
     });
@@ -2505,12 +2506,16 @@ fn normalize_system_messages(
             out.push(m.clone());
             continue;
         }
+        if m.expired() {
+            continue;
+        }
         let text = system_message_text(&m.content);
         if text.trim().is_empty() {
             tracing::debug!("丢弃没有文本的 system 消息");
             continue;
         }
         out.push(super::types::Message {
+            clear_at: None,
             role: "user".to_string(),
             content: serde_json::json!([{
                 "type": "text",
@@ -3315,6 +3320,7 @@ mod tests {
             model: model.to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!("test"),
             }],
@@ -4078,6 +4084,7 @@ mod tests {
 
         for pages in [serde_json::json!("1-3"), serde_json::json!("")] {
             let msg = AnthropicMessage {
+                clear_at: None,
                 role: "assistant".to_string(),
                 content: serde_json::json!([
                     {"type": "tool_use", "id": "toolu_01PDF", "name": "Read",
@@ -4164,6 +4171,7 @@ mod tests {
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!("hi"),
             }],
@@ -4198,6 +4206,7 @@ mod tests {
             max_tokens: 1024,
             messages: vec![
                 AnthropicMessage {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!("test"),
                 },
@@ -4250,10 +4259,12 @@ mod tests {
             max_tokens: 1024,
             messages: vec![
                 AnthropicMessage {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!("use the tool"),
                 },
                 AnthropicMessage {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!([
                         {"type": "text", "text": "calling tool"},
@@ -4261,6 +4272,7 @@ mod tests {
                     ]),
                 },
                 AnthropicMessage {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!([
                         {"type": "tool_result", "tool_use_id": "toolu_01", "content": "done"}
@@ -4440,10 +4452,12 @@ mod tests {
             max_tokens: 1024,
             messages: vec![
                 AnthropicMessage {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!("Read the file"),
                 },
                 AnthropicMessage {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!([
                         {"type": "text", "text": "I'll read the file."},
@@ -4451,6 +4465,7 @@ mod tests {
                     ]),
                 },
                 AnthropicMessage {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!([
                         {"type": "tool_result", "tool_use_id": "tool-1", "content": "file content"}
@@ -4539,6 +4554,7 @@ mod tests {
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!("Hello"),
             }],
@@ -4590,6 +4606,7 @@ mod tests {
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!("Hello"),
             }],
@@ -4824,6 +4841,7 @@ mod tests {
         // 测试仅包含 tool_use 的 assistant 消息（无 text 块）
         // Kiro API 要求 content 字段不能为空
         let msg = AnthropicMessage {
+            clear_at: None,
             role: "assistant".to_string(),
             content: serde_json::json!([
                 {"type": "tool_use", "id": "toolu_01ABC", "name": "read_file", "input": {"path": "/test.txt"}}
@@ -4865,6 +4883,7 @@ mod tests {
 
         // 测试同时包含 text 和 tool_use 的 assistant 消息
         let msg = AnthropicMessage {
+            clear_at: None,
             role: "assistant".to_string(),
             content: serde_json::json!([
                 {"type": "text", "text": "Let me read that file for you."},
@@ -4980,6 +4999,7 @@ mod tests {
         use super::super::types::Message as AnthropicMessage;
 
         let msg1 = AnthropicMessage {
+            clear_at: None,
             role: "assistant".to_string(),
             content: serde_json::json!([
                 {"type": "thinking", "thinking": "Let me think about this..."},
@@ -4988,6 +5008,7 @@ mod tests {
         };
 
         let msg2 = AnthropicMessage {
+            clear_at: None,
             role: "assistant".to_string(),
             content: serde_json::json!([
                 {"type": "thinking", "thinking": "I should read the file."},
@@ -5026,10 +5047,12 @@ mod tests {
             max_tokens: 1024,
             messages: vec![
                 AnthropicMessage {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!("Read the config file"),
                 },
                 AnthropicMessage {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!([
                         {"type": "thinking", "thinking": "I need to read the file..."},
@@ -5037,6 +5060,7 @@ mod tests {
                     ]),
                 },
                 AnthropicMessage {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!([
                         {"type": "thinking", "thinking": "Let me read the config."},
@@ -5045,6 +5069,7 @@ mod tests {
                     ]),
                 },
                 AnthropicMessage {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!([
                         {"type": "tool_result", "tool_use_id": "toolu_01XYZ", "content": "{\"key\": \"value\"}"}
@@ -5092,16 +5117,19 @@ mod tests {
             max_tokens: 1024,
             messages: vec![
                 AnthropicMessage {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!("take a screenshot"),
                 },
                 AnthropicMessage {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!([
                         {"type": "tool_use", "id": "tool-1", "name": "screenshot", "input": {}}
                     ]),
                 },
                 AnthropicMessage {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!([
                         {"type": "tool_result", "tool_use_id": "tool-1", "content": [
@@ -5149,16 +5177,19 @@ mod tests {
             max_tokens: 1024,
             messages: vec![
                 AnthropicMessage {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!("read the file"),
                 },
                 AnthropicMessage {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!([
                         {"type": "tool_use", "id": "tool-1", "name": "read", "input": {"path": "/a.txt"}}
                     ]),
                 },
                 AnthropicMessage {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!([
                         {"type": "tool_result", "tool_use_id": "tool-1", "content": "file content"}
@@ -5661,6 +5692,55 @@ mod tests {
             assert!(body.contains("OLD_TURN_PLAN_35"));
             assert!(!body.contains("<thinking>"));
             assert!(!body.contains("\"T1\"") && !body.contains("\"T2\""));
+        }
+
+        #[test]
+        fn scoped_reminder_expires_only_after_an_assistant_and_a_new_user() {
+            let mut messages = vec![
+                json!({"role":"user", "content":"question"}),
+                json!({"role":"system", "content":"ALWAYS_14", "clear_at":"never"}),
+                json!({"role":"system", "content":"TEMP_14", "clear_at":"next_user_message"}),
+            ];
+            let check = |messages: &[serde_json::Value], visible: bool| {
+                let req =
+                    request_from_json(json!({"model":"claude-opus-5.5", "messages":messages}));
+                let r = convert_request(&req).unwrap();
+                let body = serde_json::to_string(&r.conversation_state).unwrap();
+                assert!(body.contains("ALWAYS_14"));
+                assert_eq!(body.contains("TEMP_14"), visible);
+                assert_eq!(
+                    serde_json::to_value(&req.messages).unwrap(),
+                    json!(messages)
+                );
+            };
+            check(&messages, true);
+            messages.push(json!({"role":"assistant","content":"answer"}));
+            check(&messages, true);
+            messages.push(json!({"role":"user","content":"next question"}));
+            check(&messages, false);
+        }
+
+        #[test]
+        fn scoped_reminder_clears_on_client_tool_result_without_losing_the_tool_pair() {
+            let result = convert(json!({
+                "model":"claude-opus-5.5",
+                "tools":[{"name":"lookup","description":"find","input_schema":{"type":"object"}}],
+                "messages":[
+                    {"role":"user","content":"find it"},
+                    {"role":"system","clear_at":"next_user_message","content":"OLD_15"},
+                    {"role":"assistant","content":[{"type":"tool_use","id":"toolu_15","name":"lookup","input":{}}]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_15","content":"FOUND_15"}]},
+                    {"role":"system","clear_at":"next_user_message","content":[{"type":"text","text":"NEW_15"}]},
+                    {"role":"system","clear_at":"next_user_message","content":"ALSO_15"}
+                ]
+            }));
+            let body = serde_json::to_string(&result.conversation_state).unwrap();
+            assert!(!body.contains("OLD_15"));
+            assert!(body.contains("FOUND_15"));
+            assert_eq!(body.matches("toolu_15").count(), 2);
+            let prompt = &current(&result).content;
+            assert!(prompt.contains("NEW_15") && prompt.contains("ALSO_15"));
+            assert!(!has_fake_ok(&result));
         }
 
         #[test]
@@ -6229,7 +6309,7 @@ mod native_history_reasoning_tests {
     use serde_json::json;
 
     fn message(blocks: serde_json::Value) -> super::super::types::Message {
-        super::super::types::Message { role: "assistant".into(), content: blocks }
+        super::super::types::Message { clear_at: None, role: "assistant".into(), content: blocks }
     }
 
     fn convert(messages: &[&super::super::types::Message], purpose: ConversionPurpose, keep: bool) -> AssistantMessage {

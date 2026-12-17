@@ -115,7 +115,15 @@ pub(crate) fn count_all_tokens_ref(
     if let Some(config) = get_config() {
         if let Some(api_url) = &config.api_url {
             let sys_owned = system.map(|s| s.to_vec());
-            let msgs_owned = messages.to_vec();
+            // 已在网关完成过期判断。远程计数服务不一定支持 clear_at 的 beta 请求头。
+            let msgs_owned = messages
+                .iter()
+                .filter(|m| !m.expired())
+                .map(|m| Message {
+                    clear_at: None,
+                    ..m.clone()
+                })
+                .collect();
             let tools_owned = tools.map(|t| t.to_vec());
             // 尝试调用远程 API
             let result = tokio::task::block_in_place(|| {
@@ -253,7 +261,7 @@ fn count_all_tokens_local_ref(
     }
 
     // 用户消息
-    for msg in messages {
+    for msg in messages.iter().filter(|m| !m.expired()) {
         if let serde_json::Value::String(s) = &msg.content {
             total += count_tokens(s);
         } else if let serde_json::Value::Array(arr) = &msg.content {
@@ -388,6 +396,27 @@ mod tests {
         assert_eq!(input_tokens_excluding_output(Some(10), 25, -5), 10);
         // 负的 context_total 也 clamp 到 0。
         assert_eq!(input_tokens_excluding_output(Some(-7), 25, 0), 0);
+    }
+
+    #[test]
+    fn scoped_reminder_only_counts_rendered_text() {
+        let request: CountTokensRequest = serde_json::from_value(serde_json::json!({
+            "model":"claude-opus-5.5",
+            "messages":[
+                {"role":"user","content":"question"},
+                {"role":"system","clear_at":"next_user_message","content":"obsolete ".repeat(100)},
+                {"role":"assistant","content":"answer"},
+                {"role":"user","content":"follow up"},
+                {"role":"system","clear_at":"next_user_message","content":"current reminder"}
+            ]
+        }))
+        .unwrap();
+        let actual = count_all_tokens_local(None, request.messages, None);
+        let expected: u64 = ["question", "answer", "follow up", "current reminder"]
+            .into_iter()
+            .map(count_tokens)
+            .sum();
+        assert_eq!(actual, expected);
     }
 
     #[test]

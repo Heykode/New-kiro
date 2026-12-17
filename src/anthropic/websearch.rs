@@ -705,6 +705,7 @@ mod tests {
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!("test"),
             }],
@@ -736,6 +737,7 @@ mod tests {
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!("test"),
             }],
@@ -779,6 +781,7 @@ mod tests {
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!("test"),
             }],
@@ -823,6 +826,7 @@ mod tests {
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
@@ -852,6 +856,7 @@ mod tests {
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!("What is the weather today?"),
             }],

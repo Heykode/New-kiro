@@ -1202,6 +1202,9 @@ fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
         .rposition(|message| message.role != "assistant")
         .map_or(0, |index| index + 1);
     for (m_idx, msg) in req.messages[..total_messages].iter().enumerate() {
+        if msg.expired() {
+            continue;
+        }
         let is_tool_result = match &msg.content {
             serde_json::Value::Array(arr) => arr
                 .iter()
@@ -1221,7 +1224,7 @@ fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
                     tokens: estimate_tokens(s).max(0) as u32,
                     cache_control: None,
                     invalid_cache_control: false,
-                    cacheable: !s.trim().is_empty(),
+                    cacheable: !msg.turn_scoped() && !s.trim().is_empty(),
                     lookback_group: None,
                     is_current_turn_input,
                 });
@@ -1247,7 +1250,7 @@ fn extract_blocks(req: &MessagesRequest) -> Vec<PromptBlock> {
                         tokens: block_tokens(&content),
                         cache_control,
                         invalid_cache_control,
-                        cacheable: block_is_cacheable(&content),
+                        cacheable: !msg.turn_scoped() && block_is_cacheable(&content),
                         lookback_group,
                         is_current_turn_input,
                     });
@@ -1899,6 +1902,7 @@ mod tests {
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::Value::String("Hello".to_string()),
             }],
@@ -1917,6 +1921,37 @@ mod tests {
             metadata: None,
             cache_control: None,
         }
+    }
+
+    #[test]
+    fn scoped_reminder_preserves_preceding_prefix_and_expires_from_metering() {
+        let make = |messages| -> MessagesRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "claude-opus-5.5",
+                "messages": messages,
+                "cache_control": {"type":"ephemeral"}
+            }))
+            .unwrap()
+        };
+        let cache = CacheMeter::new(None);
+        let user = serde_json::json!({"role":"user","content":"stable question ".repeat(100)});
+        let reminder = serde_json::json!({
+            "role":"system","clear_at":"next_user_message",
+            "content":[{"type":"text","text":"temporary instruction ".repeat(40)}]
+        });
+        let first = make(vec![user.clone(), reminder.clone()]);
+        let initial = compute_cache_usage_sync(&cache, &first, 42);
+        assert!(initial.cache_covered_est > 0);
+        assert!(initial.cache_covered_est < initial.prompt_total_est);
+        let answer = serde_json::json!({"role":"assistant","content":"answer"});
+        let next = serde_json::json!({"role":"user","content":"next"});
+        let second = make(vec![user.clone(), reminder, answer.clone(), next.clone()]);
+        let usage = compute_cache_usage_sync(&cache, &second, 42);
+        let clean = make(vec![user, answer, next]);
+        let clean_usage = compute_cache_usage_sync(&CacheMeter::new(None), &clean, 42);
+        assert_eq!(usage.cache_read, initial.cache_covered_est);
+        assert_eq!(usage.prompt_total_est, clean_usage.prompt_total_est);
+        assert_eq!(usage.cache_covered_est, clean_usage.cache_covered_est);
     }
 
     #[test]
@@ -2006,14 +2041,17 @@ mod tests {
             max_tokens: 32,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String("Question 1".repeat(50)),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::Value::String("Answer 1".repeat(50)),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String("Question 2".repeat(50)),
                 },
@@ -2050,6 +2088,7 @@ mod tests {
 
         for turn in 0..4 {
             req.messages.push(Message {
+                clear_at: None,
                 role: "assistant".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
@@ -2084,10 +2123,12 @@ mod tests {
 
             req.messages.extend([
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!(format!("Completed response {turn}")),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!(format!("Next question {turn}")),
                 },
@@ -2217,6 +2258,7 @@ mod tests {
 
         let mut req = build_request_with_system_breakpoint();
         req.messages.push(Message {
+            clear_at: None,
             role: "assistant".to_string(),
             content: serde_json::Value::Array(vec![
                 serde_json::json!({
@@ -2275,6 +2317,7 @@ mod tests {
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 64,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::Value::String(u1_text.clone()),
             }],
@@ -2299,14 +2342,17 @@ mod tests {
             max_tokens: 64,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(u1_text.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::Value::String(a1_text.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(u2_text.clone()),
                 },
@@ -2351,14 +2397,17 @@ mod tests {
             max_tokens: 64,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(u1_text.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::Value::String(a1_text.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(u2_text.clone()),
                 },
@@ -2394,14 +2443,17 @@ mod tests {
             max_tokens: 64,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(u1_text.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::Value::String(a1_text.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!([{
                         "type": "text",
@@ -2449,6 +2501,7 @@ mod tests {
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
@@ -2474,6 +2527,7 @@ mod tests {
         for i in 0..20 {
             if i == 19 {
                 msgs_within_20.push(Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!([{
                         "type": "text",
@@ -2483,6 +2537,7 @@ mod tests {
                 });
             } else if i == 0 {
                 msgs_within_20.push(Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!([{
                         "type": "text",
@@ -2491,6 +2546,7 @@ mod tests {
                 });
             } else {
                 msgs_within_20.push(Message {
+                    clear_at: None,
                     role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
                     content: serde_json::Value::String(format!("{block_text} {i}")),
                 });
@@ -2524,6 +2580,7 @@ mod tests {
         for i in 0..22 {
             if i == 21 {
                 msgs_exceeded.push(Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!([{
                         "type": "text",
@@ -2533,6 +2590,7 @@ mod tests {
                 });
             } else if i == 0 {
                 msgs_exceeded.push(Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!([{
                         "type": "text",
@@ -2541,6 +2599,7 @@ mod tests {
                 });
             } else {
                 msgs_exceeded.push(Message {
+                    clear_at: None,
                     role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
                     content: serde_json::Value::String(format!("{block_text} {i}")),
                 });
@@ -2575,6 +2634,7 @@ mod tests {
             model: "model-a".to_string(),
             max_tokens: 32,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
@@ -2619,6 +2679,7 @@ mod tests {
                 max_tokens: 32,
                 messages: vec![
                     Message {
+                        clear_at: None,
                         role: "user".to_string(),
                         content: serde_json::json!([{
                             "type": "text",
@@ -2626,6 +2687,7 @@ mod tests {
                         }]),
                     },
                     Message {
+                        clear_at: None,
                         role: if block_type == "tool_use" {
                             "assistant".to_string()
                         } else {
@@ -2634,6 +2696,7 @@ mod tests {
                         content: serde_json::Value::Array(parallel_blocks),
                     },
                     Message {
+                        clear_at: None,
                         role: "user".to_string(),
                         content: serde_json::json!([{
                             "type": "text",
@@ -2673,6 +2736,7 @@ mod tests {
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
@@ -2726,6 +2790,7 @@ mod tests {
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
@@ -2764,6 +2829,7 @@ mod tests {
         let mut msgs = Vec::new();
         for i in 0..6 {
             msgs.push(Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
@@ -2803,10 +2869,12 @@ mod tests {
                 max_tokens: 32,
                 messages: vec![
                     Message {
+                        clear_at: None,
                         role: "user".to_string(),
                         content: serde_json::json!([{"type":"text","text":"inspect a file"}]),
                     },
                     Message {
+                        clear_at: None,
                         role: "assistant".to_string(),
                         content: serde_json::json!([{
                             "type": "tool_use",
@@ -2816,6 +2884,7 @@ mod tests {
                         }]),
                     },
                     Message {
+                        clear_at: None,
                         role: "user".to_string(),
                         content: serde_json::json!([{
                             "type": "tool_result",
@@ -2940,6 +3009,7 @@ mod tests {
             model: model.to_string(),
             max_tokens: 32,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!([{"type":"text","text":"stable request"}]),
             }],
@@ -3025,6 +3095,7 @@ mod tests {
             max_tokens: 32,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!([
                         {"type":"text","text":"stable visible content"},
@@ -3034,6 +3105,7 @@ mod tests {
                     ]),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!("Next question"),
                 },
@@ -3068,6 +3140,7 @@ mod tests {
             max_tokens: 32,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!([
                         {"type":"thinking","thinking":"cannot cache"},
@@ -3076,6 +3149,7 @@ mod tests {
                     ]),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!(""),
                 },
@@ -3110,6 +3184,7 @@ mod tests {
                 model: "model-a".to_string(),
                 max_tokens: 32,
                 messages: vec![Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content,
                 }],
@@ -3291,6 +3366,7 @@ mod tests {
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::Value::String(u1_prompt.clone()),
             }],
@@ -3317,14 +3393,17 @@ mod tests {
             max_tokens: 1024,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(u1_prompt.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::Value::String(a1_response.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(u2_prompt.clone()),
                 },
@@ -3350,22 +3429,27 @@ mod tests {
             max_tokens: 1024,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(u1_prompt.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::Value::String(a1_response.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(u2_prompt.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::Value::String(a2_response.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(u3_prompt.clone()),
                 },
@@ -3421,14 +3505,17 @@ mod tests {
             max_tokens: 32,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(body.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::Value::String(body.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(body.clone()),
                 },
@@ -3472,14 +3559,17 @@ mod tests {
             max_tokens: 64,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "user".into(),
                     content: serde_json::json!([{"type":"text","text":body}]),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".into(),
                     content: serde_json::json!([{"type":"text","text":body}]),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".into(),
                     content: serde_json::json!([{"type":"text","text":body}]),
                 },
@@ -3530,14 +3620,17 @@ mod tests {
             max_tokens: 64,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "user".into(),
                     content: serde_json::json!([{"type":"text","text":body}]),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".into(),
                     content: serde_json::json!([{"type":"text","text":body}]),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".into(),
                     content: serde_json::json!([{"type":"text","text":body}]),
                 },
@@ -3578,14 +3671,17 @@ mod tests {
             max_tokens: 32,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(format!("{first} {body}")),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::Value::String(body.clone()),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::Value::String(body.clone()),
                 },
@@ -3655,6 +3751,7 @@ mod tests {
         assert!(img_tokens > 100);
 
         let image_message = || Message {
+            clear_at: None,
             role: "user".to_string(),
             content: serde_json::json!([
                 {"type":"image","source":{"type":"base64","media_type":"image/png","data": png}},
@@ -3694,10 +3791,12 @@ mod tests {
             &make(vec![
                 image_message(),
                 Message {
+                    clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!("a pixel"),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".to_string(),
                     content: serde_json::json!("q2"),
                 },
@@ -3757,14 +3856,17 @@ mod tests {
             max_tokens: 64,
             messages: vec![
                 Message {
+                    clear_at: None,
                     role: "user".into(),
                     content: serde_json::json!([{"type":"text","text":body}]),
                 },
                 Message {
+                    clear_at: None,
                     role: "assistant".into(),
                     content: serde_json::json!([{"type":"text","text":body}]),
                 },
                 Message {
+                    clear_at: None,
                     role: "user".into(),
                     content: serde_json::json!([{"type":"text","text":body}]),
                 },
@@ -3850,6 +3952,7 @@ mod tests {
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
@@ -4499,6 +4602,7 @@ mod tests {
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::Value::String("Hello".to_string()),
             }],
@@ -4546,15 +4650,17 @@ mod tests {
         };
         // 第一轮：首条消息是带断点的块数组
         let round1 = make(vec![Message {
+            clear_at: None,
             role: "user".to_string(),
             content: serde_json::json!([{"type": "text", "text": first, "cache_control": {"type": "ephemeral"}}]),
         }]);
         assert_eq!(compute_cache_usage(&cache, &round1, 0).await.cache_read, 0);
         // 第二轮：同一条消息变成纯字符串，断点挪到新的最后一条 user
         let round2 = make(vec![
-            Message { role: "user".to_string(), content: serde_json::Value::String(first.clone()) },
-            Message { role: "assistant".to_string(), content: serde_json::Value::String("ok".to_string()) },
+            Message { clear_at: None, role: "user".to_string(), content: serde_json::Value::String(first.clone()) },
+            Message { clear_at: None, role: "assistant".to_string(), content: serde_json::Value::String("ok".to_string()) },
             Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: serde_json::json!([{"type": "text", "text": "next", "cache_control": {"type": "ephemeral"}}]),
             },
@@ -4628,6 +4734,7 @@ mod tests {
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content,
             }],
