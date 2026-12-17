@@ -3,6 +3,7 @@ export interface CredentialStateCounts {
   healthy: number
   throttled: number
   quota: number
+  quotaDisableCandidates?: number
   dead: number
   suspended?: number
   total: number

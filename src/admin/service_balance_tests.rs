@@ -36,6 +36,107 @@ fn fixture(fetch: Fetcher) -> AdminService {
     service
 }
 
+#[tokio::test]
+async fn overage_keeps_a_full_plan_available_until_the_upstream_rejects_it() {
+    let service = fixture(Box::new(|id| {
+        Box::pin(async move {
+            let (mut balance, expiry) = row(id, 105.0)?;
+            balance.overage_enabled = Some(true);
+            Ok((balance, expiry))
+        })
+    }));
+    service.get_balance(1).await.unwrap();
+    let usage = crate::admin::usage_stats::UsageAggregator::new();
+    let metrics = service.get_credential_pool_metrics(&usage);
+    assert_eq!(metrics.available_credentials, 1);
+    assert_eq!(metrics.remaining_credits, 0.0);
+    let list = service.get_credentials_paged(&CredentialsQuery {
+        status: Some("healthy".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(list.credentials.len(), 1);
+    assert_eq!(list.state_counts.unwrap().quota, 0);
+    assert!(service.disable_quota_exceeded().disabled_ids.is_empty());
+
+    service.token_manager.report_account_throttled_for_request(
+        1,
+        std::time::Duration::from_secs(60),
+        None,
+        None,
+    );
+    assert_eq!(
+        service
+            .get_credential_pool_metrics(&usage)
+            .available_credentials,
+        0
+    );
+    assert_eq!(
+        service
+            .get_all_credentials()
+            .state_counts
+            .unwrap()
+            .throttled,
+        1
+    );
+    service
+        .token_manager
+        .report_quota_exhausted_for_request(1, None, None);
+    let list = service.get_all_credentials();
+    assert_eq!(list.state_counts.unwrap().quota, 1);
+    assert_eq!(
+        list.credentials[0].disabled_reason.as_deref(),
+        Some("QuotaExceeded")
+    );
+}
+
+#[tokio::test]
+async fn bulk_disable_excludes_only_confirmed_overage_among_exhausted_plans() {
+    let accounts = (1..=5)
+        .map(|id| KiroCredentials {
+            id: Some(id),
+            ..Default::default()
+        })
+        .collect();
+    let manager = MultiTokenManager::new(Config::default(), accounts, None, None, false).unwrap();
+    let mut service = AdminService::new(Arc::new(manager), Vec::new());
+    service.test_balance_fetcher = Some(Box::new(|id| {
+        Box::pin(async move {
+            let (mut balance, expiry) = row(id, if id == 3 { 50.0 } else { 100.0 })?;
+            balance.overage_capable = Some(id != 5);
+            balance.overage_enabled = match id {
+                1 => Some(true),
+                2 | 3 => Some(false),
+                _ => None,
+            };
+            Ok((balance, expiry))
+        })
+    }));
+    for id in 1..=5 {
+        service.get_balance(id).await.unwrap();
+    }
+    let page = service.get_credentials_paged(&CredentialsQuery {
+        page_size: Some(1),
+        status: Some("healthy".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(page.credentials.len(), 1);
+    assert_eq!(page.state_counts.unwrap().quota_disable_candidates, 3);
+    let mut disabled = service.disable_quota_exceeded().disabled_ids;
+    disabled.sort_unstable();
+    // 4 号已用完基础额度，超额开关未知，按原版规则纳入批量禁用。
+    assert_eq!(disabled, vec![2, 4, 5]);
+    assert!(service.disable_quota_exceeded().disabled_ids.is_empty());
+    let counts = service.get_all_credentials().state_counts.unwrap();
+    assert_eq!(
+        (
+            counts.healthy,
+            counts.quota,
+            counts.quota_disable_candidates
+        ),
+        (2, 3, 0)
+    );
+}
+
 fn delayed_first() -> (AdminService, Arc<Notify>, Arc<AtomicUsize>) {
     let release = Arc::new(Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));

@@ -713,15 +713,22 @@ Adaptive thinking：
 Kiro 上游可能返回原生 `reasoningContentEvent`。`kiro-rs` 会把它转换为 Anthropic 兼容内容：
 
 - `text` → 流式 `thinking_delta`，非流式 `thinking` block。
-- `signature` → 流式 `signature_delta`，非流式 `thinking.signature`。
+- 同一块的上游签名分片会按顺序拼接。流式在 `content_block_stop` 之前发送一次完整的 `signature_delta`，非流式在 `thinking.signature` 返回。即使思考正文为空，也保留上游签名。
+- 仅在已产生思考块但上游未签名时，网关用当前进程的临时密钥为模型名和正文生成带 `new-kiro:gateway:v1:` 前缀的兼容签名。它不证明上游模型身份。回传历史时会排除网关签名、旧占位符和空正文块。
 - `redactedContent` → `redacted_thinking` block。
-- 如果当前请求没有启用 thinking，明文 reasoning 会降级为普通 text；签名和 redacted 内容不会输出。
+- Anthropic Messages 请求关闭思考输出时，网关会隐藏原生思考、签名和加密内容。
 
 非流式响应优先使用原生 reasoning 事件；只有没有原生 reasoning 时，才回退到旧的 `<thinking>...</thinking>` 文本提取路径。
 
 结束原因优先采用上游 `metadataEvent.stopReason`。只有 thinking 的响应不会被自动改写成 `max_tokens`，也不会补造空格正文；真实的输出上限仍按上游事件报告。
 
 上游返回 `CONTENT_FILTERED` 时按拒答处理：Anthropic 响应 `stop_reason` 为 `refusal`（Chat Completions 为 `content_filter`，Responses 为 `incomplete`）。它表示 Kiro 上游终止了生成，不表示客户端用完了输出 Token，也不会被后续的 `max_tokens` 或上下文窗口事件覆盖。
+
+### 模型身份和 PDF 附件
+
+请求有系统提示时，网关会在独立的 `gateway_context` 中注明映射后的模型 ID。没有系统提示时，仅对常见的中英文模型身份问句补充这段上下文。回退时按目标模型重新生成。该提示描述本次请求的路由，自动路由和无法识别的 ID 不补充具体身份。
+
+Messages 的用户消息、历史和 `tool_result` 支持 `source.type=base64`、`media_type=application/pdf` 的简单文字 PDF。网关会按内容流顺序提取文字，支持未压缩、Flate 和 ASCII85 加 Flate。每次请求的 PDF 共用 16 MiB 文件预算和 16 MiB 解码扩展预算。图片扫描件不进行 OCR，特殊字体、复杂版式或不支持的编码可能漏字。无法提取时保留省略提示。
 
 ### 结构化输出（`output_config.format`）
 

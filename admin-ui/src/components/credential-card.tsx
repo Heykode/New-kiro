@@ -72,7 +72,7 @@ import { CredentialFailuresDialog } from "@/components/credential-failures-dialo
 import { AvailableModelsDialog } from "@/components/available-models-dialog";
 import { BalanceDialog } from "@/components/balance-dialog";
 import { CredentialConcurrency } from "@/components/credential-concurrency";
-import { getDisposition } from "@/components/console/credential-state";
+import { getDisposition, isQuotaExceeded as isBalanceQuotaExceeded } from "@/components/console/credential-state";
 import { railBorderClass } from "@/components/console/rail";
 import { PriorityPreview } from "@/components/console/priority-preview";
 import { CredentialCacheMetric } from "@/components/credential-cache-stats";
@@ -542,6 +542,7 @@ function CredentialCardImpl({
       queryClient.removeQueries({ queryKey: ["credential-balance", credential.id] });
       toast.success(enabled ? "已开启超额" : "已关闭超额");
       queryClient.invalidateQueries({ queryKey: ["credentials"] });
+      queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
     } catch (err) {
       toast.error(
         (enabled ? "开启" : "关闭") +
@@ -671,9 +672,7 @@ function CredentialCardImpl({
 
   // 仅新鲜余额参与“已超额”与处置意图判定，避免上次历史缓存污染色轨与快捷操作按钮
   const freshBalance = balanceStale ? null : balance;
-  const isQuotaExceeded = freshBalance
-    ? freshBalance.remaining <= 0 || freshBalance.usagePercentage >= 100
-    : false;
+  const isQuotaExceeded = isBalanceQuotaExceeded(freshBalance);
 
   const disabledByQuota =
     credential.disabled && credential.disabledReason === "QuotaExceeded";

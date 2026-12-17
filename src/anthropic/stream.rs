@@ -9,19 +9,6 @@ use uuid::Uuid;
 
 use crate::kiro::model::events::{Event, MeteringEvent, TokenUsage};
 
-/// thinking 块的 signature 占位字符串
-///
-/// Anthropic Messages API 协议规定 thinking 模式下，assistant 消息的
-/// `{type:"thinking", ...}` 块必须带 `signature` 字段并在下一轮原样回传，
-/// 否则 SDK / 服务端会拒绝请求并报：
-/// `The content[].thinking in the thinking mode must be passed back to the API`。
-///
-/// 上游 Kiro 不下发真实签名（它本身不是 Anthropic 服务端），因此 kiro.rs 在
-/// thinking 块结束时插入一个非空占位字符串以满足客户端本地校验。
-/// converter 在解析 assistant 消息回传 Kiro 时只读 `block.thinking`，不读
-/// signature，因此该占位字符串只在客户端 ↔ kiro.rs 之间存在，不会影响转发。
-pub(super) const THINKING_SIGNATURE_PLACEHOLDER: &str = "kiro-rs-thinking-signature";
-
 /// 上游内容过滤拦截（`metadataEvent.stopReason = CONTENT_FILTERED`）映射到的
 /// Anthropic `stop_reason`。一经设置即为终态，后续事件不得覆盖。
 pub(super) const REFUSAL_STOP_REASON: &str = "refusal";
@@ -1636,8 +1623,8 @@ pub struct StreamContext {
     pub thinking_extracted: bool,
     /// thinking 块索引
     pub thinking_block_index: Option<i32>,
-    /// 上游原生 reasoningContentEvent 下发的 thinking 签名
-    pending_thinking_signature: Option<String>,
+    /// 当前块的原生签名分片及兼容签名状态
+    pending_thinking_signature: super::signature::BlockSignature,
     /// 文本块索引（thinking 启用时动态分配）
     pub text_block_index: Option<i32>,
     /// 是否需要剥离 thinking 内容开头的换行符
@@ -1760,7 +1747,7 @@ impl StreamContext {
             in_thinking_block: false,
             thinking_extracted: false,
             thinking_block_index: None,
-            pending_thinking_signature: None,
+            pending_thinking_signature: Default::default(),
             text_block_index: None,
             strip_thinking_leading_newline: false,
             cache_usage: super::cache_metering::CacheUsage::default(),
@@ -1790,7 +1777,7 @@ impl StreamContext {
     /// 记录上游实际返回的思考形式与字符数（优先级：native > redacted > tag > suppressed）。
     fn record_returned_thinking(&mut self, mode: &'static str, text: &str) {
         let chars = text.chars().count() as u64;
-        if chars == 0 {
+        if chars == 0 && mode != crate::admin::trace_db::returned_thinking_mode::NATIVE {
             return;
         }
         self.returned_thinking_chars = self.returned_thinking_chars.saturating_add(chars);
@@ -1864,26 +1851,7 @@ impl StreamContext {
         known_tool_names: std::collections::HashSet<String>,
         invoke_tool_schemas: InvokeToolSchemas,
     ) -> Vec<SseEvent> {
-        let mut events = Vec::new();
-        if self.in_thinking_block {
-            if let Some(thinking_index) = self.thinking_block_index {
-                let remaining = std::mem::take(&mut self.thinking_buffer);
-                if !remaining.is_empty() {
-                    events.push(self.create_thinking_delta_event(thinking_index, &remaining));
-                }
-                events.push(self.create_thinking_delta_event(thinking_index, ""));
-                events.push(self.create_signature_delta_event(thinking_index));
-                if let Some(stop_event) = self
-                    .state_manager
-                    .handle_content_block_stop(thinking_index)
-                {
-                    events.push(stop_event);
-                }
-            }
-            self.in_thinking_block = false;
-        } else if self.is_thinking_block_open() {
-            events.extend(self.close_open_thinking_block());
-        }
+        let events = self.finish_thinking_at_boundary();
 
         self.model = fallback_model;
         self.tool_name_map = tool_name_map;
@@ -1893,7 +1861,7 @@ impl StreamContext {
         self.in_thinking_block = false;
         self.thinking_extracted = false;
         self.thinking_block_index = None;
-        self.pending_thinking_signature = None;
+        self.pending_thinking_signature = Default::default();
         self.strip_thinking_leading_newline = false;
         self.invoke_sniffer = InvokeSniffer::default();
         self.repeat_guard_last_line.clear();
@@ -2247,19 +2215,7 @@ impl StreamContext {
                     self.in_thinking_block = false;
                     self.thinking_extracted = true;
 
-                    // 发送空的 thinking_delta 事件，然后发送 content_block_stop 事件
-                    if let Some(thinking_index) = self.thinking_block_index {
-                        // 先发送空的 thinking_delta
-                        events.push(self.create_thinking_delta_event(thinking_index, ""));
-                        // signature_delta：满足客户端 thinking 模式下的本地校验
-                        events.push(self.create_signature_delta_event(thinking_index));
-                        // 再发送 content_block_stop
-                        if let Some(stop_event) =
-                            self.state_manager.handle_content_block_stop(thinking_index)
-                        {
-                            events.push(stop_event);
-                        }
-                    }
+                    events.extend(self.close_open_thinking_block());
 
                     // 剥离 `</thinking>\n\n`（find_real_thinking_end_tag 已确认 \n\n 存在）
                     self.thinking_buffer =
@@ -2501,6 +2457,26 @@ impl StreamContext {
         events
     }
 
+    /// 工具、加密思考或流结束都是硬边界。旧标签路径可能仍扣着末尾的
+    /// 正文和结束标签，即使标签缺失，也必须在下一块开始前完成签名。
+    fn finish_thinking_at_boundary(&mut self) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        if self.in_thinking_block {
+            let buffered = std::mem::take(&mut self.thinking_buffer);
+            let end = find_real_thinking_end_tag_at_buffer_end(&buffered).unwrap_or(buffered.len());
+            if end > 0 && let Some(index) = self.thinking_block_index {
+                let text = &buffered[..end];
+                self.record_returned_thinking(crate::admin::trace_db::returned_thinking_mode::TAG, text);
+                events.push(self.create_thinking_delta_event(index, text));
+            }
+            self.in_thinking_block = false;
+            self.thinking_extracted = true;
+            self.strip_thinking_leading_newline = false;
+        }
+        events.extend(self.close_open_thinking_block());
+        events
+    }
+
     fn close_open_thinking_block(&mut self) -> Vec<SseEvent> {
         let Some(idx) = self.thinking_block_index else {
             return Vec::new();
@@ -2509,14 +2485,12 @@ impl StreamContext {
             return Vec::new();
         }
 
-        let signature = self
-            .pending_thinking_signature
-            .take()
-            .unwrap_or_else(|| THINKING_SIGNATURE_PLACEHOLDER.to_string());
-        let mut events = vec![
-            self.create_thinking_delta_event(idx, ""),
-            self.create_signature_delta_event_with(idx, &signature),
-        ];
+        // 保留原有正文块末尾的空 delta，只有签名的块则直接签名收尾。
+        let mut events = Vec::new();
+        if self.pending_thinking_signature.has_text() {
+            events.push(self.create_thinking_delta_event(idx, ""));
+        }
+        events.push(self.create_signature_delta_event(idx));
         if let Some(stop_event) = self.state_manager.handle_content_block_stop(idx) {
             events.push(stop_event);
         }
@@ -2550,9 +2524,11 @@ impl StreamContext {
         let mut events = Vec::new();
 
         if let Some(signature) = reasoning.signature.as_deref()
-            && !signature.is_empty()
+            && !signature.trim().is_empty()
         {
-            self.pending_thinking_signature = Some(signature.to_string());
+            events.extend(self.ensure_thinking_block());
+            self.pending_thinking_signature.append(signature);
+            self.record_returned_thinking(rtm::NATIVE, "");
         }
 
         if let Some(text) = reasoning.text.as_deref()
@@ -2580,7 +2556,7 @@ impl StreamContext {
     }
 
     fn create_redacted_thinking_events(&mut self, data: &str) -> Vec<SseEvent> {
-        let mut events = self.close_open_thinking_block();
+        let mut events = self.finish_thinking_at_boundary();
         events.extend(self.close_open_text_block());
 
         let idx = self.state_manager.next_block_index();
@@ -2603,7 +2579,8 @@ impl StreamContext {
     }
 
     /// 创建 thinking_delta 事件
-    fn create_thinking_delta_event(&self, index: i32, thinking: &str) -> SseEvent {
+    fn create_thinking_delta_event(&mut self, index: i32, thinking: &str) -> SseEvent {
+        self.pending_thinking_signature.update(&self.model, thinking);
         SseEvent::new(
             "content_block_delta",
             json!({
@@ -2617,21 +2594,9 @@ impl StreamContext {
         )
     }
 
-    /// 创建 signature_delta 事件
-    ///
-    /// Anthropic 协议下 thinking 块流式结束前必须发一个 signature_delta，
-    /// SDK 会把它聚合到 thinking 块的 `signature` 字段。客户端在下一轮把
-    /// assistant 消息回传时本地校验 thinking 块必须带非空 signature，否则抛出
-    /// `The content[].thinking in the thinking mode must be passed back to the API`。
-    ///
-    /// 上游 Kiro 不是 Anthropic 服务端，不会下发真实签名，因此这里发一个非空
-    /// 占位字符串以满足客户端本地校验。该字段不参与转发回 Kiro 的逻辑
-    /// （converter 只读 `block.thinking`，不读 signature）。
-    fn create_signature_delta_event(&self, index: i32) -> SseEvent {
-        self.create_signature_delta_event_with(index, THINKING_SIGNATURE_PLACEHOLDER)
-    }
-
-    fn create_signature_delta_event_with(&self, index: i32, signature: &str) -> SseEvent {
+    // Python/TS SDK 对 signature_delta 赋值而非追加，完整拼接后再发送一次。
+    fn create_signature_delta_event(&mut self, index: i32) -> SseEvent {
+        let signature = std::mem::take(&mut self.pending_thinking_signature).finish(&self.model);
         SseEvent::new(
             "content_block_delta",
             json!({
@@ -2714,59 +2679,11 @@ impl StreamContext {
 
         self.state_manager.set_has_tool_use(true);
 
-        if self.is_thinking_block_open() && !self.in_thinking_block {
-            events.extend(self.close_open_thinking_block());
-        }
+        events.extend(self.finish_thinking_at_boundary());
 
         // H2：本轮有原生 tool_use。识别器扣住的文本按原顺序放出，之后的 `<invoke>` 文本不再合成。
         let held = self.invoke_sniffer.abandon();
         events.extend(self.emit_sniffed(held));
-
-        // tool_use 必须发生在 thinking 结束之后。
-        // 但当 `</thinking>` 后面没有 `\n\n`（例如紧跟 tool_use 或流结束）时，
-        // thinking 结束标签会滞留在 thinking_buffer，导致后续 flush 时把 `</thinking>` 当作内容输出。
-        // 这里在开始 tool_use block 前做一次“边界场景”的结束标签识别与过滤。
-        if self.thinking_enabled && self.in_thinking_block {
-            if let Some(end_pos) = find_real_thinking_end_tag_at_buffer_end(&self.thinking_buffer) {
-                let thinking_content = self.thinking_buffer[..end_pos].to_string();
-                if !thinking_content.is_empty() {
-                    self.record_returned_thinking(
-                        crate::admin::trace_db::returned_thinking_mode::TAG,
-                        &thinking_content,
-                    );
-                    if let Some(thinking_index) = self.thinking_block_index {
-                        events.push(
-                            self.create_thinking_delta_event(thinking_index, &thinking_content),
-                        );
-                    }
-                }
-
-                // 结束 thinking 块
-                self.in_thinking_block = false;
-                self.thinking_extracted = true;
-
-                if let Some(thinking_index) = self.thinking_block_index {
-                    // 先发送空的 thinking_delta
-                    events.push(self.create_thinking_delta_event(thinking_index, ""));
-                    // signature_delta：满足客户端 thinking 模式下的本地校验
-                    events.push(self.create_signature_delta_event(thinking_index));
-                    // 再发送 content_block_stop
-                    if let Some(stop_event) =
-                        self.state_manager.handle_content_block_stop(thinking_index)
-                    {
-                        events.push(stop_event);
-                    }
-                }
-
-                // 把结束标签后的内容当作普通文本（通常为空或空白）
-                let after_pos = end_pos + "</thinking>".len();
-                let remaining = self.thinking_buffer[after_pos..].trim_start().to_string();
-                self.thinking_buffer.clear();
-                if !remaining.is_empty() {
-                    events.extend(self.create_text_delta_events(&remaining));
-                }
-            }
-        }
 
         // thinking 模式下，process_content_with_thinking 可能会为了探测 `<thinking>` 而暂存一小段尾部文本。
         // 如果此时直接开始 tool_use，状态机会自动关闭 text block，导致这段"待输出文本"看起来被 tool_use 吞掉。
@@ -2832,8 +2749,10 @@ impl StreamContext {
     pub fn generate_final_events(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
 
-        // 收尾：flush <tool_use> XML 过滤器的残留（截断的未闭合块会被丢弃），
-        // 走同一文本路径，交由后续 thinking / invoke 缓冲一并 flush。
+        // 过滤器可能暂存了字面标签的前缀，先闭合原生思考，再补发剩余文本。
+        if self.is_thinking_block_open() && !self.in_thinking_block {
+            events.extend(self.close_open_thinking_block());
+        }
         let leftover = self.tool_use_xml_filter.finish();
         if !leftover.is_empty() {
             if self.thinking_enabled {
@@ -2842,86 +2761,10 @@ impl StreamContext {
                 events.extend(self.create_text_delta_events(&leftover));
             }
         }
-
-        if self.is_thinking_block_open() && !self.in_thinking_block {
-            events.extend(self.close_open_thinking_block());
-        }
-
-        // Flush thinking_buffer 中的剩余内容
+        events.extend(self.finish_thinking_at_boundary());
         if self.thinking_enabled && !self.thinking_buffer.is_empty() {
-            if self.in_thinking_block {
-                // 末尾可能残留 `</thinking>`（例如紧跟 tool_use 或流结束），需要在 flush 时过滤掉结束标签。
-                if let Some(end_pos) =
-                    find_real_thinking_end_tag_at_buffer_end(&self.thinking_buffer)
-                {
-                    let thinking_content = self.thinking_buffer[..end_pos].to_string();
-                    if !thinking_content.is_empty() {
-                        self.record_returned_thinking(
-                            crate::admin::trace_db::returned_thinking_mode::TAG,
-                            &thinking_content,
-                        );
-                        if let Some(thinking_index) = self.thinking_block_index {
-                            events.push(
-                                self.create_thinking_delta_event(thinking_index, &thinking_content),
-                            );
-                        }
-                    }
-
-                    // 关闭 thinking 块：先发送空的 thinking_delta，再发送 content_block_stop
-                    if let Some(thinking_index) = self.thinking_block_index {
-                        events.push(self.create_thinking_delta_event(thinking_index, ""));
-                        // signature_delta：满足客户端 thinking 模式下的本地校验
-                        events.push(self.create_signature_delta_event(thinking_index));
-                        if let Some(stop_event) =
-                            self.state_manager.handle_content_block_stop(thinking_index)
-                        {
-                            events.push(stop_event);
-                        }
-                    }
-
-                    // 把结束标签后的内容当作普通文本（通常为空或空白）
-                    let after_pos = end_pos + "</thinking>".len();
-                    let remaining = self.thinking_buffer[after_pos..].trim_start().to_string();
-                    self.thinking_buffer.clear();
-                    self.in_thinking_block = false;
-                    self.thinking_extracted = true;
-                    if !remaining.is_empty() {
-                        events.extend(self.create_text_delta_events(&remaining));
-                    }
-                } else {
-                    // 如果还在 thinking 块内，发送剩余内容作为 thinking_delta
-                    let remaining_thinking = self.thinking_buffer.clone();
-                    if !remaining_thinking.is_empty() {
-                        self.record_returned_thinking(
-                            crate::admin::trace_db::returned_thinking_mode::TAG,
-                            &remaining_thinking,
-                        );
-                    }
-                    if let Some(thinking_index) = self.thinking_block_index {
-                        events.push(
-                            self.create_thinking_delta_event(thinking_index, &remaining_thinking),
-                        );
-                    }
-                    // 关闭 thinking 块：先发送空的 thinking_delta，再发送 content_block_stop
-                    if let Some(thinking_index) = self.thinking_block_index {
-                        // 先发送空的 thinking_delta
-                        events.push(self.create_thinking_delta_event(thinking_index, ""));
-                        // signature_delta：满足客户端 thinking 模式下的本地校验
-                        events.push(self.create_signature_delta_event(thinking_index));
-                        // 再发送 content_block_stop
-                        if let Some(stop_event) =
-                            self.state_manager.handle_content_block_stop(thinking_index)
-                        {
-                            events.push(stop_event);
-                        }
-                    }
-                }
-            } else {
-                // 否则发送剩余内容作为 text_delta
-                let buffer_content = self.thinking_buffer.clone();
-                events.extend(self.create_text_delta_events(&buffer_content));
-            }
-            self.thinking_buffer.clear();
+            let buffered = std::mem::take(&mut self.thinking_buffer);
+            events.extend(self.create_text_delta_events(&buffered));
         }
 
         // H2：流结束。回复末尾仍成立的 `<invoke>` 块（且本轮没有原生 tool_use）合成为工具调用，
@@ -5581,6 +5424,125 @@ mod tests {
                 && e.data["delta"]["type"] == "signature_delta"
                 && e.data["delta"]["signature"] == "real-signature"
         }));
+    }
+
+    #[test]
+    fn tool_after_incomplete_thinking_tag_gets_a_separate_block() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "sample", 1, true, Default::default(), Default::default(),
+        );
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_assistant_response("<thinking>unfinished"));
+        events.extend(ctx.process_tool_use(&tool_evt("id", "tool", "{}", true)));
+        events.extend(ctx.generate_final_events());
+        assert_eq!(collect_thinking_content(&events), "unfinished");
+        let tool = events.iter().position(|e| e.data["content_block"]["type"] == "tool_use").unwrap();
+        assert_eq!(events[tool - 1].event, "content_block_stop");
+        assert_eq!(events[tool - 2].data["delta"]["signature"],
+            crate::anthropic::signature::for_text("sample", "unfinished"));
+        assert_eq!(events.iter().filter(|e| e.data["delta"]["type"] == "signature_delta").count(), 1);
+    }
+
+    #[test]
+    fn signature_fragments_stay_with_their_block_across_text_redaction_and_tools() {
+        use crate::kiro::model::events::ReasoningContentEvent;
+        let mut ctx = StreamContext::new_with_thinking(
+            "sample", 1, true, Default::default(), Default::default(),
+        );
+        let mut body = crate::anthropic::nonstream::Content::new("sample", true);
+        let mut events = ctx.generate_initial_events();
+        let reasoning = |value| serde_json::from_value::<ReasoningContentEvent>(value).unwrap();
+        for event in [reasoning(json!({"signature":"one-"})), reasoning(json!({"signature":"two"}))] {
+            events.extend(ctx.process_reasoning_content(&event));
+            body.reasoning(event);
+        }
+        events.extend(ctx.process_assistant_response("answer"));
+        body.text("answer");
+        for event in [
+            reasoning(json!({"text":"next","signature":"three"})),
+            reasoning(json!({"signature":"-four","redactedContent":"private"})),
+            reasoning(json!({"text":"last"})),
+        ] {
+            events.extend(ctx.process_reasoning_content(&event));
+            body.reasoning(event);
+        }
+        events.extend(ctx.process_tool_use(&tool_evt("id", "tool", "{}", true)));
+        body.tool(json!({"type":"tool_use","id":"id","name":"tool","input":{}}));
+        events.extend(ctx.generate_final_events());
+        let (blocks, mode, chars) = body.finish();
+        assert_eq!(mode, crate::admin::trace_db::returned_thinking_mode::NATIVE);
+        assert_eq!(chars, 15);
+        assert_eq!(blocks[0], json!({"type":"thinking","thinking":"","signature":"one-two"}));
+        assert_eq!(blocks[1], json!({"type":"text","text":"answer"}));
+        assert_eq!(blocks[2]["signature"], "three-four");
+        assert_eq!(blocks[3]["type"], "redacted_thinking");
+        assert!(crate::anthropic::signature::is_local(blocks[4]["signature"].as_str().unwrap()));
+        assert_eq!(blocks[5]["type"], "tool_use");
+        let mut signed = Vec::new();
+        for (pos, event) in events.iter().enumerate() {
+            if event.data["delta"]["type"] == "signature_delta" {
+                let index = event.data["index"].as_u64().unwrap() as usize;
+                assert_eq!(event.data["delta"]["signature"], blocks[index]["signature"]);
+                assert_eq!(events[pos + 1].event, "content_block_stop");
+                assert_eq!(events[pos + 1].data["index"], index);
+                signed.push(index);
+            }
+        }
+        assert_eq!(signed, [0, 2, 4]);
+    }
+
+    #[test]
+    fn closes_a_signed_thinking_block_before_switching_model() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "initial", 1, true, Default::default(), Default::default(),
+        );
+        let mut events = ctx.generate_initial_events();
+        events.extend(ctx.process_reasoning_content(&crate::kiro::model::events::ReasoningContentEvent {
+            signature: Some("first-only".into()),
+            ..Default::default()
+        }));
+        events.extend(ctx.prepare_for_refusal_fallback(
+            "target".into(), Default::default(), Default::default(), Default::default(),
+        ));
+        events.extend(ctx.process_reasoning_content(&crate::kiro::model::events::ReasoningContentEvent {
+            text: Some("new".into()),
+            ..Default::default()
+        }));
+        events.extend(ctx.generate_final_events());
+        let signatures: Vec<_> = events.iter().filter_map(|event| {
+            let signature = event.data["delta"]["signature"].as_str()?;
+            Some((event.data["index"].as_u64()?, signature.to_owned()))
+        }).collect();
+        assert_eq!(signatures, vec![
+            (0, "first-only".to_string()),
+            (1, crate::anthropic::signature::for_text("target", "new")),
+        ]);
+        assert_eq!(events.iter().filter(|e| e.event == "message_start").count(), 1);
+    }
+
+    #[test]
+    fn signature_without_text_or_answer_keeps_end_turn() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "sample", 1, true, Default::default(), Default::default(),
+        );
+        let mut events = ctx.generate_initial_events();
+        let event = crate::kiro::model::events::ReasoningContentEvent {
+            signature: Some("only".into()),
+            ..Default::default()
+        };
+        events.extend(ctx.process_reasoning_content(&event));
+        events.extend(ctx.generate_final_events());
+        assert_eq!(events[1].data["content_block"]["type"], "thinking");
+        assert_eq!(events[2].data["delta"]["signature"], "only");
+        assert_eq!(events[3].event, "content_block_stop");
+        assert_eq!(events[4].data["delta"]["stop_reason"], "end_turn");
+        assert_eq!(events[5].event, "message_stop");
+        assert_eq!(ctx.returned_thinking(), (crate::admin::trace_db::returned_thinking_mode::NATIVE, 0));
+        let mut body = crate::anthropic::nonstream::Content::new("sample", true);
+        body.reasoning(event);
+        let (blocks, mode, chars) = body.finish();
+        assert_eq!((mode, chars), ctx.returned_thinking());
+        assert_eq!(blocks, vec![json!({"type":"thinking","thinking":"","signature":"only"})]);
     }
 
     #[test]

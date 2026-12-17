@@ -57,8 +57,8 @@ const AUTH_REASONS = new Set([
   'InvalidConfig',
 ])
 
-function isQuotaExceeded(balance?: BalanceResponse | null): boolean {
-  if (!balance) return false
+export function isQuotaExceeded(balance?: BalanceResponse | null): boolean {
+  if (!balance || balance.overageEnabled === true) return false
   return balance.remaining <= 0 || balance.usagePercentage >= 100
 }
 
