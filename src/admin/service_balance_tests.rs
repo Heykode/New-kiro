@@ -1,0 +1,216 @@
+use super::*;
+use futures::future::BoxFuture;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Notify;
+
+type ResultRow = Result<(BalanceResponse, Option<f64>), AdminServiceError>;
+pub(super) type Fetcher = Box<dyn Fn(u64) -> BoxFuture<'static, ResultRow> + Send + Sync>;
+
+fn row(id: u64, used: f64) -> ResultRow {
+    Ok((
+        BalanceResponse {
+            id,
+            subscription_title: None,
+            current_usage: used,
+            usage_limit: 100.0,
+            remaining: 100.0 - used,
+            usage_percentage: used,
+            next_reset_at: None,
+            overage_enabled: None,
+            overage_capable: None,
+            overage_capability_raw: None,
+        },
+        None,
+    ))
+}
+
+fn fixture(fetch: Fetcher) -> AdminService {
+    let account = KiroCredentials {
+        id: Some(1),
+        ..Default::default()
+    };
+    let manager =
+        MultiTokenManager::new(Config::default(), vec![account], None, None, false).unwrap();
+    let mut service = AdminService::new(Arc::new(manager), Vec::new());
+    service.test_balance_fetcher = Some(fetch);
+    service
+}
+
+fn delayed_first() -> (AdminService, Arc<Notify>, Arc<AtomicUsize>) {
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = fixture(Box::new({
+        let release = release.clone();
+        let calls = calls.clone();
+        move |id| {
+            let release = release.clone();
+            let index = calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if index == 0 {
+                    release.notified().await;
+                }
+                row(id, if index == 0 { 10.0 } else { 70.0 })
+            })
+        }
+    }));
+    (service, release, calls)
+}
+
+#[tokio::test]
+async fn balance_endpoint_preserves_cache_unless_refresh_is_explicit() {
+    use crate::admin::middleware::AdminState;
+    use axum::{
+        body::to_bytes,
+        extract::{Path, Query, State},
+        response::IntoResponse,
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = fixture(Box::new({
+        let calls = calls.clone();
+        move |id| {
+            let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move { row(id, call as f64 * 10.0) })
+        }
+    }));
+
+    let state = AdminState::new(
+        "fixture-admin",
+        service,
+        Arc::new(crate::admin::client_keys::ClientKeyManager::new()),
+        Arc::new(crate::admin::usage_stats::UsageAggregator::new()),
+        Arc::new(crate::admin::trace_db::TraceStore::open_in_memory().unwrap()),
+        Arc::new(crate::admin::groups::GroupManager::new()),
+    );
+    let mut previous = None;
+    for (query, used) in [
+        ("", 10.0),
+        ("?refresh=false", 10.0),
+        ("?refresh=1", 20.0),
+        ("", 20.0),
+        ("?refresh=true", 30.0),
+        ("", 30.0),
+    ] {
+        let uri = format!("/api/admin/credentials/1/balance{query}")
+            .parse()
+            .unwrap();
+        let response = crate::admin::handlers::get_credential_balance(
+            State(state.clone()),
+            Path(1),
+            Query::try_from_uri(&uri).unwrap(),
+        )
+        .await
+        .into_response();
+        assert!(response.status().is_success());
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["currentUsage"], used);
+        let observed = body["observedAt"].as_f64().unwrap();
+        if let Some((last_used, last_observed)) = previous
+            && used == last_used
+        {
+            assert_eq!(observed, last_observed);
+        }
+        previous = Some((used, observed));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn concurrent_explicit_refreshes_share_one_upstream_request() {
+    let (service, release, calls) = delayed_first();
+    let first = service.get_balance_observation(1, true);
+    tokio::pin!(first);
+    assert!(futures::poll!(&mut first).is_pending());
+
+    let second = service.get_balance_observation(1, true);
+    tokio::pin!(second);
+    assert!(futures::poll!(&mut second).is_pending());
+    release.notify_one();
+
+    let (first, second) = tokio::join!(first, second);
+    let (data, observed_at) = first.unwrap();
+    let (other, other_at) = second.unwrap();
+    assert_eq!(data.current_usage, 10.0);
+    assert_eq!(other.current_usage, 10.0);
+    assert_eq!(other_at, observed_at);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_refresh_joins_scheduled_query_and_preserves_quota_confirmation() {
+    let (service, release, calls) = delayed_first();
+    service
+        .token_manager
+        .report_quota_exhausted_for_request(1, None, None);
+    let mut scheduled = std::pin::pin!(service.refresh_all_balances());
+    assert!(futures::poll!(&mut scheduled).is_pending());
+    let mut manual = std::pin::pin!(service.get_balance_observation(1, true));
+    assert!(futures::poll!(&mut manual).is_pending());
+    release.notify_one();
+    let (counts, response) = tokio::join!(scheduled, manual);
+    assert_eq!(counts, (1, 0));
+    assert_eq!(response.unwrap().0.current_usage, 10.0);
+    // 同周期的确认快照应继续复用，不能因手动刷新又触发下一轮补采。
+    assert_eq!(service.refresh_all_balances().await, (0, 0));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn failed_refresh_keeps_last_successful_balance() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = fixture(Box::new({
+        let calls = calls.clone();
+        move |id| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if call == 0 {
+                    row(id, 25.0)
+                } else {
+                    Err(AdminServiceError::UpstreamError("test failure".into()))
+                }
+            })
+        }
+    }));
+
+    let (_, collected) = service.get_balance_observation(1, false).await.unwrap();
+    assert!(matches!(
+        service.get_balance_observation(1, true).await,
+        Err(AdminServiceError::UpstreamError(_))
+    ));
+    let (cached, observed) = service.get_balance_observation(1, false).await.unwrap();
+    assert_eq!(cached.current_usage, 25.0);
+    assert_eq!(observed, collected);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn deleted_account_is_not_repopulated_by_late_balance() {
+    let (mut service, release, _) = delayed_first();
+    let path = std::env::temp_dir().join(format!("kiro-balance-{}.json", Uuid::new_v4()));
+    service.cache_path = Some(path.clone());
+    let mut request = std::pin::pin!(service.get_balance(1));
+    assert!(futures::poll!(&mut request).is_pending());
+    service.delete_credential(1).unwrap();
+    release.notify_one();
+    let result = request.await;
+    let persisted = AdminService::load_balance_cache_from(&service.cache_path);
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        !persisted.contains_key(&1),
+        "deleted account written back to disk"
+    );
+    assert!(matches!(result, Err(AdminServiceError::BalanceInvalidated)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalidated_background_balance_cannot_overwrite_a_new_observation() {
+    let (service, release, _) = delayed_first();
+    let mut scheduled = std::pin::pin!(service.refresh_all_balances());
+    assert!(futures::poll!(&mut scheduled).is_pending());
+    service.invalidate_balance_cache(1);
+    assert_eq!(service.get_balance(1).await.unwrap().current_usage, 70.0);
+    release.notify_one();
+    scheduled.await;
+    assert_eq!(service.get_balance(1).await.unwrap().current_usage, 70.0);
+}

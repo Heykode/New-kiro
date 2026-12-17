@@ -944,8 +944,7 @@ fn chat_streaming_response(body: Body, model: String) -> Response {
                 }
                 match body.next().await {
                     Some(Ok(chunk)) => {
-                        buffer.extend_from_slice(&chunk);
-                        for frame in super::responses::take_sse_frames(&mut buffer) {
+                        for frame in super::responses::take_sse_frames(&mut buffer, &chunk) {
                             if context.terminal {
                                 break;
                             }

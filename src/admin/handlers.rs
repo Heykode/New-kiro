@@ -215,12 +215,17 @@ pub async fn clear_throttle(
 }
 
 /// GET /api/admin/credentials/:id/balance
-/// 获取指定凭据的余额
+/// 获取指定凭据的余额。显式刷新跳过已完成的缓存，复用正在进行的查询。
 pub async fn get_credential_balance(
     State(state): State<AdminState>,
     Path(id): Path<u64>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    match state.service.get_balance_observation(id).await {
+    let refresh = matches!(
+        params.get("refresh").map(String::as_str),
+        Some("true" | "1")
+    );
+    match state.service.get_balance_observation(id, refresh).await {
         Ok((balance, observed_at)) => {
             #[derive(serde::Serialize)]
             #[serde(rename_all = "camelCase")]

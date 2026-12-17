@@ -11,7 +11,7 @@ use axum::{
 use super::types::AdminErrorResponse;
 
 /// Admin 服务错误类型
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum AdminServiceError {
     /// 凭据不存在
     NotFound { id: u64 },
@@ -22,6 +22,8 @@ pub enum AdminServiceError {
     BuilderBalanceProfileRejected,
 
     InvalidBalance { id: u64 },
+
+    BalanceInvalidated,
 
     /// 上游明确返回限流，可选携带合法 Retry-After。
     RateLimited { retry_after: Option<String>, local: bool },
@@ -43,8 +45,15 @@ impl fmt::Display for AdminServiceError {
             AdminServiceError::BuilderBalanceProfileRejected => {
                 write!(f, "{}", crate::kiro::token_manager::BuilderBalanceProfileRejected)
             }
-            AdminServiceError::InvalidBalance { id } => write!(f, "凭据 #{id} 的上游额度数据缺失或无效"),
-            AdminServiceError::RateLimited { local: true, .. } => write!(f, "本地网关限流，请稍后重试"),
+            AdminServiceError::InvalidBalance { id } => {
+                write!(f, "凭据 #{id} 的上游额度数据缺失或无效")
+            }
+            AdminServiceError::BalanceInvalidated => {
+                write!(f, "查询期间账号状态已变更，请重新查询余额")
+            }
+            AdminServiceError::RateLimited { local: true, .. } => {
+                write!(f, "本地网关限流，请稍后重试")
+            }
             AdminServiceError::RateLimited { .. } => write!(f, "上游请求过于频繁，请稍后重试"),
             AdminServiceError::InternalError(msg) => write!(f, "内部错误: {}", msg),
             AdminServiceError::InvalidCredential(msg) => write!(f, "凭据无效: {}", msg),
@@ -62,6 +71,7 @@ impl AdminServiceError {
             AdminServiceError::UpstreamError(_) => StatusCode::BAD_GATEWAY,
             AdminServiceError::BuilderBalanceProfileRejected => StatusCode::BAD_GATEWAY,
             AdminServiceError::InvalidBalance { .. } => StatusCode::BAD_GATEWAY,
+            AdminServiceError::BalanceInvalidated => StatusCode::CONFLICT,
             AdminServiceError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             AdminServiceError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AdminServiceError::InvalidCredential(_) => StatusCode::BAD_REQUEST,
@@ -73,7 +83,12 @@ impl AdminServiceError {
         match &self {
             AdminServiceError::NotFound { .. } => AdminErrorResponse::not_found(self.to_string()),
             AdminServiceError::UpstreamError(_) => AdminErrorResponse::api_error(self.to_string()),
-            AdminServiceError::InvalidBalance { .. } => AdminErrorResponse::api_error(self.to_string()),
+            AdminServiceError::InvalidBalance { .. } => {
+                AdminErrorResponse::api_error(self.to_string())
+            }
+            AdminServiceError::BalanceInvalidated => {
+                AdminErrorResponse::new("balance_invalidated", self.to_string())
+            }
             AdminServiceError::BuilderBalanceProfileRejected => {
                 AdminErrorResponse::new("balance_profile_rejected", self.to_string())
             }

@@ -1891,8 +1891,7 @@ fn responses_streaming_response(
                 }
                 match body.next().await {
                     Some(Ok(chunk)) => {
-                        buffer.extend_from_slice(&chunk);
-                        for frame in take_sse_frames(&mut buffer) {
+                        for frame in take_sse_frames(&mut buffer, &chunk) {
                             if context.terminal {
                                 break;
                             }
@@ -1940,26 +1939,32 @@ fn responses_streaming_response(
         .unwrap()
 }
 
-pub(super) fn take_sse_frames(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
+pub(super) fn take_sse_frames(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
-    loop {
-        let lf = buffer.windows(2).position(|window| window == b"\n\n");
-        let crlf = buffer.windows(4).position(|window| window == b"\r\n\r\n");
-        let delimiter = match (lf, crlf) {
-            (Some(a), Some(b)) if a <= b => Some((a, 2)),
-            (Some(_), Some(b)) => Some((b, 4)),
-            (Some(a), None) => Some((a, 2)),
-            (None, Some(b)) => Some((b, 4)),
-            (None, None) => None,
+    let mut frame_start = 0;
+    // 上一次只留下未完成的帧。最长分隔符为 CRLF CRLF，最多回看三个字节。
+    let mut scan = buffer.len().saturating_sub(3);
+    buffer.extend_from_slice(chunk);
+    while scan < buffer.len() {
+        let delimiter_len = match buffer[scan] {
+            b'\n' if buffer[scan..].starts_with(b"\n\n") => 2,
+            b'\r' if buffer[scan..].starts_with(b"\r\n\r\n") => 4,
+            _ => {
+                scan += 1;
+                continue;
+            }
         };
-        let Some((position, length)) = delimiter else {
-            break;
-        };
-        let frame = buffer.drain(..position).collect::<Vec<_>>();
-        buffer.drain(..length);
+
+        let frame = &buffer[frame_start..scan];
         if frame.iter().any(|byte| !byte.is_ascii_whitespace()) {
-            frames.push(frame);
+            frames.push(frame.to_vec());
         }
+        scan += delimiter_len;
+        frame_start = scan;
+    }
+
+    if frame_start > 0 {
+        buffer.drain(..frame_start);
     }
     frames
 }
@@ -3419,19 +3424,37 @@ mod tests {
 
     #[test]
     fn sse_parser_handles_chunk_boundaries_and_crlf() {
-        let mut buffer = b"event: ping\r\ndata: {}\r\n\r".to_vec();
-        assert!(take_sse_frames(&mut buffer).is_empty());
-        buffer.extend_from_slice(b"\nevent: message_stop\n");
-        let first = take_sse_frames(&mut buffer);
+        let mut buffer = Vec::new();
+        assert!(take_sse_frames(&mut buffer, b"event: ping\r\ndata: {}\r\n\r").is_empty());
+        let first = take_sse_frames(&mut buffer, b"\nevent: message_stop\n");
         assert_eq!(first.len(), 1);
         assert_eq!(parse_sse_frame(&first[0]).unwrap().unwrap().0, "ping");
-        buffer.extend_from_slice(b"data: {\"type\":\"message_stop\"}\n\n");
-        let second = take_sse_frames(&mut buffer);
+        let second = take_sse_frames(&mut buffer, b"data: {\"type\":\"message_stop\"}\n\n");
         assert_eq!(second.len(), 1);
         assert_eq!(
             parse_sse_frame(&second[0]).unwrap().unwrap().0,
             "message_stop"
         );
+    }
+
+    #[test]
+    fn sse_frame_extraction_is_independent_of_chunk_splits() {
+        let input = ": keepalive\r\n\r\nevent: ping\r\ndata: {}\r\n\r\n \n\nevent: x\ndata: 中文🙂\n\ndata: tail\r\n\r".as_bytes();
+        let expected = [
+            b": keepalive".as_slice(),
+            b"event: ping\r\ndata: {}",
+            "event: x\ndata: 中文🙂".as_bytes(),
+        ];
+
+        for chunk_size in 1..=input.len() {
+            let mut buffer = Vec::new();
+            let mut actual = Vec::new();
+            for chunk in input.chunks(chunk_size) {
+                actual.extend(take_sse_frames(&mut buffer, chunk));
+            }
+            assert_eq!(actual, expected, "chunk size {chunk_size}");
+            assert_eq!(buffer, b"data: tail\r\n\r", "chunk size {chunk_size}");
+        }
     }
 
     #[test]
