@@ -3,6 +3,22 @@ use crate::admin::trace_db::returned_thinking_mode as rtm;
 use crate::kiro::model::events::{ReasoningContentEvent, ToolUseXmlLeakFilter};
 use serde_json::{Value, json};
 
+/// 仅清空思考正文，原生签名、加密块和工具参数都必须原样返回。
+pub(super) fn omit_thinking_text(blocks: &mut [Value]) {
+    // 完整的前导标签已由 flush_text 拆块。只在第一块检查可能被截断的标签。
+    if let Some(first) = blocks.first_mut()
+        && first["type"] == "text"
+        && let Value::String(text) = &mut first["text"]
+    {
+        super::stream::omit_initial_thinking(text);
+    }
+    for block in blocks {
+        if block["type"] == "thinking" {
+            block["thinking"] = json!("");
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Content<'a> {
     model: &'a str,

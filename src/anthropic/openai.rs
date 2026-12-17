@@ -1,7 +1,7 @@
 //! OpenAI Chat Completions 兼容端点
 //!
 //! 把 OpenAI `POST /v1/chat/completions` 请求翻译成内部的 Anthropic
-//! [`MessagesRequest`]，复用 [`super::handlers::post_messages`] 的完整链路
+//! [`MessagesRequest`]，复用 [`super::handlers::post_messages_with_native_reasoning`] 的完整链路
 //! （模型映射、多凭据故障转移、用量计量、工具映射……），再把 Anthropic 响应
 //! 翻译回 OpenAI 格式。
 //!
@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::handlers::post_messages_with_native_reasoning;
+use super::handlers::{MessageSource, MessagesJson, post_messages_with_native_reasoning};
 use super::middleware::{AppState, KeyContext};
 use super::stream::REFUSAL_STOP_REASON;
 use super::types::{
@@ -147,8 +147,10 @@ pub async fn post_chat_completions(
     let inner = post_messages_with_native_reasoning(
         State(state.clone()),
         Extension(key_ctx),
-        Json(anthropic_req),
-        want_stream && !reasoning_explicitly_disabled,
+        MessagesJson(anthropic_req, None),
+        MessageSource::Chat {
+            stream_native_reasoning: want_stream && !reasoning_explicitly_disabled,
+        },
     )
     .await;
 
@@ -623,9 +625,9 @@ pub(super) struct ParsedResponse {
     /// `kiro_thinking` 带外字段）。chat/completions 路径不消费，
     /// Responses 路径渲染为 reasoning summary item。
     pub(super) thinking: String,
-    /// 内部代答的 web_search 展示（server_tool_use 块）：(id, query)。
+    /// 内部代答的 web_search 展示（server_tool_use 块）：(id, query, failed)。
     /// Responses 路径渲染为 web_search_call item。
-    pub(super) web_searches: Vec<(String, String)>,
+    pub(super) web_searches: Vec<(String, String, bool)>,
     /// 上游 meteringEvent 透传的 credit_usage，未下发时为 None。
     /// 与 kiro-rs /v1/chat/completions 行为对齐：仅在拿到 meteringEvent 时
     /// 才把 credit_usage / credit_unit / credit_unit_plural 写入响应 usage。
@@ -666,7 +668,16 @@ pub(super) fn parse_anthropic_message(anthropic: &Value, model: &str) -> ParsedR
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        web_searches.push((id, query));
+                        web_searches.push((id, query, false));
+                    }
+                }
+                Some("web_search_tool_result") => {
+                    if block["content"]["type"] == "web_search_tool_result_error"
+                        && let Some(id) = block["tool_use_id"].as_str()
+                        && let Some((_, _, failed)) = web_searches.iter_mut().rev()
+                            .find(|(search_id, _, _)| search_id == id)
+                    {
+                        *failed = true;
                     }
                 }
                 Some("tool_use") => {
@@ -690,7 +701,7 @@ pub(super) fn parse_anthropic_message(anthropic: &Value, model: &str) -> ParsedR
                         "function": { "name": name, "arguments": arguments },
                     }));
                 }
-                _ => {} // web_search_tool_result / 其它块对 OpenAI 客户端无意义，忽略
+                _ => {}
             }
         }
     }

@@ -3018,6 +3018,7 @@ mod tests {
             tools: None,
             tool_choice,
             thinking: budget_tokens.map(|budget_tokens| Thinking {
+                display: None,
                 thinking_type: "enabled".to_string(),
                 budget_tokens,
             }),

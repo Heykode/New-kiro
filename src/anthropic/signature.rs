@@ -23,10 +23,6 @@ pub(super) struct BlockSignature {
 }
 
 impl BlockSignature {
-    pub fn has_text(&self) -> bool {
-        self.local.is_some()
-    }
-
     pub fn append(&mut self, fragment: &str) {
         self.native.push_str(fragment);
     }

@@ -935,6 +935,17 @@ fn validate_invoke_block(
 /// - `(Some(thinking_content), remaining_text)` — 检测到有效 thinking 块
 /// - `(None, original_text)` — 未检测到，原样返回
 pub(crate) fn extract_thinking_from_complete_text(text: &str) -> (Option<String>, String) {
+    split_initial_thinking(text, false)
+}
+
+/// 仅在隐藏模式下按流式路径的硬边界处理截断。正文中间的字面标签仍按原文保留。
+pub(super) fn omit_initial_thinking(text: &mut String) {
+    if text.trim_start().starts_with("<thinking>") {
+        *text = split_initial_thinking(text, true).1;
+    }
+}
+
+fn split_initial_thinking(text: &str, omit_incomplete: bool) -> (Option<String>, String) {
     // M1：只有回复开头（去掉前导空白后）的 <thinking> 才是思考块；正文中间的字面量按正文保留。
     let start_pos = match find_real_thinking_start_tag(text) {
         Some(pos) if text[..pos].trim().is_empty() => pos,
@@ -953,6 +964,8 @@ pub(crate) fn extract_thinking_from_complete_text(text: &str) -> (Option<String>
     } else if let Some(end_pos) = find_real_thinking_end_tag_at_buffer_end(after_open) {
         let after_tag = end_pos + "</thinking>".len();
         (&after_open[..end_pos], after_open[after_tag..].trim_start())
+    } else if omit_incomplete {
+        return (None, String::new());
     } else {
         // 找不到有效的结束标签，不做提取
         return (None, text.to_string());
@@ -1611,6 +1624,7 @@ pub struct StreamContext {
     pub invoke_tool_schemas: InvokeToolSchemas,
     /// thinking 是否启用
     pub thinking_enabled: bool,
+    pub(super) omit_thinking_text: bool,
     /// 允许在未显式请求 thinking 时也流式透传上游原生 `reasoningContentEvent`
     pub stream_native_reasoning: bool,
     /// thinking 内容缓冲区
@@ -1741,6 +1755,7 @@ impl StreamContext {
             known_tool_names,
             invoke_tool_schemas: InvokeToolSchemas::new(),
             thinking_enabled,
+            omit_thinking_text: false,
             stream_native_reasoning: false,
             thinking_buffer: String::new(),
             invoke_sniffer: InvokeSniffer::default(),
@@ -2155,7 +2170,7 @@ impl StreamContext {
                             "index": thinking_index,
                             "content_block": {
                                 "type": "thinking",
-                                "thinking": ""
+                                "thinking": "", "signature": ""
                             }
                         }),
                     );
@@ -2205,9 +2220,7 @@ impl StreamContext {
                             &thinking_content,
                         );
                         if let Some(thinking_index) = self.thinking_block_index {
-                            events.push(
-                                self.create_thinking_delta_event(thinking_index, &thinking_content),
-                            );
+                            events.extend(self.thinking_text_delta(thinking_index, &thinking_content));
                         }
                     }
 
@@ -2241,9 +2254,7 @@ impl StreamContext {
                                 &safe_content,
                             );
                             if let Some(thinking_index) = self.thinking_block_index {
-                                events.push(
-                                    self.create_thinking_delta_event(thinking_index, &safe_content),
-                                );
+                                events.extend(self.thinking_text_delta(thinking_index, &safe_content));
                             }
                         }
                         self.thinking_buffer = self.thinking_buffer[safe_len..].to_string();
@@ -2450,7 +2461,7 @@ impl StreamContext {
                 "index": idx,
                 "content_block": {
                     "type": "thinking",
-                    "thinking": ""
+                    "thinking": "", "signature": ""
                 }
             }),
         ));
@@ -2467,7 +2478,7 @@ impl StreamContext {
             if end > 0 && let Some(index) = self.thinking_block_index {
                 let text = &buffered[..end];
                 self.record_returned_thinking(crate::admin::trace_db::returned_thinking_mode::TAG, text);
-                events.push(self.create_thinking_delta_event(index, text));
+                events.extend(self.thinking_text_delta(index, text));
             }
             self.in_thinking_block = false;
             self.thinking_extracted = true;
@@ -2485,11 +2496,8 @@ impl StreamContext {
             return Vec::new();
         }
 
-        // 保留原有正文块末尾的空 delta，只有签名的块则直接签名收尾。
-        let mut events = Vec::new();
-        if self.pending_thinking_signature.has_text() {
-            events.push(self.create_thinking_delta_event(idx, ""));
-        }
+        // display=omitted 与仅签名的原生块都只发送一个空的 thinking_delta。
+        let mut events = vec![self.create_thinking_delta_event(idx, "")];
         events.push(self.create_signature_delta_event(idx));
         if let Some(stop_event) = self.state_manager.handle_content_block_stop(idx) {
             events.push(stop_event);
@@ -2539,7 +2547,7 @@ impl StreamContext {
             self.record_returned_thinking(rtm::NATIVE, text);
             events.extend(self.ensure_thinking_block());
             if let Some(idx) = self.thinking_block_index {
-                events.push(self.create_thinking_delta_event(idx, text));
+                events.extend(self.thinking_text_delta(idx, text));
             }
         }
 
@@ -2576,6 +2584,15 @@ impl StreamContext {
             events.push(stop_event);
         }
         events
+    }
+
+    fn thinking_text_delta(&mut self, index: i32, text: &str) -> Option<SseEvent> {
+        if self.omit_thinking_text {
+            self.pending_thinking_signature.update(&self.model, text);
+            None
+        } else {
+            Some(self.create_thinking_delta_event(index, text))
+        }
     }
 
     /// 创建 thinking_delta 事件
@@ -5397,6 +5414,70 @@ mod tests {
     }
 
     #[test]
+    fn omitted_stream_and_json_preserve_one_signature_without_reasoning_text() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "sample", 1, true, Default::default(), Default::default(),
+        );
+        ctx.omit_thinking_text = true;
+        let mut body = crate::anthropic::nonstream::Content::new("sample", true);
+        let mut events = ctx.generate_initial_events();
+        for part in ["sig-", "end"] {
+            let event = crate::kiro::model::events::ReasoningContentEvent {
+                text: Some("private".into()), signature: Some(part.into()), ..Default::default()
+            };
+            events.extend(ctx.process_reasoning_content(&event));
+            body.reasoning(event);
+        }
+        events.extend(ctx.process_assistant_response("answer"));
+        body.text("answer");
+        events.extend(ctx.generate_final_events());
+        let (mut blocks, _, _) = body.finish();
+        crate::anthropic::nonstream::omit_thinking_text(&mut blocks);
+        assert_eq!(blocks[0], json!({"type":"thinking","thinking":"","signature":"sig-end"}));
+        assert_eq!(blocks[1]["text"], "answer");
+        assert!(!events.iter().any(|e| e.to_sse_string().contains("private")));
+        assert_eq!(events[1].data["content_block"]["signature"], "");
+        assert_eq!(events[2].data["delta"], json!({"type":"thinking_delta","thinking":""}));
+        assert_eq!(events[3].data["delta"], json!({"type":"signature_delta","signature":"sig-end"}));
+        assert_eq!(events[4].event, "content_block_stop");
+        assert_eq!(collect_text_content(&events), "answer");
+    }
+
+    #[test]
+    fn omitted_truncated_tag_does_not_become_answer_text() {
+        for (input, expected) in [
+            ("<thinking>private", ""),
+            ("<thinking>private</thinking>\nanswer", "answer"),
+            ("answer mentions <thinking>", "answer mentions <thinking>"),
+            ("`<thinking>`", "`<thinking>`"),
+        ] {
+            let mut text = input.to_string();
+            omit_initial_thinking(&mut text);
+            assert_eq!(text, expected);
+            let mut blocks = vec![json!({"type":"text","text":input})];
+            crate::anthropic::nonstream::omit_thinking_text(&mut blocks);
+            assert_eq!(blocks[0]["text"], expected);
+        }
+        assert_eq!(extract_thinking_from_complete_text("<thinking>private").1, "<thinking>private");
+    }
+
+    #[test]
+    fn omitted_tagged_thinking_never_leaks_across_fragments() {
+        let mut ctx = StreamContext::new_with_thinking(
+            "sample", 1, true, Default::default(), Default::default(),
+        );
+        ctx.omit_thinking_text = true;
+        let mut events = ctx.generate_initial_events();
+        for part in ["<think", "ing>private long content ", "private</thinking>\n\nanswer"] {
+            events.extend(ctx.process_assistant_response(part));
+        }
+        events.extend(ctx.generate_final_events());
+        assert!(!events.iter().any(|e| e.to_sse_string().contains("private")));
+        assert_eq!(collect_text_content(&events), "answer");
+        assert_eq!(events.iter().filter(|e| e.data["delta"]["type"] == "thinking_delta").count(), 1);
+    }
+
+    #[test]
     fn test_native_reasoning_event_emits_thinking_with_signature() {
         let mut ctx = StreamContext::new_with_thinking(
             "test-model",
@@ -5533,10 +5614,11 @@ mod tests {
         events.extend(ctx.process_reasoning_content(&event));
         events.extend(ctx.generate_final_events());
         assert_eq!(events[1].data["content_block"]["type"], "thinking");
-        assert_eq!(events[2].data["delta"]["signature"], "only");
-        assert_eq!(events[3].event, "content_block_stop");
-        assert_eq!(events[4].data["delta"]["stop_reason"], "end_turn");
-        assert_eq!(events[5].event, "message_stop");
+        assert_eq!(events[2].data["delta"], json!({"type":"thinking_delta","thinking":""}));
+        assert_eq!(events[3].data["delta"]["signature"], "only");
+        assert_eq!(events[4].event, "content_block_stop");
+        assert_eq!(events[5].data["delta"]["stop_reason"], "end_turn");
+        assert_eq!(events[6].event, "message_stop");
         assert_eq!(ctx.returned_thinking(), (crate::admin::trace_db::returned_thinking_mode::NATIVE, 0));
         let mut body = crate::anthropic::nonstream::Content::new("sample", true);
         body.reasoning(event);

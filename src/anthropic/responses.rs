@@ -1,7 +1,7 @@
 //! OpenAI Responses 兼容端点
 //!
 //! 把 OpenAI `POST /v1/responses` 请求翻译成内部的 Anthropic
-//! [`MessagesRequest`]，复用 [`super::handlers::post_messages`] 的完整链路，
+//! [`MessagesRequest`]，复用 [`super::handlers::post_messages_with_native_reasoning`] 的完整链路，
 //! 再把 Anthropic 响应翻译回 Responses 格式。
 //!
 //! 为什么需要这个端点：Codex CLI 自 0.122 起移除了 `wire_api = "chat"`，
@@ -47,7 +47,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::handlers::post_messages;
+use super::handlers::{MessageSource, MessagesJson, post_messages_with_native_reasoning};
 use super::middleware::{AppState, KeyContext};
 use super::openai::{
     ParsedResponse, collect_text_strings, now_ts, parse_anthropic_message, push_merged,
@@ -250,7 +250,13 @@ pub async fn post_responses(
     };
 
     // 2. 复用 Anthropic 全链路。流式请求会得到标准 Anthropic SSE。
-    let inner = post_messages(State(state.clone()), Extension(key_ctx), Json(anthropic_req)).await;
+    let inner = post_messages_with_native_reasoning(
+        State(state.clone()),
+        Extension(key_ctx),
+        MessagesJson(anthropic_req, None),
+        MessageSource::Responses,
+    )
+    .await;
 
     // 把内层 Anthropic 响应上的自定义响应头透传到 Responses 响应。
     let mut configured_names = state
@@ -496,6 +502,7 @@ fn responses_to_anthropic(
             .effort
             .filter(|effort| !effort.trim().is_empty())
             .map(|_| Thinking {
+                display: None,
                 thinking_type: "enabled".to_string(),
                 budget_tokens: 20_000,
             })
@@ -996,11 +1003,11 @@ fn build_view(p: &ParsedResponse, kinds: &ToolKindMap) -> ResponsesView {
     }
 
     // 内部代答的 web_search 以 web_search_call 展示（codex 渲染 "Searched the web"）
-    for (id, query) in &p.web_searches {
+    for (id, query, failed) in &p.web_searches {
         output.push(json!({
             "type": "web_search_call",
             "id": id,
-            "status": "completed",
+            "status": if *failed { "failed" } else { "completed" },
             "action": { "type": "search", "query": query },
         }));
     }
@@ -1170,6 +1177,7 @@ enum StreamingBlock {
     WebSearch {
         item_id: String,
         query: String,
+        arguments: String,
         output_index: i64,
     },
     Ignored,
@@ -1184,6 +1192,8 @@ struct ResponsesStreamContext {
     sequence_number: i64,
     next_output_index: i64,
     blocks: HashMap<i64, StreamingBlock>,
+    // 参数流关闭不等于搜索成功，按 tool_use_id 等待紧接着的结果。
+    pending_search: Option<(String, String, i64)>,
     output: Vec<Value>,
     input_tokens: i64,
     cache_creation_tokens: i64,
@@ -1213,6 +1223,7 @@ impl ResponsesStreamContext {
             sequence_number: 0,
             next_output_index: 0,
             blocks: HashMap::new(),
+            pending_search: None,
             output: Vec::new(),
             input_tokens: 0,
             cache_creation_tokens: 0,
@@ -1341,6 +1352,15 @@ impl ResponsesStreamContext {
                     .to_string(),
                 arguments: String::new(),
             },
+            "web_search_tool_result" => {
+                if let Some((id, _, _)) = self.pending_search.as_ref()
+                    && block["tool_use_id"].as_str() == Some(id.as_str())
+                {
+                    let failed = block["content"]["type"] == "web_search_tool_result_error";
+                    return self.finish_web_search(failed);
+                }
+                StreamingBlock::Ignored
+            }
             "server_tool_use"
                 if block.get("name").and_then(Value::as_str) == Some("web_search") =>
             {
@@ -1366,6 +1386,7 @@ impl ResponsesStreamContext {
                     StreamingBlock::WebSearch {
                         item_id,
                         query,
+                        arguments: String::new(),
                         output_index,
                     },
                 );
@@ -1395,7 +1416,11 @@ impl ResponsesStreamContext {
                 self.handle_reasoning_delta(index, text)
             }
             "input_json_delta" => {
-                if let Some(StreamingBlock::Tool { arguments, .. }) = self.blocks.get_mut(&index) {
+                if let Some(
+                    StreamingBlock::Tool { arguments, .. }
+                    | StreamingBlock::WebSearch { arguments, .. },
+                ) = self.blocks.get_mut(&index)
+                {
                     arguments.push_str(
                         delta
                             .get("partial_json")
@@ -1544,8 +1569,17 @@ impl ResponsesStreamContext {
             Some(StreamingBlock::WebSearch {
                 item_id,
                 query,
+                arguments,
                 output_index,
-            }) => self.finish_web_search(item_id, query, output_index),
+            }) => {
+                // 新版请求参数可分片，完整后再解析。旧版直接在 start 中给出 query。
+                let query = serde_json::from_str::<Value>(&arguments)
+                    .ok()
+                    .and_then(|input| input["query"].as_str().map(str::to_owned))
+                    .unwrap_or(query);
+                self.pending_search = Some((item_id, query, output_index));
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -1745,14 +1779,13 @@ impl ResponsesStreamContext {
         ]
     }
 
-    fn finish_web_search(
-        &mut self,
-        item_id: String,
-        query: String,
-        output_index: i64,
-    ) -> Vec<Bytes> {
+    fn finish_web_search(&mut self, failed: bool) -> Vec<Bytes> {
+        let Some((item_id, query, output_index)) = self.pending_search.take() else {
+            return Vec::new();
+        };
         let item = json!({
-            "type": "web_search_call", "id": item_id, "status": "completed",
+            "type": "web_search_call", "id": item_id,
+            "status": if failed { "failed" } else { "completed" },
             "action": { "type": "search", "query": query },
         });
         self.output.push(item.clone());
@@ -3038,7 +3071,7 @@ mod tests {
         })]);
         p.text = "answer".to_string();
         p.thinking = "let me think".to_string();
-        p.web_searches = vec![("srvtoolu_1".to_string(), "rust news".to_string())];
+        p.web_searches = vec![("srvtoolu_1".to_string(), "rust news".to_string(), false)];
         let view = build_view(&p, &kinds);
         let types: Vec<&str> = view
             .output
@@ -3057,6 +3090,53 @@ mod tests {
     }
 
     // ---- 响应方向：SSE ----
+
+    #[test]
+    fn streaming_web_search_preserves_fragmented_and_legacy_queries() {
+        let mut context = ResponsesStreamContext::new(
+            "test".into(),
+            ToolKindMap::new(),
+            ResponsesResponseConfig::default(),
+        );
+        for (index, input) in [json!({}), json!({"query": "old"})].into_iter().enumerate() {
+            context.handle_block_start(&json!({
+                "index": index,
+                "content_block": {
+                    "type": "server_tool_use", "id": format!("search-{index}"),
+                    "name": "web_search", "input": input
+                }
+            }));
+            if index == 0 {
+                for part in [r#"{"query":"中"#, r#"文\"x\""}"#] {
+                    context.handle_block_delta(&json!({
+                        "index": index, "delta": {"type":"input_json_delta","partial_json":part}
+                    }));
+                }
+            }
+            assert!(context.handle_block_stop(&json!({"index":index})).is_empty());
+            let result = if index == 0 {
+                json!([])
+            } else {
+                json!({"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"})
+            };
+            let block = json!({
+                "type":"web_search_tool_result","tool_use_id":format!("search-{index}"),
+                "content":result
+            });
+            context.handle_block_start(&json!({"index":index+10,"content_block":block}));
+            let parsed = parse_anthropic_message(&json!({
+                "content":[
+                    {"type":"server_tool_use","name":"web_search","id":format!("search-{index}"),"input": input},
+                    block
+                ]
+            }), "test");
+            let expected = if index == 0 { "completed" } else { "failed" };
+            assert_eq!(build_view(&parsed, &ToolKindMap::new()).output[0]["status"], expected);
+            assert_eq!(context.output[index]["status"], expected);
+        }
+        assert_eq!(context.output[0]["action"]["query"], "中文\"x\"");
+        assert_eq!(context.output[1]["action"]["query"], "old");
+    }
 
     #[test]
     fn streaming_text_preserves_each_delta_and_completes_with_usage() {
