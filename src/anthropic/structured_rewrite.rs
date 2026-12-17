@@ -14,16 +14,20 @@ use super::types::{MessagesRequest, OutputConfig, SystemMessage};
 
 /// 请求带有 `output_config.format = json_schema` 时，把 schema 指令追加到 system 末尾
 /// （不动已有块，保持其上的 cache 断点有效），并返回 schema 供响应改写使用。
-pub(super) fn inject_system_instruction(payload: &mut MessagesRequest) -> Option<Value> {
-    append_schema_instruction(payload.output_config.as_ref(), &mut payload.system)
+pub(super) fn inject_system_instruction(
+    payload: &mut MessagesRequest,
+    legacy_schema: Option<Value>,
+) -> Option<Value> {
+    append_schema_instruction(payload.output_config.as_ref(), &mut payload.system, legacy_schema)
 }
 
 /// `inject_system_instruction` 的底层实现；count_tokens 也用它，使估算包含注入的指令。
 pub(super) fn append_schema_instruction(
     output_config: Option<&OutputConfig>,
     system: &mut Option<Vec<SystemMessage>>,
+    legacy_schema: Option<Value>,
 ) -> Option<Value> {
-    let schema = output_config.and_then(OutputConfig::json_schema).cloned()?;
+    let schema = output_config.and_then(OutputConfig::json_schema).cloned().or(legacy_schema)?;
     system.get_or_insert_with(Vec::new).push(SystemMessage {
         text: system_instruction(&schema),
         cache_control: None,

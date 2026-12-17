@@ -21,7 +21,7 @@ use anyhow::Error;
 use axum::{
     Json as JsonExtractor,
     body::Body,
-    extract::{Extension, State},
+    extract::{Extension, FromRequest, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Json, Response},
 };
@@ -1158,15 +1158,65 @@ fn resolve_refusal_fallback(
     }
 }
 
-/// POST /v1/messages
-///
-/// 创建消息（对话）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum MessageSource {
+    Messages,
+    Responses,
+    Chat { stream_native_reasoning: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ThinkingOutput {
+    Disabled,
+    Omitted,
+    Summarized,
+}
+
+// 这里只处理返回值。Kiro 自行选择是否思考，不因展示默认值增发 effort 或修改缓存键。
+fn thinking_output(req: &MessagesRequest, extract: bool, source: MessageSource) -> ThinkingOutput {
+    // 显式隐藏时即使管理员关闭常规提取，也不能放行旧式 <thinking> 正文。
+    if req.thinking.as_ref().is_some_and(|t| {
+        t.is_enabled() && matches!(t.display(), Some("omitted" | "updates"))
+    }) {
+        return ThinkingOutput::Omitted;
+    }
+    if !extract && req.output_config.is_none() {
+        return ThinkingOutput::Disabled;
+    }
+    let implicit = source == MessageSource::Messages
+        && super::converter::map_model(&req.model).as_deref() == Some("claude-opus-5.5");
+    match req.thinking.as_ref() {
+        Some(t) if !t.is_enabled() => ThinkingOutput::Disabled,
+        Some(t) => match t.display() {
+            Some("summarized") => ThinkingOutput::Summarized,
+            _ if implicit => ThinkingOutput::Omitted,
+            _ => ThinkingOutput::Summarized,
+        },
+        None if implicit => ThinkingOutput::Omitted,
+        None => ThinkingOutput::Disabled,
+    }
+}
+
+fn search_thinking(source: MessageSource, output: ThinkingOutput) -> ThinkingOutput {
+    // kiro_thinking 是 Responses 适配层的带外摘要。Messages 需要遵守 display。
+    if source == MessageSource::Responses {
+        ThinkingOutput::Summarized
+    } else {
+        output
+    }
+}
+
+/// 测试可直接传入已经反序列化的请求，不带旧版 beta 格式。
+#[cfg(test)]
 pub async fn post_messages(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
     JsonExtractor(payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
-    post_messages_with_native_reasoning(State(state), Extension(key_ctx), JsonExtractor(payload), false).await
+    post_messages_with_native_reasoning(
+        State(state), Extension(key_ctx), MessagesJson(payload, None), MessageSource::Messages,
+    )
+    .await
 }
 
 /// 内部通用消息创建入口：允许调用方（如 OpenAI Chat Completions 流式适配）
@@ -1174,8 +1224,8 @@ pub async fn post_messages(
 pub(super) async fn post_messages_with_native_reasoning(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
-    JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
-    stream_native_reasoning: bool,
+    MessagesJson(mut payload, legacy_schema): MessagesJson<MessagesRequest>,
+    source: MessageSource,
 ) -> Response {
     let request_started = Instant::now();
     let client_effort = super::converter::describe_client_effort(&payload);
@@ -1244,7 +1294,7 @@ pub(super) async fn post_messages_with_native_reasoning(
         return resp;
     }
 
-    warn_structured_output_with_web_search(&payload);
+    warn_structured_output_with_web_search(&payload, legacy_schema.is_some());
 
     // 检查是否为 WebSearch 请求
     if websearch::has_web_search_tool(&payload) {
@@ -1284,6 +1334,7 @@ pub(super) async fn post_messages_with_native_reasoning(
     }
 
     let payload_stream = payload.stream;
+    let extract_thinking = thinking_output(&payload, state.extract_thinking, source);
     // Mixed-tools (web_search + exec...) case: web_search coexists with other tools and falls onto the normal chat path,
     // where the upstream may return a tool_use with name=web_search. Take the internal agentic loop: search internally and feed the results back.
     if websearch::has_web_search_among_tools(&payload) {
@@ -1323,7 +1374,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             payload,
             hook,
             tracer,
-            payload_stream,
+            search_thinking(source, extract_thinking),
             key_ctx.group.clone(),
             state.tool_compatibility_mode,
             state.cache_meter.clone(),
@@ -1335,7 +1386,7 @@ pub(super) async fn post_messages_with_native_reasoning(
     }
 
     // output_config.format=json_schema：Kiro 无原生字段，注入 schema 指令，响应侧再提取改写。
-    let structured_schema = inject_system_instruction(&mut payload);
+    let structured_schema = inject_system_instruction(&mut payload, legacy_schema);
 
     // 转换请求
     let convert_start = Instant::now();
@@ -1424,13 +1475,6 @@ pub(super) async fn post_messages_with_native_reasoning(
         payload.tools.as_deref(),
     ) as i32;
 
-    // 检查是否启用了thinking
-    let thinking_enabled = payload
-        .thinking
-        .as_ref()
-        .map(|t| t.is_enabled())
-        .unwrap_or(false);
-
     let tool_name_map = conversion_result.tool_name_map;
     let known_tool_names = conversion_result.known_tool_names;
 
@@ -1459,11 +1503,6 @@ pub(super) async fn post_messages_with_native_reasoning(
     tracer.on_stage("cache_meter", meter_start, Instant::now());
     tracer.set_thinking_request(client_effort, upstream_thinking);
 
-    // Responses reasoning requests must expose native reasoning even when the
-    // global Anthropic compatibility flag is disabled; the Responses adapter
-    // explicitly opted into it via `thinking`/`output_config`.
-    let extract_thinking =
-        (state.extract_thinking || payload.output_config.is_some()) && thinking_enabled;
     let effective_model = payload.model.clone();
     let is_stream = payload.stream;
     let refusal_fallback = match fallback_resolution {
@@ -1496,7 +1535,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             total_input_tokens,
             // L7：流式与非流式一致，遵守 extractThinking 配置。
             extract_thinking,
-            stream_native_reasoning,
+            matches!(source, MessageSource::Chat { stream_native_reasoning: true }),
             tool_name_map,
             known_tool_names,
             invoke_tool_schemas,
@@ -1538,7 +1577,7 @@ async fn handle_stream_request(
     request_body: &str,
     model: &str,
     input_tokens: i32,
-    thinking_enabled: bool,
+    thinking_enabled: ThinkingOutput,
     stream_native_reasoning: bool,
     tool_name_map: std::collections::HashMap<String, String>,
     known_tool_names: std::collections::HashSet<String>,
@@ -1587,10 +1626,11 @@ async fn handle_stream_request(
     let mut ctx = StreamContext::new_with_thinking(
         model,
         input_tokens,
-        thinking_enabled,
+        thinking_enabled != ThinkingOutput::Disabled,
         tool_name_map,
         known_tool_names,
     );
+    ctx.omit_thinking_text = thinking_enabled == ThinkingOutput::Omitted;
     ctx.set_stream_native_reasoning(stream_native_reasoning);
     ctx.set_invoke_tool_schemas(invoke_tool_schemas);
     ctx.cache_usage = cache_usage;
@@ -2114,7 +2154,7 @@ async fn handle_non_stream_request(
     request_body: &str,
     model: &str,
     input_tokens: i32,
-    thinking_enabled: bool,
+    thinking_enabled: ThinkingOutput,
     tool_name_map: std::collections::HashMap<String, String>,
     // 非流式路径直接处理结构化 Event::ToolUse，不经过 <invoke> 文本嗅探，
     // 因此这里不需要工具表校验；保留参数以对齐调用方签名。
@@ -2340,7 +2380,7 @@ pub(crate) async fn execute_non_stream_request(
         request_body,
         model,
         input_tokens,
-        thinking_enabled,
+        if thinking_enabled { ThinkingOutput::Summarized } else { ThinkingOutput::Disabled },
         tool_name_map,
         super::stream::InvokeToolSchemas::new(),
         hook,
@@ -2359,7 +2399,7 @@ async fn execute_non_stream_request_inner(
     initial_request_body: &str,
     initial_model: &str,
     input_tokens: i32,
-    thinking_enabled: bool,
+    thinking_enabled: ThinkingOutput,
     initial_tool_name_map: std::collections::HashMap<String, String>,
     initial_invoke_tool_schemas: super::stream::InvokeToolSchemas,
     hook: UsageRecordHook,
@@ -2417,7 +2457,7 @@ async fn execute_non_stream_request_inner(
         let mut decoder = EventStreamDecoder::new().with_cost_meter(call_result.cost_meter);
         let mut received_data = false;
 
-        let mut output = super::nonstream::Content::new(model, thinking_enabled);
+        let mut output = super::nonstream::Content::new(model, thinking_enabled != ThinkingOutput::Disabled);
         let mut has_tool_use = false;
         let mut stop_reason = "end_turn".to_string();
         let mut native_stop_reason: Option<String> = None;
@@ -2727,9 +2767,13 @@ async fn execute_non_stream_request_inner(
             }
         }
 
-        let (content, returned_thinking_mode, returned_thinking_chars) = output.finish();
+        let (mut content, returned_thinking_mode, returned_thinking_chars) = output.finish();
 
+        // 展示设置不应改变上游用量缺失时的 token 估算。
         let fallback_output_tokens = token::estimate_output_tokens(&content);
+        if thinking_enabled == ThinkingOutput::Omitted {
+            super::nonstream::omit_thinking_text(&mut content);
+        }
         let (final_input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens) =
             resolve_non_stream_usage(
                 input_tokens,
@@ -2815,7 +2859,9 @@ async fn execute_non_stream_request_inner(
 /// 支持原生推理的模型使用 adaptive；保留客户端 budget 和显式 effort。
 fn override_thinking_from_model_name(payload: &mut MessagesRequest) {
     let model_lower = payload.model.to_lowercase();
-    if !model_lower.contains("thinking") {
+    if !model_lower.contains("thinking")
+        || payload.thinking.as_ref().is_some_and(|t| t.thinking_type == "disabled")
+    {
         return;
     }
 
@@ -2840,6 +2886,7 @@ fn override_thinking_from_model_name(payload: &mut MessagesRequest) {
     );
 
     payload.thinking = Some(Thinking {
+        display: payload.thinking.take().and_then(|t| t.display),
         thinking_type: thinking_type.to_string(),
         budget_tokens,
     });
@@ -2854,8 +2901,8 @@ fn override_thinking_from_model_name(payload: &mut MessagesRequest) {
 
 /// web_search 路径（纯 web_search 与混合工具循环）暂不支持结构化输出：请求按普通方式处理，
 /// 这里只记一条 warn，避免调用方拿到自由文本却无从排查。
-fn warn_structured_output_with_web_search(payload: &MessagesRequest) {
-    let wants_schema = payload
+fn warn_structured_output_with_web_search(payload: &MessagesRequest, legacy: bool) {
+    let wants_schema = legacy || payload
         .output_config
         .as_ref()
         .and_then(|config| config.json_schema())
@@ -2871,12 +2918,55 @@ fn warn_structured_output_with_web_search(payload: &MessagesRequest) {
     }
 }
 
+/// 旧版 output_format 独立保留。不能为它创建 output_config，否则会隐式开启 high
+/// 并覆盖客户端的思考预算。仅在显式选择 beta 时读取，现代 format 优先。
+pub(super) struct MessagesJson<T>(pub T, pub Option<serde_json::Value>);
+
+impl<S, T> FromRequest<S> for MessagesJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned + Send,
+{
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let beta = request.headers().get_all("anthropic-beta").iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|flag| flag.trim() == "structured-outputs-2025-11-13");
+        if !beta {
+            return JsonExtractor::<T>::from_request(request, state)
+                .await
+                .map(|JsonExtractor(value)| Self(value, None))
+                .map_err(IntoResponse::into_response);
+        }
+        let JsonExtractor(mut body) = JsonExtractor::<serde_json::Value>::from_request(request, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let legacy_schema = if body["output_config"]["format"].is_null()
+            && body["output_format"]["type"] == "json_schema"
+            && body["output_format"]["schema"].is_object()
+        {
+            Some(body["output_format"]["schema"].take())
+        } else {
+            None
+        };
+        serde_json::from_value(body).map(|value| Self(value, legacy_schema)).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse::new("invalid_request_error", "Invalid Messages request")),
+            )
+                .into_response()
+        })
+    }
+}
+
 /// POST /v1/messages/count_tokens
 ///
 /// 计算消息的 token 数量
 pub async fn count_tokens(
     Extension(_key_ctx): Extension<KeyContext>,
-    JsonExtractor(mut payload): JsonExtractor<CountTokensRequest>,
+    MessagesJson(mut payload, legacy_schema): MessagesJson<CountTokensRequest>,
 ) -> impl IntoResponse {
     tracing::info!(
         model = %payload.model,
@@ -2885,7 +2975,7 @@ pub async fn count_tokens(
     );
 
     // 与 /v1/messages 一致：结构化输出注入的 schema 指令也要计入
-    append_schema_instruction(payload.output_config.as_ref(), &mut payload.system);
+    append_schema_instruction(payload.output_config.as_ref(), &mut payload.system, legacy_schema);
 
     let total_tokens = token::count_all_tokens(
         payload.model,
@@ -2899,15 +2989,20 @@ pub async fn count_tokens(
     })
 }
 
-/// POST /cc/v1/messages
-///
-/// Claude Code 兼容端点，与 /v1/messages 的区别在于：
-/// - 流式响应会等待 kiro 端返回 contextUsageEvent 后再发送 message_start
-/// - message_start 中的 input_tokens 是从 contextUsageEvent 计算的准确值
+#[cfg(test)]
 pub async fn post_messages_cc(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
-    JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
+    JsonExtractor(payload): JsonExtractor<MessagesRequest>,
+) -> Response {
+    post_messages_cc_inner(State(state), Extension(key_ctx), MessagesJson(payload, None)).await
+}
+
+/// POST /cc/v1/messages
+async fn post_messages_cc_inner(
+    State(state): State<AppState>,
+    Extension(key_ctx): Extension<KeyContext>,
+    MessagesJson(mut payload, legacy_schema): MessagesJson<MessagesRequest>,
 ) -> Response {
     let request_started = Instant::now();
     let client_effort = super::converter::describe_client_effort(&payload);
@@ -2965,7 +3060,7 @@ pub async fn post_messages_cc(
         return resp;
     }
 
-    warn_structured_output_with_web_search(&payload);
+    warn_structured_output_with_web_search(&payload, legacy_schema.is_some());
 
     // 检查是否为 WebSearch 请求
     if websearch::has_web_search_tool(&payload) {
@@ -3000,6 +3095,7 @@ pub async fn post_messages_cc(
     }
 
     let payload_stream = payload.stream;
+    let extract_thinking = thinking_output(&payload, state.extract_thinking, MessageSource::Messages);
     // Mixed-tools (web_search + exec...) case: web_search coexists with other tools and falls onto the normal chat path,
     // where the upstream may return a tool_use with name=web_search. Take the internal agentic loop: search internally and feed the results back.
     if websearch::has_web_search_among_tools(&payload) {
@@ -3039,7 +3135,7 @@ pub async fn post_messages_cc(
             payload,
             hook,
             tracer,
-            payload_stream,
+            extract_thinking,
             key_ctx.group.clone(),
             state.tool_compatibility_mode,
             state.cache_meter.clone(),
@@ -3051,7 +3147,7 @@ pub async fn post_messages_cc(
     }
 
     // output_config.format=json_schema：Kiro 无原生字段，注入 schema 指令，响应侧再提取改写。
-    let structured_schema = inject_system_instruction(&mut payload);
+    let structured_schema = inject_system_instruction(&mut payload, legacy_schema);
 
     // 转换请求
     let convert_start = Instant::now();
@@ -3140,13 +3236,6 @@ pub async fn post_messages_cc(
         payload.tools.as_deref(),
     ) as i32;
 
-    // 检查是否启用了thinking
-    let thinking_enabled = payload
-        .thinking
-        .as_ref()
-        .map(|t| t.is_enabled())
-        .unwrap_or(false);
-
     let tool_name_map = conversion_result.tool_name_map;
     let known_tool_names = conversion_result.known_tool_names;
 
@@ -3174,8 +3263,6 @@ pub async fn post_messages_cc(
     tracer.on_stage("cache_meter", meter_start, Instant::now());
     tracer.set_thinking_request(client_effort, upstream_thinking);
 
-    let extract_thinking =
-        (state.extract_thinking || payload.output_config.is_some()) && thinking_enabled;
     let effective_model = payload.model.clone();
     let is_stream = payload.stream;
     let refusal_fallback = match fallback_resolution {
@@ -3250,7 +3337,7 @@ async fn handle_cc_stream_request(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: &str,
     model: &str,
-    thinking_enabled: bool,
+    thinking_enabled: ThinkingOutput,
     tool_name_map: std::collections::HashMap<String, String>,
     known_tool_names: std::collections::HashSet<String>,
     invoke_tool_schemas: super::stream::InvokeToolSchemas,
@@ -3302,26 +3389,28 @@ fn fill_session_metadata_from_headers(payload: &mut MessagesRequest, headers: &H
     }
 }
 
-/// `POST /v1/messages` 路由入口：先按请求头补会话 metadata，再交给 post_messages。
+/// `POST /v1/messages` 路由入口。
 pub async fn post_messages_route(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
     headers: HeaderMap,
-    JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
+    mut payload: MessagesJson<MessagesRequest>,
 ) -> Response {
-    fill_session_metadata_from_headers(&mut payload, &headers);
-    post_messages(State(state), Extension(key_ctx), JsonExtractor(payload)).await
+    fill_session_metadata_from_headers(&mut payload.0, &headers);
+    post_messages_with_native_reasoning(
+        State(state), Extension(key_ctx), payload, MessageSource::Messages,
+    ).await
 }
 
-/// `POST /cc/v1/messages` 路由入口：先按请求头补会话 metadata，再交给 post_messages_cc。
+/// `POST /cc/v1/messages` 路由入口。
 pub async fn post_messages_cc_route(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
     headers: HeaderMap,
-    JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
+    mut payload: MessagesJson<MessagesRequest>,
 ) -> Response {
-    fill_session_metadata_from_headers(&mut payload, &headers);
-    post_messages_cc(State(state), Extension(key_ctx), JsonExtractor(payload)).await
+    fill_session_metadata_from_headers(&mut payload.0, &headers);
+    post_messages_cc_inner(State(state), Extension(key_ctx), payload).await
 }
 
 #[cfg(test)]
@@ -3381,6 +3470,78 @@ mod tests {
     use crate::model::config::ToolCompatibilityMode;
 
     #[test]
+    fn opus_display_defaults_are_limited_to_messages_and_respect_explicit_choices() {
+        let mut req: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-opus-5-5", "messages": [{"role":"user","content":"hello"}]
+        })).unwrap();
+        let messages = MessageSource::Messages;
+        assert_eq!(thinking_output(&req, true, messages), ThinkingOutput::Omitted);
+        assert_eq!(thinking_output(&req, false, messages), ThinkingOutput::Disabled);
+        for source in [MessageSource::Responses, MessageSource::Chat { stream_native_reasoning: false }] {
+            assert_eq!(thinking_output(&req, true, source), ThinkingOutput::Disabled);
+        }
+        assert_eq!(search_thinking(MessageSource::Responses, ThinkingOutput::Disabled), ThinkingOutput::Summarized);
+        assert_eq!(search_thinking(messages, ThinkingOutput::Omitted), ThinkingOutput::Omitted);
+        req.model = "claude-opus-4-6".into();
+        assert_eq!(thinking_output(&req, true, messages), ThinkingOutput::Disabled);
+        req.thinking = Some(serde_json::from_value(json!({
+            "type":"adaptive", "display":false
+        })).unwrap());
+        assert_eq!(thinking_output(&req, true, messages), ThinkingOutput::Summarized);
+        for (kind, display, expected) in [
+            ("adaptive", "omitted", ThinkingOutput::Omitted),
+            ("adaptive", "summarized", ThinkingOutput::Summarized),
+            ("disabled", "summarized", ThinkingOutput::Disabled),
+        ] {
+            req.model = "claude-opus-5-5-thinking".into();
+            req.thinking = Some(serde_json::from_value(json!({
+                "type":kind, "display":display
+            })).unwrap());
+            override_thinking_from_model_name(&mut req);
+            assert_eq!(thinking_output(&req, true, messages), expected);
+            if display == "omitted" {
+                req.output_config = None;
+                assert_eq!(thinking_output(&req, false, messages), ThinkingOutput::Omitted);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn beta_output_format_is_scoped_and_matches_token_counting() {
+        let make = |beta: bool, modern: bool| {
+            let mut body = json!({
+                "model": "claude-sonnet-4-6", "messages": [{"role":"user","content":"hello"}],
+                "output_config": {"effort":"low"},
+                "output_format": {"type":"json_schema","schema":{"type":"object"}}
+            });
+            if modern {
+                body["output_config"]["format"] = json!({"type":"json_schema","schema":{"type":"array"}});
+            }
+            let mut req = Request::builder().header("content-type", "application/json");
+            if beta {
+                req = req.header("anthropic-beta", "other, structured-outputs-2025-11-13");
+            }
+            req.body(Body::from(body.to_string())).unwrap()
+        };
+        for (beta, modern, expected) in [
+            (false, false, None),
+            (true, false, Some(json!({"type":"object"}))),
+            (true, true, Some(json!({"type":"array"}))),
+        ] {
+            let MessagesJson(mut message, legacy) = MessagesJson::<MessagesRequest>::from_request(
+                make(beta, modern), &(),
+            ).await.unwrap();
+            let MessagesJson(mut count, count_legacy) = MessagesJson::<CountTokensRequest>::from_request(
+                make(beta, modern), &(),
+            ).await.unwrap();
+            assert_eq!(message.output_config.as_ref().unwrap().effort, "low");
+            assert_eq!(inject_system_instruction(&mut message, legacy), expected);
+            assert_eq!(append_schema_instruction(count.output_config.as_ref(), &mut count.system, count_legacy), expected);
+            assert_eq!(json!(message.system), json!(count.system));
+        }
+    }
+
+    #[test]
     fn count_tokens_includes_structured_output_instruction() {
         let request = |output_config: serde_json::Value| -> CountTokensRequest {
             serde_json::from_value(json!({
@@ -3392,13 +3553,13 @@ mod tests {
         };
         let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]});
         let mut with_format = request(json!({"format": {"type": "json_schema", "schema": schema}}));
-        assert!(append_schema_instruction(with_format.output_config.as_ref(), &mut with_format.system).is_some());
+        assert!(append_schema_instruction(with_format.output_config.as_ref(), &mut with_format.system, None).is_some());
         let system = with_format.system.as_ref().unwrap();
         assert_eq!(system.len(), 1);
         assert!(system[0].text.contains("\"ok\""));
         // 不带 format：不注入
         let mut plain = request(json!({"effort": "high"}));
-        assert!(append_schema_instruction(plain.output_config.as_ref(), &mut plain.system).is_none());
+        assert!(append_schema_instruction(plain.output_config.as_ref(), &mut plain.system, None).is_none());
         assert!(plain.system.is_none());
         // output_config 不会被转发给外部 count_tokens API
         assert!(serde_json::to_value(&with_format).unwrap().get("output_config").is_none());
@@ -3416,7 +3577,7 @@ mod tests {
         let config = payload.output_config.as_ref().unwrap();
         assert_eq!(config.effort, "high");
         assert!(config.json_schema().is_some());
-        assert!(inject_system_instruction(&mut payload).is_some());
+        assert!(inject_system_instruction(&mut payload, None).is_some());
     }
 
     #[test]

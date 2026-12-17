@@ -44,6 +44,7 @@ use std::{
 
 #[derive(Clone, Copy)]
 enum Mode {
+    SearchAfterInvalidInput,
     ReviewSuspended,
     ReviewRepetition,
     ReviewEndTurn,
@@ -560,6 +561,30 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
             if let Some(value) = parsed_body.clone() { seen_bodies.lock().push(value); }
             connections.lock().insert(peer);
             if headers.get("connection").is_some_and(|v| v == "close") { close.fetch_add(1, Ordering::Relaxed); }
+            if matches!(mode, Mode::SearchAfterInvalidInput) {
+                let request = parsed_body.as_ref().unwrap();
+                if request["method"] == "tools/call" {
+                    return Response::new(Body::from(json!({
+                        "id":request["id"],"jsonrpc":"2.0",
+                        "result":{"isError":false,"content":[{"type":"text","text":"{\"results\":[]}"}]}
+                    }).to_string()));
+                }
+                let mut bytes = Vec::new();
+                if calls.load(Ordering::Relaxed) == 1 {
+                    bytes.extend_from_slice(&frame("reasoningContentEvent", json!({"text":"private"})));
+                    for (id, input) in [("bad", json!({})), ("good", json!({"query":"rust"}))] {
+                        bytes.extend_from_slice(&frame("toolUseEvent", json!({
+                            "name":"web_search","toolUseId":id,"input":input.to_string(),"stop":true
+                        })));
+                    }
+                } else {
+                    bytes.extend_from_slice(&frame("assistantResponseEvent", json!({"content":"done"})));
+                }
+                bytes.extend_from_slice(&frame("metadataEvent", json!({
+                    "tokenUsage":{"uncachedInputTokens":13,"outputTokens":17}
+                })));
+                return Response::new(Body::from(bytes));
+            }
             if matches!(mode, Mode::RefusalFallbackCyber | Mode::RefusalFallbackBio | Mode::RefusalFallbackAfterText) {
                 let model_id = parsed_body
                     .as_ref()
@@ -1715,6 +1740,144 @@ async fn structured_output_non_stream_extracts_json_from_prose() {
             assert_eq!(body["model"], "claude-haiku-5-5");
             assert_eq!(body["stop_reason"], "end_turn");
             assert_eq!(body["usage"]["output_tokens"], 17);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_search_charges_only_mcp_and_keeps_hidden_reasoning_in_trace() {
+    let f = fixture(Mode::SearchAfterInvalidInput).await;
+    let store = Arc::new(TraceStore::open_in_memory().unwrap());
+    let state = f.state.clone().with_trace_store(Some(store.clone()));
+    let payload = json!({
+        "model":"claude-sonnet-4-6","max_tokens":256,
+        "thinking":{"type":"adaptive","display":"omitted"},
+        "messages":[{"role":"user","content":"search"}],
+        "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":1},
+                 {"name":"run","description":"run","input_schema":{"type":"object"}}]
+    });
+    let response = post_messages_cc(
+        axum::extract::State(state), Extension(key()), Json(serde_json::from_value(payload).unwrap()),
+    ).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(!body.contains("private"));
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["content"][1]["content"]["error_code"], "invalid_tool_input");
+    assert_eq!(reply["usage"]["server_tool_use"]["web_search_requests"], 1);
+    assert_eq!(reply["content"][3]["content"], json!([]));
+    assert_eq!(reply["content"][4]["text"], "done");
+    let bodies = f.bodies.lock();
+    assert_eq!(bodies.len(), 3);
+    let context = "/conversationState/currentMessage/userInputMessage/userInputMessageContext";
+    let search = &bodies[0].pointer(context).unwrap()["tools"][0]["toolSpecification"];
+    assert_eq!(search["name"], "web_search");
+    assert_eq!(search["inputSchema"]["json"]["required"], json!(["query"]));
+    assert_eq!(bodies[1]["params"]["arguments"], json!({"query":"rust"}));
+    let results = &bodies[2].pointer(context).unwrap()["toolResults"];
+    assert_eq!(results[0]["toolUseId"], "bad");
+    assert_eq!(results[0]["status"], "error");
+    assert_eq!(results[1]["toolUseId"], "good");
+    for body in bodies.iter() {
+        let wire = body.to_string();
+        for key in ["web_search_20250305", "max_uses", "display", "private"] {
+            assert!(!wire.contains(key), "{key}");
+        }
+    }
+    let (records, _) = store.query_paged(&TraceQuery { limit: 10, ..Default::default() });
+    assert_eq!(records[0].returned_thinking_mode.as_deref(), Some("native"));
+    assert_eq!(records[0].returned_thinking_chars, Some(7));
+}
+
+#[tokio::test]
+async fn legacy_output_format_preserves_kiro_request_and_thinking() {
+    use super::handlers::{MessagesJson, post_messages_cc_route, post_messages_route};
+    use axum::extract::{FromRequest, Request, State};
+
+    let marker = super::structured_output::system_instruction(&goal_schema());
+    let f = fixture(Mode::ReplyWithReasoning(PURE_JSON)).await;
+    for cc in [false, true] {
+        for options in [
+            json!({}),
+            json!({"thinking":{"type":"enabled","budget_tokens":2048}}),
+            json!({"output_config":{"effort":"low"}}),
+        ] {
+            let mut sent = Vec::new();
+            let mut answers = Vec::new();
+            for legacy in [false, true] {
+                let mut body = options.clone();
+                body["model"] = json!("claude-sonnet-4-6");
+                // 两组都有系统提示，去掉 Schema 后可直接比较整个 Kiro 请求。
+                body["system"] = json!("You judge whether a goal condition is met.");
+                body["messages"] = json!([{"role":"user","content":"hello"}]);
+                if legacy {
+                    body["output_format"] = goal_output_config()["format"].clone();
+                }
+                let req = Request::builder()
+                    .header("content-type", "application/json")
+                    .header("anthropic-beta", "structured-outputs-2025-11-13")
+                    .body(Body::from(body.to_string())).unwrap();
+                let headers = req.headers().clone();
+                let payload = MessagesJson::from_request(req, &()).await.unwrap();
+                let mut state = f.state.clone();
+                state.extract_thinking = false;
+                let response = if cc {
+                    post_messages_cc_route(State(state), Extension(key()), headers, payload).await
+                } else {
+                    post_messages_route(State(state), Extension(key()), headers, payload).await
+                };
+                assert_eq!(response.status(), StatusCode::OK);
+                let reply: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+                let mut content = reply["content"].clone();
+                let text = content.as_array_mut().unwrap().last_mut().unwrap();
+                assert_eq!(text["type"], "text");
+                text["text"] = serde_json::from_str(text["text"].as_str().unwrap()).unwrap();
+                answers.push(content);
+                let mut wire = f.bodies.lock().pop().unwrap();
+                assert_eq!(wire.to_string().contains(marker.lines().next().unwrap()), legacy);
+                strip_instruction(&mut wire, &marker);
+                sent.push(wire);
+            }
+            assert_eq!(sent[0]["additionalModelRequestFields"], sent[1]["additionalModelRequestFields"],
+                "cc={cc}, options={options}");
+            assert_eq!(sent[0], sent[1], "cc={cc}, options={options}");
+            assert_eq!(answers[0], answers[1], "cc={cc}, options={options}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn omitted_thinking_preserves_answer_on_both_messages_endpoints() {
+    let f = fixture(Mode::ReplyWithReasoning(&["answer"])).await;
+    let mut state = f.state.clone();
+    state.extract_thinking = true;
+    for cc in [true, false] {
+        for streaming in [false, true] {
+            let req = json!({
+                "model":"claude-opus-5-5","max_tokens":128,"stream":streaming,
+                "thinking":{"type":"adaptive","display":"omitted"},
+                "messages":[{"role":"user","content":"hello"}]
+            });
+            let payload = Json(serde_json::from_value(req).unwrap());
+            let response = if cc {
+                post_messages_cc(axum::extract::State(state.clone()), Extension(key()), payload).await
+            } else {
+                post_messages(axum::extract::State(state.clone()), Extension(key()), payload).await
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_string(response).await;
+            assert!(!body.contains("Let me think about the goal."));
+            if streaming {
+                let events = parse_sse(&body);
+                assert_eq!(events[2].1["delta"], json!({"type":"thinking_delta","thinking":""}));
+                assert_eq!(events[3].1["delta"]["type"], "signature_delta");
+                assert!(events.iter().any(|(_, data)| data["delta"]["text"] == "answer"));
+            } else {
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(parsed["content"][0]["thinking"], "");
+                assert!(parsed["content"][0]["signature"].is_string());
+                assert_eq!(parsed["content"][1]["text"], "answer");
+            }
         }
     }
 }

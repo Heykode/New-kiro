@@ -2417,8 +2417,10 @@ fn convert_tools(
             continue;
         }
 
-        let is_builtin =
-            is_claude_code_mode(mode) && claude_code_tool_name_to_kiro(&t.name).is_some();
+        // 原生搜索工具只声明 type 和 name。仅为它补查询参数，不改同名客户端工具。
+        let is_builtin = (is_claude_code_mode(mode)
+            && claude_code_tool_name_to_kiro(&t.name).is_some())
+            || (super::websearch::is_native_web_search_tool(t) && t.input_schema.is_empty());
 
         let description = if is_builtin {
             kiro_builtin_tool_description(&mapped_name, &t.description)
@@ -3412,6 +3414,7 @@ mod tests {
 
         let mut req = minimal_request_with_output_config(model);
         req.thinking = Some(Thinking {
+            display: None,
             thinking_type: "adaptive".to_string(),
             budget_tokens: 20000,
         });
@@ -3423,6 +3426,7 @@ mod tests {
 
         let mut req = minimal_request_with_effort(model, effort);
         req.thinking = Some(Thinking {
+            display: None,
             thinking_type: "adaptive".to_string(),
             budget_tokens: 20000,
         });
@@ -3435,6 +3439,7 @@ mod tests {
         let mut req = minimal_request_with_output_config(model);
         req.output_config = None;
         req.thinking = Some(Thinking {
+            display: None,
             thinking_type: thinking_type.to_string(),
             budget_tokens: 20000,
         });
@@ -3803,6 +3808,7 @@ mod tests {
         use super::super::types::Thinking;
         let mut req = minimal_thinking_request("claude-opus-4-8", "enabled");
         req.thinking = Some(Thinking {
+            display: None,
             thinking_type: "enabled".into(),
             budget_tokens: 3_000,
         });
@@ -3989,6 +3995,25 @@ mod tests {
             tool_type: None,
             max_uses: None,
             cache_control: None,
+        }
+    }
+
+    #[test]
+    fn native_search_receives_query_schema_but_custom_search_keeps_client_schema() {
+        use serde_json::json;
+        for mode in [ToolCompatibilityMode::Raw, ToolCompatibilityMode::ClaudeCode] {
+            for (tool, field) in [
+                (json!({"type":"web_search_20250305","name":"web_search"}), "query"),
+                (json!({"name":"web_search","input_schema":{
+                    "type":"object","properties":{"term":{"type":"string"}},"required":["term"]
+                }}), "term"),
+            ] {
+                let tools = Some(vec![serde_json::from_value(tool).unwrap()]);
+                let result = convert_tools(&tools, &mut HashMap::new(), mode).unwrap();
+                let schema = &result[0].tool_specification.input_schema.json;
+                assert_eq!(schema["required"], json!([field]));
+                assert_eq!(schema["properties"][field]["type"], "string");
+            }
         }
     }
 

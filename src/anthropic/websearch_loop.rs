@@ -41,12 +41,12 @@ use crate::token;
 use super::cache_metering::{CacheUsage, SharedCacheMeter};
 use super::converter::{ConversionError, convert_request_with_mode, get_context_window_size};
 use super::handlers::{
-    RequestTracer, TraceUsage, UsageRecordHook, UsageSource, last_attempt_outcome,
+    RequestTracer, ThinkingOutput, TraceUsage, UsageRecordHook, UsageSource, last_attempt_outcome,
     map_provider_error,
 };
 use super::stream::{CompletedToolUse, REFUSAL_STOP_REASON, SseEvent};
 use super::types::{ErrorResponse, Message, MessagesRequest};
-use super::websearch::{self, WebSearchResults};
+use super::websearch::{self, SearchOutcome};
 use crate::model::config::ToolCompatibilityMode;
 
 /// Maximum number of search rounds, to prevent an infinite loop if the upstream keeps asking to search
@@ -211,7 +211,7 @@ fn log_invalid_web_search_input(tu: &CompletedToolUse) {
         tool_use_id = %tu.id,
         input_kind,
         input_details = %input_details,
-        "web_search tool input has no usable non-empty query; returning an empty result without calling MCP"
+        "web_search tool input has no usable non-empty query; returning a tool error without calling MCP"
     );
 }
 
@@ -625,7 +625,7 @@ async fn run_round(
 fn append_search_round(
     payload: &mut MessagesRequest,
     round: &RoundOutcome,
-    searched: &[Option<WebSearchResults>],
+    searched: &[SearchOutcome],
     presentation: &mut Vec<Value>,
 ) {
     // assistant: text + this round's web_search tool_use (Kiro history requires tool_use<->tool_result pairing)
@@ -646,10 +646,15 @@ fn append_search_round(
     let mut user_content: Vec<Value> = Vec::new();
     for (tu, results) in round.tool_uses.iter().zip(searched.iter()) {
         let query = tool_query(tu).unwrap_or_default();
-        let summary = websearch::generate_search_summary(&query, results);
-        user_content.push(json!({
-            "type": "tool_result", "tool_use_id": tu.id, "content": summary
-        }));
+        user_content.push(match results {
+            Ok(results) => json!({
+                "type": "tool_result", "tool_use_id": tu.id,
+                "content": websearch::generate_search_summary(&query, results)
+            }),
+            Err(code) => json!({
+                "type": "tool_result", "tool_use_id": tu.id, "is_error": true, "content": code
+            }),
+        });
 
         // Client presentation: server_tool_use + web_search_tool_result (Contract A)
         let (srv_id, _mcp) = websearch::create_mcp_request(&query);
@@ -660,7 +665,7 @@ fn append_search_round(
         presentation.push(json!({
             "type": "web_search_tool_result",
             "tool_use_id": srv_id,
-            "content": build_result_block(results)
+            "content": websearch::result_content(results)
         }));
     }
     payload.messages.push(Message {
@@ -670,27 +675,13 @@ fn append_search_round(
     });
 }
 
-/// Converts search results into an array of web_search_result blocks (Contract A fields)
-fn build_result_block(results: &Option<WebSearchResults>) -> Vec<Value> {
-    match results {
-        Some(r) => r
-            .results
-            .iter()
-            .map(|item| {
-                let page_age = item.published_date.and_then(|ms| {
-                    chrono::DateTime::from_timestamp_millis(ms)
-                        .map(|dt| dt.format("%B %-d, %Y").to_string())
-                });
-                json!({
-                    "type": "web_search_result",
-                    "title": item.title,
-                    "url": item.url,
-                    "encrypted_content": item.snippet.clone().unwrap_or_default(),
-                    "page_age": page_age
-                })
-            })
-            .collect(),
-        None => vec![],
+/// 统计真正执行的搜索。空结果计一次，超限或参数错误没有访问 MCP。
+fn add_search_usage(usage: &mut Value, content: &[Value]) {
+    let mut results = content.iter().filter(|block| block["type"] == "web_search_tool_result").peekable();
+    // 未发起过工具调用时维持旧响应结构（例如上游直接拒答）。
+    if results.peek().is_some() {
+        let count = results.filter(|block| block["content"].is_array()).count();
+        usage["server_tool_use"] = json!({"web_search_requests": count});
     }
 }
 
@@ -774,7 +765,7 @@ fn build_flush_content(
     presentation: Vec<Value>,
     text: &str,
     tool_uses: &[CompletedToolUse],
-    searched: &[Option<WebSearchResults>],
+    searched: &[SearchOutcome],
     invoke_tool_schemas: &super::stream::InvokeToolSchemas,
     tool_name_map: &std::collections::HashMap<String, String>,
 ) -> Vec<Value> {
@@ -816,11 +807,11 @@ fn build_flush_content(
                 "type": "server_tool_use", "id": srv_id, "name": "web_search",
                 "input": {"query": query}
             }));
-            let results: &Option<WebSearchResults> = searched.get(idx).unwrap_or(&None);
+            let results = searched.get(idx).unwrap_or(&Err("unavailable"));
             content.push(json!({
                 "type": "web_search_tool_result",
                 "tool_use_id": srv_id,
-                "content": build_result_block(results)
+                "content": websearch::result_content(results)
             }));
         } else {
             // Client tool (exec, get_time, ...): returned to the client verbatim.
@@ -1020,20 +1011,9 @@ impl WebSearchSseEmitter {
         self.next_block_index += 1;
         self.active_blocks.insert(block_index);
         let (tool_use_id, _) = websearch::create_mcp_request(query);
-        self.send(SseEvent::new(
-            "content_block_start",
-            json!({
-                "type": "content_block_start",
-                "index": block_index,
-                "content_block": {
-                    "id": tool_use_id,
-                    "type": "server_tool_use",
-                    "name": "web_search",
-                    "input": {"query": query}
-                }
-            }),
-        ))
-        .await;
+        for event in websearch::search_input_events(block_index, &tool_use_id, query) {
+            self.send(event).await;
+        }
         PendingWebSearch {
             block_index,
             tool_use_id,
@@ -1061,7 +1041,7 @@ impl WebSearchSseEmitter {
     async fn complete_search(
         &mut self,
         pending: PendingWebSearch,
-        results: &Option<WebSearchResults>,
+        results: &SearchOutcome,
     ) {
         self.active_blocks.remove(&pending.block_index);
         self.send(SseEvent::new(
@@ -1084,7 +1064,7 @@ impl WebSearchSseEmitter {
                 "content_block": {
                     "type": "web_search_tool_result",
                     "tool_use_id": pending.tool_use_id,
-                    "content": build_result_block(results)
+                    "content": websearch::result_content(results)
                 }
             }),
         ))
@@ -1108,6 +1088,14 @@ impl WebSearchSseEmitter {
         thinking: &str,
         metering: Option<&MeteringEvent>,
     ) {
+        let token_usage = token_usage.sanitized();
+        let mut usage = json!({
+            "input_tokens": token_usage.uncached_input_tokens,
+            "output_tokens": token_usage.output_tokens,
+            "cache_creation_input_tokens": token_usage.cache_write_input_tokens,
+            "cache_read_input_tokens": token_usage.cache_read_input_tokens
+        });
+        add_search_usage(&mut usage, &content);
         let content = without_web_search_presentation(content);
         let (mut events, next_index) = build_sse_content_events(&content, self.next_block_index);
         self.next_block_index = next_index;
@@ -1126,13 +1114,6 @@ impl WebSearchSseEmitter {
             self.send(event).await;
         }
 
-        let token_usage = token_usage.sanitized();
-        let mut usage = json!({
-            "input_tokens": token_usage.uncached_input_tokens,
-            "output_tokens": token_usage.output_tokens,
-            "cache_creation_input_tokens": token_usage.cache_write_input_tokens,
-            "cache_read_input_tokens": token_usage.cache_read_input_tokens
-        });
         if let Some(metering) = metering {
             usage["credit_usage"] = json!(metering.usage);
             usage["credit_unit"] = json!(metering.unit);
@@ -1140,7 +1121,7 @@ impl WebSearchSseEmitter {
         }
         let mut message_delta = json!({
             "type": "message_delta",
-            "delta": {"stop_reason": stop_reason},
+            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
             "usage": usage
         });
         if !reasoning_attached_to_content && !thinking.is_empty() {
@@ -1305,14 +1286,24 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+// 仅实际调用 MCP 才占用一次。所有轮次（含最后的混合工具轮）共用上限。
+fn prepare_search(query: Option<String>, remaining: &mut Option<usize>) -> Result<String, &'static str> {
+    let query = query.ok_or("invalid_tool_input")?;
+    if let Some(left) = remaining {
+        *left = left.checked_sub(1).ok_or("max_uses_exceeded")?;
+    }
+    Ok(query)
+}
+
 async fn execute_web_search(
     provider: &Arc<KiroProvider>,
     tool_use: &CompletedToolUse,
     tracer: &RequestTracer,
     group: Option<&str>,
     final_round: bool,
+    remaining: &mut Option<usize>,
     emitter: &mut Option<&mut WebSearchSseEmitter>,
-) -> anyhow::Result<Option<WebSearchResults>> {
+) -> anyhow::Result<SearchOutcome> {
     let query = tool_query(tool_use);
     let pending = if let Some(emitter) = emitter.as_deref_mut() {
         Some(emitter.begin_search(query.as_deref().unwrap_or("")).await)
@@ -1320,32 +1311,37 @@ async fn execute_web_search(
         None
     };
 
-    let result = if let Some(query) = query {
-        log_normalized_web_search_query(tool_use, &query);
-        let (_, mcp_request) = websearch::create_mcp_request(&query);
-        match websearch::call_mcp_api(provider, &mcp_request, Some(tracer), group).await {
-            Ok(response) => websearch::parse_search_results(&response),
-            Err(error) if websearch::is_no_results_mcp_error(&error) => {
-                tracing::warn!(
-                    final_round,
-                    "web_search MCP returned no results; continuing with an empty result"
-                );
-                None
+    let result = match prepare_search(query, remaining) {
+        Err(code) => {
+            if code == "invalid_tool_input" {
+                log_invalid_web_search_input(tool_use);
             }
-            Err(error) => {
-                // The MCP call itself failed: close the `server_tool_use` block
-                // opened above instead of leaving it dangling for the caller's
-                // terminal `error` event (every content_block_start must pair
-                // with a content_block_stop before a stream ends).
-                if let (Some(emitter), Some(pending)) = (emitter.as_deref_mut(), pending) {
-                    emitter.abort_search(pending).await;
-                }
-                return Err(error);
-            }
+            Err(code)
         }
-    } else {
-        log_invalid_web_search_input(tool_use);
-        None
+        Ok(query) => {
+            log_normalized_web_search_query(tool_use, &query);
+            let (_, mcp_request) = websearch::create_mcp_request(&query);
+            Ok(match websearch::call_mcp_api(provider, &mcp_request, Some(tracer), group).await {
+                Ok(response) => websearch::parse_search_results(&response),
+                Err(error) if websearch::is_no_results_mcp_error(&error) => {
+                    tracing::warn!(
+                        final_round,
+                        "web_search MCP returned no results; continuing with an empty result"
+                    );
+                    None
+                }
+                Err(error) => {
+                    // The MCP call itself failed: close the `server_tool_use` block
+                    // opened above instead of leaving it dangling for the caller's
+                    // terminal `error` event (every content_block_start must pair
+                    // with a content_block_stop before a stream ends).
+                    if let (Some(emitter), Some(pending)) = (emitter.as_deref_mut(), pending) {
+                        emitter.abort_search(pending).await;
+                    }
+                    return Err(error);
+                }
+            })
+        }
     };
 
     if let (Some(emitter), Some(pending)) = (emitter.as_deref_mut(), pending) {
@@ -1398,14 +1394,14 @@ pub(super) struct WebSearchRefusalFallback {
 
 /// web_search loop entry point
 ///
-/// `stream_client`: whether the client wants SSE (true) or a single JSON response (false).
+/// Respect the same reasoning display policy across all rounds.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_web_search_loop(
     provider: Arc<KiroProvider>,
     payload: MessagesRequest,
     hook: UsageRecordHook,
     tracer: Arc<RequestTracer>,
-    stream_client: bool,
+    thinking_output: ThinkingOutput,
     group: Option<String>,
     tool_compatibility_mode: ToolCompatibilityMode,
     cache_meter: Option<SharedCacheMeter>,
@@ -1413,7 +1409,7 @@ pub(super) async fn run_web_search_loop(
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<WebSearchRefusalFallback>,
 ) -> Response {
-    if !stream_client {
+    if !payload.stream {
         let mut resp = run_web_search_loop_inner(
             provider,
             payload,
@@ -1423,6 +1419,7 @@ pub(super) async fn run_web_search_loop(
             tool_compatibility_mode,
             cache_meter,
             key_id,
+            thinking_output,
             None,
             refusal_fallback,
         )
@@ -1463,6 +1460,7 @@ pub(super) async fn run_web_search_loop(
                 tool_compatibility_mode,
                 cache_meter,
                 key_id,
+                thinking_output,
                 Some(&mut emitter),
                 refusal_fallback,
             ))
@@ -1513,13 +1511,16 @@ async fn run_web_search_loop_inner(
     tool_compatibility_mode: ToolCompatibilityMode,
     cache_meter: Option<SharedCacheMeter>,
     key_id: u64,
+    thinking_output: ThinkingOutput,
     mut emitter: Option<&mut WebSearchSseEmitter>,
     mut refusal_fallback: Option<WebSearchRefusalFallback>,
 ) -> Response {
+    let mut remaining = websearch::search_limit(&payload);
     let mut presentation: Vec<Value> = Vec::new();
     let mut settlement = WebSearchUsageSettlement::new(hook, tracer.clone());
     let mut latest_metering: Option<MeteringEvent> = None;
     let mut all_thinking = String::new();
+    let mut native_thinking_chars = 0u64;
 
     for round_idx in 0..=MAX_WEB_SEARCH_ROUNDS {
         let mut empty_retries = 0usize;
@@ -1665,7 +1666,9 @@ async fn run_web_search_loop_inner(
             // Only surface reasoning from the accepted attempt. An empty attempt is
             // discarded and retried, so replaying its hidden reasoning would duplicate
             // or contradict the successful attempt's summary.
-            if !round.thinking.is_empty() {
+            // 追踪上游实际返回的字符数，与客户端是否显示正文无关。
+            native_thinking_chars += round.thinking.chars().count() as u64;
+            if thinking_output == ThinkingOutput::Summarized && !round.thinking.is_empty() {
                 if !all_thinking.is_empty() {
                     all_thinking.push_str("\n\n");
                 }
@@ -1674,6 +1677,10 @@ async fn run_web_search_loop_inner(
 
             break round;
         };
+
+        if thinking_output == ThinkingOutput::Omitted {
+            super::stream::omit_initial_thinking(&mut round.text);
+        }
 
         if is_refusal(&round.stop_reason_override) {
             // Cancel this round's calls before either search path runs. Clearing
@@ -1684,10 +1691,11 @@ async fn run_web_search_loop_inner(
 
         // 拒答是终态：即便本轮带了 web_search，也不再续跑搜索轮次，直接带 refusal 收尾。
         if !is_refusal(&round.stop_reason_override)
+            && remaining != Some(0)
             && should_search_round(round_idx, &round.tool_uses)
         {
             // Real search: if any one fails -> propagate the error, never silently turn it into "No results found"
-            let mut searched: Vec<Option<WebSearchResults>> =
+            let mut searched: Vec<SearchOutcome> =
                 Vec::with_capacity(round.tool_uses.len());
             for tu in &round.tool_uses {
                 match execute_web_search(
@@ -1696,6 +1704,7 @@ async fn run_web_search_loop_inner(
                     tracer.as_ref(),
                     group.as_deref(),
                     false,
+                    &mut remaining,
                     &mut emitter,
                 )
                 .await
@@ -1731,7 +1740,7 @@ async fn run_web_search_loop_inner(
         // in this final round here, then build the flushed content with web_search
         // presented as server_tool_use + web_search_tool_result while client tools
         // (exec, etc.) are returned verbatim.
-        let mut searched: Vec<Option<WebSearchResults>> = Vec::with_capacity(round.tool_uses.len());
+        let mut searched: Vec<SearchOutcome> = Vec::with_capacity(round.tool_uses.len());
         for tu in &round.tool_uses {
             if tu.name == "web_search" {
                 match execute_web_search(
@@ -1740,6 +1749,7 @@ async fn run_web_search_loop_inner(
                     tracer.as_ref(),
                     group.as_deref(),
                     true,
+                    &mut remaining,
                     &mut emitter,
                 )
                 .await
@@ -1758,7 +1768,7 @@ async fn run_web_search_loop_inner(
                     }
                 }
             } else {
-                searched.push(None);
+                searched.push(Ok(None));
             }
         }
         let content = build_flush_content(
@@ -1781,17 +1791,13 @@ async fn run_web_search_loop_inner(
 
         let final_usage = settlement.usage();
         let final_metering = settlement.response_metering(latest_metering.as_ref());
-        if !all_thinking.is_empty() {
-            tracer.set_returned_thinking(
-                crate::admin::trace_db::returned_thinking_mode::NATIVE,
-                all_thinking.chars().count() as u64,
-            );
-        } else {
-            tracer.set_returned_thinking(
-                crate::admin::trace_db::returned_thinking_mode::NONE,
-                0,
-            );
-        }
+        use crate::admin::trace_db::returned_thinking_mode as rtm;
+        let mode = match (native_thinking_chars, thinking_output) {
+            (0, _) => rtm::NONE,
+            (_, ThinkingOutput::Disabled) => rtm::SUPPRESSED,
+            _ => rtm::NATIVE,
+        };
+        tracer.set_returned_thinking(mode, native_thinking_chars);
         tracer.set_stop_reason(&stop_reason);
         settlement.finish("success", "success", None, None);
 
@@ -1857,6 +1863,7 @@ pub(crate) fn render_json(
         "cache_creation_input_tokens": token_usage.cache_write_input_tokens,
         "cache_read_input_tokens": token_usage.cache_read_input_tokens
     });
+    add_search_usage(&mut usage, &content);
     // 透传上游 meteringEvent 的 credit_* 字段，让客户端拿到与 Kiro 后端口径
     // 一致的计费元数据；只在收到过 meteringEvent 时才追加。
     if let Some(m) = metering {
@@ -1929,7 +1936,7 @@ fn build_sse_events(
         "message_delta",
         json!({
             "type": "message_delta",
-            "delta": {"stop_reason": stop_reason},
+            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
             "usage": message_delta_usage
         }),
     ));
@@ -2132,17 +2139,18 @@ mod tests {
 
         let pending = emitter.begin_search("Rust 2026").await;
         let started = drain_sse(&mut receiver);
-        assert_eq!(started.len(), 1);
+        assert_eq!(started.len(), 2);
         assert_eq!(started[0].0, "content_block_start");
         assert_eq!(started[0].1["index"], json!(0));
         assert_eq!(
             started[0].1["content_block"]["type"],
             json!("server_tool_use")
         );
-        assert_eq!(
-            started[0].1["content_block"]["input"]["query"],
-            json!("Rust 2026")
-        );
+        assert_eq!(started[0].1["content_block"]["input"], json!({}));
+        assert_eq!(started[1].0, "content_block_delta");
+        assert_eq!(started[1].1["index"], 0);
+        assert_eq!(started[1].1["delta"]["type"], "input_json_delta");
+        assert_eq!(started[1].1["delta"]["partial_json"], r#"{"query":"Rust 2026"}"#);
         assert!(receiver.try_recv().is_err(), "search remains in progress");
 
         let results = fake_results("Rust 2026");
@@ -2245,6 +2253,7 @@ mod tests {
         assert_eq!(delta["usage"]["cache_creation_input_tokens"], json!(4));
         assert_eq!(delta["usage"]["cache_read_input_tokens"], json!(7));
         assert_eq!(delta["usage"]["credit_usage"], json!(0.75));
+        assert_eq!(delta["usage"]["server_tool_use"]["web_search_requests"], 1);
         let reasoning_carrier = events
             .iter()
             .find(|(_, data)| data["kiro_thinking"] == "search reasoning")
@@ -2375,7 +2384,7 @@ mod tests {
 
         let pending = emitter.begin_search("Rust 2026").await;
         let started = drain_sse(&mut receiver);
-        assert_eq!(started.len(), 1);
+        assert_eq!(started.len(), 2);
         assert_eq!(started[0].0, "content_block_start");
         let opened_index = started[0].1["index"].clone();
 
@@ -2421,14 +2430,15 @@ mod tests {
         .expect("the spawned task itself must not panic (catch_unwind absorbs it)");
 
         let events = drain_sse(&mut receiver);
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 4);
         assert_eq!(events[0].0, "content_block_start");
-        assert_eq!(events[1].0, "content_block_stop");
-        assert_eq!(events[0].1["index"], events[1].1["index"]);
-        assert_eq!(events[2].0, "error");
-        assert_eq!(events[2].1["error"]["type"], json!("internal_error"));
+        assert_eq!(events[1].0, "content_block_delta");
+        assert_eq!(events[2].0, "content_block_stop");
+        assert_eq!(events[0].1["index"], events[2].1["index"]);
+        assert_eq!(events[3].0, "error");
+        assert_eq!(events[3].1["error"]["type"], json!("internal_error"));
         assert_eq!(
-            events[2].1["error"]["message"],
+            events[3].1["error"]["message"],
             json!("boom: simulated agentic loop bug")
         );
     }
@@ -2631,8 +2641,8 @@ mod tests {
             query: Some("rust".to_string()),
             error: None,
         };
-        let block = build_result_block(&Some(results));
-        assert_eq!(block.len(), 1);
+        let block = websearch::result_content(&Ok(Some(results)));
+        assert_eq!(block.as_array().unwrap().len(), 1);
         assert_eq!(block[0]["type"], "web_search_result");
         assert_eq!(block[0]["title"], "Rust 1.99");
         assert_eq!(block[0]["url"], "https://example.com/rust");
@@ -2642,7 +2652,7 @@ mod tests {
     #[test]
     fn result_block_none_is_empty() {
         // No results -> empty block (does not fabricate content)
-        assert!(build_result_block(&None).is_empty());
+        assert_eq!(websearch::result_content(&Ok(None)), json!([]));
     }
 
     // ---- search-failure pass-through: an Err from the MCP call must map to an error response, never silently become a 200 "No results found" ----
@@ -2724,8 +2734,8 @@ mod tests {
     // {"type":"tool_use","name":"web_search"} which the Codex host rejected with
     // "unsupported call: web_search".
 
-    fn fake_results(q: &str) -> Option<WebSearchResults> {
-        Some(WebSearchResults {
+    fn fake_results(q: &str) -> SearchOutcome {
+        Ok(Some(WebSearchResults {
             results: vec![WebSearchResult {
                 title: "T".to_string(),
                 url: "https://example.com".to_string(),
@@ -2739,13 +2749,13 @@ mod tests {
             total_results: Some(1),
             query: Some(q.to_string()),
             error: None,
-        })
+        }))
     }
 
     #[test]
     fn flush_content_mixed_round_never_emits_raw_web_search() {
         let tool_uses = vec![tu("web_search"), tu("exec")];
-        let searched = vec![fake_results("rust 2026"), None];
+        let searched = vec![fake_results("rust 2026"), Ok(None)];
         let content = build_flush_content(
             Vec::new(),
             "answer",
@@ -2802,7 +2812,7 @@ mod tests {
     #[test]
     fn flush_content_client_tools_only_passthrough() {
         let tool_uses = vec![tu("exec")];
-        let searched: Vec<Option<WebSearchResults>> = vec![None];
+        let searched: Vec<SearchOutcome> = vec![Ok(None)];
         let content = build_flush_content(
             Vec::new(),
             "",
@@ -3397,6 +3407,42 @@ mod tests {
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(source, UsageSource::Simulated);
         assert_eq!(usage.total_input_tokens(), 100);
+    }
+
+    #[test]
+    fn search_limit_is_shared_by_parallel_calls_and_final_round() {
+        let mut req: MessagesRequest = serde_json::from_value(json!({
+            "model":"claude-opus-5.5",
+            "messages":[{"role":"user","content":"query"}],
+            "tools":[
+                {"type":"web_search_20250305","name":"web_search","max_uses":2},
+                {"name":"exec","max_uses":1}
+            ]
+        })).unwrap();
+        let mut left = websearch::search_limit(&req);
+        assert_eq!(prepare_search(Some("rust".into()), &mut left).unwrap(), "rust");
+        assert_eq!(prepare_search(None, &mut left), Err("invalid_tool_input"));
+        assert_eq!(left, Some(1));
+        assert_eq!(prepare_search(Some("ok".into()), &mut left).unwrap(), "ok");
+        assert_eq!(prepare_search(Some("later".into()), &mut left), Err("max_uses_exceeded"));
+        assert_eq!(left, Some(0));
+        let round = round_outcome("", vec![tu("web_search"), tu("web_search")]);
+        let mut presented = Vec::new();
+        append_search_round(&mut req, &round, &[Ok(None), Err("invalid_tool_input")], &mut presented);
+        let feedback = &req.messages.last().unwrap().content;
+        assert_eq!(feedback[1]["is_error"], true);
+        assert_eq!(presented[1]["content"], json!([]));
+        let content = build_flush_content(
+            presented, "", &[tu("web_search"), tu("exec")],
+            &[Err("max_uses_exceeded"), Ok(None)], &names(&["exec"]), &nomap(),
+        );
+        assert_eq!(content[5]["content"]["error_code"], "max_uses_exceeded");
+        assert_eq!(content[5]["tool_use_id"], content[4]["id"]);
+        assert_eq!(content[6]["name"], "exec");
+        let mut usage = json!({});
+        add_search_usage(&mut usage, &content);
+        assert_eq!(usage["server_tool_use"]["web_search_requests"], 1);
+        assert!(prepare_search(Some("ok".into()), &mut None).is_ok());
     }
 
     #[test]

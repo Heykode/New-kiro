@@ -79,6 +79,8 @@ const MAX_BUDGET_TOKENS: i32 = 24576;
 pub struct Thinking {
     #[serde(rename = "type")]
     pub thinking_type: String,
+    /// 控制响应正文展示，不改变上游思考强度或计费。
+    pub display: Option<serde_json::Value>,
     #[serde(
         default = "default_budget_tokens",
         deserialize_with = "deserialize_budget_tokens"
@@ -87,6 +89,11 @@ pub struct Thinking {
 }
 
 impl Thinking {
+    /// 旧客户端传入非字符串也按未指定处理，避免新增字段引起请求解析失败。
+    pub fn display(&self) -> Option<&str> {
+        self.display.as_ref()?.as_str()
+    }
+
     /// 是否启用了 thinking（enabled 或 adaptive）
     pub fn is_enabled(&self) -> bool {
         self.thinking_type == "enabled" || self.thinking_type == "adaptive"

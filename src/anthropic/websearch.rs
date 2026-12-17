@@ -104,11 +104,57 @@ pub struct WebSearchResult {
     pub public_domain: Option<bool>,
 }
 
-fn is_native_web_search_tool(t: &crate::anthropic::types::Tool) -> bool {
+pub(super) fn is_native_web_search_tool(t: &crate::anthropic::types::Tool) -> bool {
     t.name == "web_search"
         && t.tool_type
             .as_deref()
             .is_some_and(|typ| typ.starts_with("web_search_"))
+}
+
+/// max_uses 按对话轮次计。只回传工具结果或续传 assistant 时，需要扣除本轮历史搜索。
+pub(super) fn search_limit(req: &MessagesRequest) -> Option<usize> {
+    let mut left = req.tools.as_ref()?.iter()
+        .filter(|tool| is_native_web_search_tool(tool))
+        .filter_map(|tool| tool.max_uses)
+        .min()?.max(0) as usize;
+    for message in req.messages.iter().rev() {
+        let blocks = message.content.as_array();
+        match message.role.as_str() {
+            "user" if !blocks.is_some_and(|items| {
+                !items.is_empty() && items.iter().all(|b| b["type"] == "tool_result")
+            }) => break,
+            "assistant" => {
+                let blocks = blocks.map(Vec::as_slice).unwrap_or_default();
+                // 与 prepare_search 保持一致，网关拒绝的调用没有请求 MCP。
+                let skipped: std::collections::HashSet<_> = blocks.iter()
+                    .filter(|b| b["type"] == "web_search_tool_result"
+                        && b["content"]["type"] == "web_search_tool_result_error"
+                        && matches!(b["content"]["error_code"].as_str(),
+                            Some("invalid_tool_input" | "max_uses_exceeded")))
+                    .filter_map(|b| b["tool_use_id"].as_str())
+                    .collect();
+                for block in blocks {
+                    if block["type"] == "server_tool_use" && block["name"] == "web_search"
+                        && !block["id"].as_str().is_some_and(|id| skipped.contains(id))
+                    {
+                        left = left.saturating_sub(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(left)
+}
+
+// Ok(None) 表示执行了搜索但没有结果，不能与未发出请求的工具错误混淆。
+pub(super) type SearchOutcome = Result<Option<WebSearchResults>, &'static str>;
+
+pub(super) fn result_content(outcome: &SearchOutcome) -> Value {
+    match outcome {
+        Ok(results) => Value::Array(websearch_result_content(results)),
+        Err(code) => json!({"type": "web_search_tool_result_error", "error_code": code}),
+    }
 }
 
 /// 检查请求是否为纯 WebSearch 请求
@@ -230,11 +276,11 @@ pub fn parse_search_results(mcp_response: &McpResponse) -> Option<WebSearchResul
 }
 
 /// 生成 WebSearch SSE 响应流
-pub fn create_websearch_sse_stream(
+fn create_websearch_sse_stream(
     model: String,
     query: String,
     tool_use_id: String,
-    search_results: Option<WebSearchResults>,
+    search_results: SearchOutcome,
     input_tokens: i32,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> {
     let events =
@@ -247,12 +293,37 @@ pub fn create_websearch_sse_stream(
     )
 }
 
+/// 与 Anthropic 的 server_tool_use 流格式一致。纯搜索和混合工具必须发送相同的参数事件。
+pub(super) fn search_input_events(index: i32, id: &str, query: &str) -> [SseEvent; 2] {
+    [
+        SseEvent::new(
+            "content_block_start",
+            json!({
+                "type": "content_block_start", "index": index,
+                "content_block": {
+                    "type": "server_tool_use", "id": id, "name": "web_search", "input": {}
+                }
+            }),
+        ),
+        SseEvent::new(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta", "index": index,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": json!({"query": query}).to_string()
+                }
+            }),
+        ),
+    ]
+}
+
 /// 生成 WebSearch SSE 事件序列
 fn generate_websearch_events(
     model: &str,
     query: &str,
     tool_use_id: &str,
-    search_results: Option<WebSearchResults>,
+    search_results: SearchOutcome,
     input_tokens: i32,
 ) -> Vec<SseEvent> {
     let mut events = Vec::new();
@@ -273,6 +344,7 @@ fn generate_websearch_events(
                 "model": model,
                 "content": [],
                 "stop_reason": null,
+                "stop_sequence": null,
                 "usage": {
                     "input_tokens": input_tokens,
                     "output_tokens": 0,
@@ -286,22 +358,7 @@ fn generate_websearch_events(
     // 这条路径没有调用模型，回包里的文字全是网关生成的；不替模型写
     // "I'll search for …" 这类它没说过的话，只给工具调用、结果和结果列表。
 
-    // 2. content_block_start (server_tool_use, index 0)
-    // server_tool_use 是服务端工具，input 在 content_block_start 中一次性完整发送，
-    // 不像客户端 tool_use 需要通过 input_json_delta 增量传输。
-    events.push(SseEvent::new(
-        "content_block_start",
-        json!({
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {
-                "id": tool_use_id,
-                "type": "server_tool_use",
-                "name": "web_search",
-                "input": {"query": query}
-            }
-        }),
-    ));
+    events.extend(search_input_events(0, tool_use_id, query));
 
     // 3. content_block_stop (server_tool_use)
     events.push(SseEvent::new(
@@ -314,7 +371,7 @@ fn generate_websearch_events(
 
     // 4. content_block_start (web_search_tool_result, index 1)
     // 官方 API 要求 tool_use_id 指向对应的 server_tool_use，AI SDK 等严格客户端缺了会解析失败
-    let search_content = websearch_result_content(&search_results);
+    let search_content = result_content(&search_results);
 
     events.push(SseEvent::new(
         "content_block_start",
@@ -338,62 +395,65 @@ fn generate_websearch_events(
         }),
     ));
 
-    // 6. content_block_start (text, index 2)
-    events.push(SseEvent::new(
-        "content_block_start",
-        json!({
-            "type": "content_block_start",
-            "index": 2,
-            "content_block": {
-                "type": "text",
-                "text": ""
-            }
-        }),
-    ));
-
-    // 7. content_block_delta (text_delta) - 搜索结果列表
-    let summary = generate_search_summary(query, &search_results);
-
-    // 分块发送文本
-    let chunk_size = 100;
-    for chunk in summary.chars().collect::<Vec<_>>().chunks(chunk_size) {
-        let text: String = chunk.iter().collect();
+    let summary = search_results.as_ref()
+        .map(|results| generate_search_summary(query, results))
+        .unwrap_or_default();
+    if !summary.is_empty() {
+        // 6. content_block_start (text, index 2)
         events.push(SseEvent::new(
-            "content_block_delta",
+            "content_block_start",
             json!({
-                "type": "content_block_delta",
+                "type": "content_block_start",
                 "index": 2,
-                "delta": {
-                    "type": "text_delta",
-                    "text": text
+                "content_block": {
+                    "type": "text",
+                    "text": ""
                 }
+            }),
+        ));
+
+        // 7. content_block_delta (text_delta) - 搜索结果列表
+        // 分块发送文本
+        let chunk_size = 100;
+        for chunk in summary.chars().collect::<Vec<_>>().chunks(chunk_size) {
+            let text: String = chunk.iter().collect();
+            events.push(SseEvent::new(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": {
+                        "type": "text_delta",
+                        "text": text
+                    }
+                }),
+            ));
+        }
+
+        // 8. content_block_stop (text)
+        events.push(SseEvent::new(
+            "content_block_stop",
+            json!({
+                "type": "content_block_stop",
+                "index": 2
             }),
         ));
     }
 
-    // 8. content_block_stop (text)
-    events.push(SseEvent::new(
-        "content_block_stop",
-        json!({
-            "type": "content_block_stop",
-            "index": 2
-        }),
-    ));
-
     // 9. message_delta
-    // 官方 API 的 message_delta.delta 中没有 stop_sequence 字段
     let output_tokens = (summary.len() as i32 + 3) / 4; // 简单估算
     events.push(SseEvent::new(
         "message_delta",
         json!({
             "type": "message_delta",
             "delta": {
-                "stop_reason": "end_turn"
+                "stop_reason": "end_turn",
+                "stop_sequence": null
             },
             "usage": {
                 "output_tokens": output_tokens,
                 "server_tool_use": {
-                    "web_search_requests": 1
+                    "web_search_requests": usize::from(search_results.is_ok())
                 }
             }
         }),
@@ -463,9 +523,9 @@ fn websearch_result_content(search_results: &Option<WebSearchResults>) -> Vec<Va
 fn build_websearch_content(
     query: &str,
     tool_use_id: &str,
-    search_results: &Option<WebSearchResults>,
+    search_results: &SearchOutcome,
 ) -> Vec<Value> {
-    vec![
+    let mut blocks = vec![
         json!({
             "id": tool_use_id,
             "type": "server_tool_use",
@@ -475,10 +535,13 @@ fn build_websearch_content(
         json!({
             "type": "web_search_tool_result",
             "tool_use_id": tool_use_id,
-            "content": websearch_result_content(search_results)
+            "content": result_content(search_results)
         }),
-        json!({"type": "text", "text": generate_search_summary(query, search_results)}),
-    ]
+    ];
+    if let Ok(results) = search_results {
+        blocks.push(json!({"type": "text", "text": generate_search_summary(query, results)}));
+    }
+    blocks
 }
 
 fn finish_mcp_call(
@@ -498,7 +561,7 @@ fn render_websearch_response(
     model: String,
     query: String,
     tool_use_id: String,
-    search_results: Option<WebSearchResults>,
+    search_results: SearchOutcome,
     input_tokens: i32,
 ) -> Response {
     if stream_response {
@@ -514,7 +577,7 @@ fn render_websearch_response(
             .unwrap()
     } else {
         let content = build_websearch_content(&query, &tool_use_id, &search_results);
-        let summary = generate_search_summary(&query, &search_results);
+        let summary = content.last().and_then(|block| block["text"].as_str()).unwrap_or("");
         let output_tokens = (summary.len() as i32 + 3) / 4;
         // 本地 WebSearch 不走上游，不会收到 meteringEvent，因此也不带 credit_* 字段。
         super::websearch_loop::render_json(
@@ -560,12 +623,15 @@ pub async fn handle_websearch_request(
     // 2. 创建 MCP 请求
     let (tool_use_id, mcp_request) = create_mcp_request(&query);
 
-    // 3. 调用 Kiro MCP API
-    let search_results =
+    // 3. 纯搜索只调用一次 MCP，同样遵守请求上限。
+    let search_results = if search_limit(payload) == Some(0) {
+        Err("max_uses_exceeded")
+    } else {
         match finish_mcp_call(call_mcp_api(&provider, &mcp_request, None, group).await) {
-            Ok(results) => results,
+            Ok(results) => Ok(results),
             Err(response) => return response,
-        };
+        }
+    };
 
     // 4. 按请求模式生成响应
     render_websearch_response(
@@ -675,7 +741,7 @@ mod tests {
             "claude-sonnet-4".to_string(),
             "rust".to_string(),
             "srvtoolu_test".to_string(),
-            None,
+            Ok(None),
             12,
         );
 
@@ -689,12 +755,53 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["type"], "message");
+        assert_eq!(body["usage"]["server_tool_use"]["web_search_requests"], 1);
         assert_eq!(body["stop_reason"], "end_turn");
         assert!(
             body["content"].as_array().unwrap().iter().any(|block| {
                 block["type"] == "server_tool_use" && block["name"] == "web_search"
             })
         );
+    }
+
+    #[test]
+    fn search_limit_counts_tool_continuations_until_new_user_content() {
+        let mut body = json!({
+            "model":"test", "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":2}],
+            "messages":[
+                {"role":"user","content":"new query"},
+                {"role":"assistant","content":[
+                    {"type":"server_tool_use","name":"web_search","id":"a"},
+                    {"type":"web_search_tool_result","tool_use_id":"a","content":[]},
+                    {"type":"server_tool_use","name":"web_search","id":"bad"},
+                    {"type":"web_search_tool_result","tool_use_id":"bad","content":{
+                        "type":"web_search_tool_result_error","error_code":"invalid_tool_input"
+                    }},
+                    {"type":"tool_use","name":"web_search","id":"b"}
+                ]}
+            ]
+        });
+        let left = |request: &Value| search_limit(&serde_json::from_value(request.clone()).unwrap());
+        assert_eq!(left(&body), Some(1));
+        body["messages"].as_array_mut().unwrap().push(
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"done"}]})
+        );
+        assert_eq!(left(&body), Some(1));
+        body["messages"][2]["content"].as_array_mut().unwrap().push(json!({"type":"text","text":"new"}));
+        assert_eq!(left(&body), Some(2));
+    }
+
+    #[test]
+    fn limited_search_has_an_error_without_fabricated_text_or_usage() {
+        let result = Err("max_uses_exceeded");
+        let content = build_websearch_content("query", "id", &result);
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["content"]["type"], "web_search_tool_result_error");
+        let events = generate_websearch_events("m", "query", "id", result, 1);
+        assert_eq!(events[4].data["content_block"], content[1]);
+        assert!(events.iter().all(|event| event.data["delta"]["type"] != "text_delta"));
+        let delta = events.iter().find(|event| event.event == "message_delta").unwrap();
+        assert_eq!(delta.data["usage"]["server_tool_use"]["web_search_requests"], 0);
     }
 
     #[test]
@@ -965,14 +1072,18 @@ mod tests {
 
     #[test]
     fn web_search_tool_result_references_server_tool_use_id() {
-        let events = generate_websearch_events("claude-sonnet-4.5", "q", "srvtoolu_abc", None, 1);
+        let events = generate_websearch_events("claude-sonnet-4.5", "q", "srvtoolu_abc", Ok(None), 1);
+        assert_eq!(events[1].data["content_block"]["input"], json!({}));
+        assert_eq!(events[2].data["delta"]["type"], "input_json_delta");
+        assert_eq!(events[2].data["delta"]["partial_json"], r#"{"query":"q"}"#);
+        assert_eq!(events[3].event, "content_block_stop");
         let result_block = events
             .iter()
             .find(|e| e.data["content_block"]["type"] == "web_search_tool_result")
             .expect("web_search_tool_result block");
         assert_eq!(result_block.data["content_block"]["tool_use_id"], "srvtoolu_abc");
 
-        let content = build_websearch_content("q", "srvtoolu_abc", &None);
+        let content = build_websearch_content("q", "srvtoolu_abc", &Ok(None));
         let block = content
             .iter()
             .find(|b| b["type"] == "web_search_tool_result")
@@ -1000,7 +1111,7 @@ mod tests {
 
     #[test]
     fn fixreq_l8_no_fabricated_assistant_text() {
-        let content = build_websearch_content("q", "srvtoolu_x", &None);
+        let content = build_websearch_content("q", "srvtoolu_x", &Ok(None));
         assert!(
             !content
                 .iter()
@@ -1010,7 +1121,7 @@ mod tests {
         );
         assert!(!generate_search_summary("q", &None).contains("Please note"));
 
-        let events = generate_websearch_events("m", "q", "srvtoolu_x", None, 1);
+        let events = generate_websearch_events("m", "q", "srvtoolu_x", Ok(None), 1);
         assert!(!events.iter().any(|e| e.data.to_string().contains("I'll search for")));
         let starts: Vec<(i64, String)> = events
             .iter()
