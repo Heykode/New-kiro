@@ -398,6 +398,7 @@ fn prepare_summary_turn(req: &mut MessagesRequest) -> Result<(), String> {
                 })))
                 .collect::<Vec<_>>();
             req.messages.push(Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: Value::Array(cancelled),
             });
@@ -868,6 +869,7 @@ mod tests {
     #[test]
     fn historical_tool_names_use_kiro_compatible_call_ids() {
         let messages = vec![Message {
+            clear_at: None,
             role: "assistant".to_string(),
             content: json!([
                 {"type": "tool_use", "id": "call.with.dot", "name": "Read", "input": {}}
@@ -1239,6 +1241,7 @@ mod tests {
             model: "gpt-5.6-sol".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: json!([
                     {
@@ -1460,6 +1463,7 @@ mod tests {
             model: "gpt-5.6-sol".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: json!([{ "type": "text", "text": "hello" }]),
             }],

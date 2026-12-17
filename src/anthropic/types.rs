@@ -182,6 +182,7 @@ pub struct MessagesRequest {
     pub model: String,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: i32,
+    #[serde(deserialize_with = "deserialize_messages")]
     pub messages: Vec<Message>,
     #[serde(default)]
     pub stream: bool,
@@ -266,6 +267,67 @@ pub struct Message {
     pub role: String,
     /// 可以是 string 或 ContentBlock 数组
     pub content: serde_json::Value,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_clear_at",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub clear_at: Option<ClearAt>,
+}
+
+/// 只在接收客户端历史时计算一次。内部搜索追加的工具结果不构成新的客户端回合。
+/// 到期标记只影响渲染，序列化历史时仍保留原始 clear_at 及正文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ClearAt {
+    #[serde(rename = "never")]
+    Never,
+    #[serde(rename = "next_user_message")]
+    NextUserMessage,
+    #[serde(rename = "next_user_message")]
+    Expired,
+}
+
+fn deserialize_clear_at<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ClearAt>, D::Error> {
+    Ok(
+        match serde_json::Value::deserialize(deserializer)?.as_str() {
+            Some("next_user_message") => Some(ClearAt::NextUserMessage),
+            Some("never") => Some(ClearAt::Never),
+            _ => None, // 保持旧版对未识别字段的兼容性，不因此删掉正文。
+        },
+    )
+}
+
+impl Message {
+    pub fn expired(&self) -> bool {
+        self.clear_at == Some(ClearAt::Expired)
+    }
+
+    pub fn turn_scoped(&self) -> bool {
+        self.role == "system" && self.clear_at == Some(ClearAt::NextUserMessage)
+    }
+}
+
+fn deserialize_messages<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Message>, D::Error> {
+    let mut messages = Vec::<Message>::deserialize(deserializer)?;
+    // 从后向前找 user（含客户端 tool_result）及其之前的 assistant。
+    // 不把紧邻的 user 或单独的 assistant prefill 当作完整换轮。
+    let mut seen_user = false;
+    let mut crossed_turn = false;
+    for message in messages.iter_mut().rev() {
+        match message.role.as_str() {
+            "user" => seen_user = true,
+            "assistant" if seen_user => crossed_turn = true,
+            "system" if crossed_turn && message.turn_scoped() => {
+                message.clear_at = Some(ClearAt::Expired);
+            }
+            _ => {}
+        }
+    }
+    Ok(messages)
 }
 
 /// 系统消息
@@ -371,6 +433,7 @@ pub struct ImageSource {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CountTokensRequest {
     pub model: String,
+    #[serde(deserialize_with = "deserialize_messages")]
     pub messages: Vec<Message>,
     #[serde(
         default,

@@ -637,6 +637,7 @@ fn append_search_round(
         assistant_content.push(tu.to_anthropic_block());
     }
     payload.messages.push(Message {
+        clear_at: None,
         role: "assistant".to_string(),
         content: Value::Array(assistant_content),
     });
@@ -663,6 +664,7 @@ fn append_search_round(
         }));
     }
     payload.messages.push(Message {
+        clear_at: None,
         role: "user".to_string(),
         content: Value::Array(user_content),
     });
@@ -2492,6 +2494,7 @@ mod tests {
             model: "gpt-5.6-terra".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
+                clear_at: None,
                 role: "user".to_string(),
                 content: json!([block]),
             }],
@@ -2591,6 +2594,7 @@ mod tests {
             "content": "done"
         }));
         payload.messages.push(Message {
+            clear_at: None,
             role: "user".to_string(),
             content: json!([{"type": "text", "text": "new user turn"}]),
         });
@@ -3393,6 +3397,29 @@ mod tests {
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(source, UsageSource::Simulated);
         assert_eq!(usage.total_input_tokens(), 100);
+    }
+
+    #[test]
+    fn scoped_reminder_survives_internal_search_continuation() {
+        let mut request: MessagesRequest = serde_json::from_value(json!({
+            "model":"claude-opus-5.5",
+            "messages":[
+                {"role":"user","content":"query"},
+                {"role":"system","clear_at":"next_user_message","content":"SEARCH_SCOPE_16"}
+            ],
+            "tools":[{"type":"web_search_20250305","name":"web_search"}]
+        }))
+        .unwrap();
+        let round = round_outcome("searching", vec![tu_with_input(json!({"query":"rust"}))]);
+        append_search_round(
+            &mut request,
+            &round,
+            &[fake_results("rust")],
+            &mut Vec::new(),
+        );
+        let converted = crate::anthropic::converter::convert_request(&request).unwrap();
+        let body = serde_json::to_string(&converted.conversation_state).unwrap();
+        assert_eq!(body.matches("SEARCH_SCOPE_16").count(), 1);
     }
 
     #[test]

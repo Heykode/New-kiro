@@ -401,6 +401,7 @@ fn openai_to_anthropic(
         .into_iter()
         .filter(|(_, blocks)| !blocks.is_empty())
         .map(|(role, blocks)| Message {
+            clear_at: None,
             role,
             content: Value::Array(blocks),
         })

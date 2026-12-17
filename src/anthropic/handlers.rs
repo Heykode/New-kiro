@@ -3473,9 +3473,9 @@ mod tests {
                 model: "claude-opus-4-8".to_string(),
                 max_tokens: 64,
                 messages: vec![
-                    AMessage { role: "user".into(), content: serde_json::json!([{"type": "text", "text": body}]) },
-                    AMessage { role: "assistant".into(), content: serde_json::json!([{"type": "text", "text": body}]) },
-                    AMessage { role: "user".into(), content: serde_json::json!([{"type": "text", "text": body}]) },
+                    AMessage { clear_at: None, role: "user".into(), content: serde_json::json!([{"type": "text", "text": body}]) },
+                    AMessage { clear_at: None, role: "assistant".into(), content: serde_json::json!([{"type": "text", "text": body}]) },
+                    AMessage { clear_at: None, role: "user".into(), content: serde_json::json!([{"type": "text", "text": body}]) },
                 ],
                 stream: false,
                 system: None,
