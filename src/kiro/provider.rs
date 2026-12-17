@@ -310,7 +310,15 @@ impl KiroProvider {
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
     ) -> anyhow::Result<KiroCallResult> {
-        self.call_api_with_retry(request_body, false, sink, group).await
+        self.call_api_with_retry(request_body, false, sink, group, None).await
+    }
+
+    pub(crate) async fn test_credential_model(
+        &self,
+        request_body: &str,
+        credential_id: u64,
+    ) -> anyhow::Result<KiroCallResult> {
+        self.call_api_with_retry(request_body, false, None, None, Some(credential_id)).await
     }
 
     /// 发送流式 API 请求
@@ -320,7 +328,7 @@ impl KiroProvider {
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
     ) -> anyhow::Result<KiroCallResult> {
-        self.call_api_with_retry(request_body, true, sink, group).await
+        self.call_api_with_retry(request_body, true, sink, group, None).await
     }
 
     /// 发送 MCP API 请求（WebSearch 等工具调用）
@@ -545,9 +553,16 @@ impl KiroProvider {
             } else {
                 None
             };
-            let response = tokio::time::timeout(
-                std::time::Duration::from_secs(config.upstream_read_timeout_secs.max(1)), request.send(),
-            ).await.map_err(|_| crate::kiro::error::HeaderTimeout)?;
+            // Route both deadlines through the existing MCP accounting, trace and retry path.
+            let response = match tokio::time::timeout(
+                std::time::Duration::from_secs(config.upstream_read_timeout_secs.max(1)),
+                request.send(),
+            )
+            .await
+            {
+                Ok(sent) => sent.map_err(anyhow::Error::from),
+                Err(_) => Err(crate::kiro::error::HeaderTimeout.into()),
+            };
             if let Some(meter) = cost_meter {
                 meter.finish("metering_unavailable").await;
             }
@@ -581,7 +596,7 @@ impl KiroProvider {
                         self.token_manager
                             .report_failure_for_request(ctx.id, None, group);
                     }
-                    last_error = Some(e.into());
+                    last_error = Some(e);
                     if attempt + 1 < max_retries {
                         sleep(Self::retry_delay(attempt)).await;
                     }
@@ -884,10 +899,15 @@ impl KiroProvider {
         is_stream: bool,
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
+        diagnostic_id: Option<u64>,
     ) -> anyhow::Result<KiroCallResult> {
         // 重试预算按当前请求所属分组的账号数计算，避免小分组按全局账号数获得过多无效重试
         let total_credentials = self.token_manager.total_count_in_group(group).max(1);
-        let max_retries = (total_credentials * MAX_RETRIES_PER_CREDENTIAL).min(MAX_TOTAL_RETRIES);
+        let max_retries = if diagnostic_id.is_some() {
+            1 // Explicit admin test: a single attempt on the requested account only.
+        } else {
+            (total_credentials * MAX_RETRIES_PER_CREDENTIAL).min(MAX_TOTAL_RETRIES)
+        };
         let mut last_error: Option<anyhow::Error> = None;
         let mut force_refreshed: HashSet<u64> = HashSet::new();
         let api_type = if is_stream { "流式" } else { "非流式" };
@@ -902,15 +922,15 @@ impl KiroProvider {
         for attempt in 0..max_retries {
             let attempt_start = Instant::now();
             // 获取调用上下文（绑定 index、credentials、token）；同一会话优先沿用上一轮凭据
-            let mut ctx = match self
-                .token_manager
-                .acquire_context_routed(model.as_deref(), group, session_id.as_deref())
-                .await
-            {
+            let selection = match diagnostic_id {
+                Some(id) => self.token_manager.acquire_diagnostic_context(id, model.as_deref(), group).await,
+                None => self.token_manager.acquire_context_routed(model.as_deref(), group, session_id.as_deref()).await,
+            };
+            let mut ctx = match selection {
                 Ok((c, route)) => {
                     // 只在首次选号时计入命中率并上报 trace；重试轮次的判定受本请求内
                     // 刚发生的失败影响，不代表会话层面的粘性效果。
-                    if attempt == 0 {
+                    if attempt == 0 && diagnostic_id.is_none() {
                         self.token_manager.record_route(&route);
                         if let Some(sink) = sink {
                             sink.on_route(TraceRoute {
@@ -1087,7 +1107,7 @@ impl KiroProvider {
                 self.token_manager
                     .report_success_for_request(ctx.id, model.as_deref());
                 // 上游接受了请求才把会话钉到这个凭据，失败的凭据不会被绑定
-                if let Some(session) = session_id.as_deref() {
+                if diagnostic_id.is_none() && let Some(session) = session_id.as_deref() {
                     self.token_manager.bind_session(session, ctx.id);
                 }
                 return Ok(KiroCallResult {
@@ -1930,6 +1950,141 @@ mod history_reasoning_retry_tests {
         fn on_attempt(&self, attempt: TraceAttempt) { self.0.lock().push(attempt); }
     }
 
+    #[tokio::test]
+    async fn diagnostic_is_bound_to_one_account_and_respects_limits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let app = Router::new().fallback(move || {
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 1 { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }
+            }
+        });
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let credentials = (1..=3).map(|id| KiroCredentials {
+            id: Some(id), auth_method: Some("api_key".into()),
+            kiro_api_key: Some(format!("ksk_offline_test_{id}")), ..Default::default()
+        }).collect();
+        let mut config = crate::model::config::Config::default();
+        config.account_rpm_limit_enabled = true;
+        config.account_rpm_limit = 1;
+        let manager = Arc::new(MultiTokenManager::new(config, credentials, None, None, false).unwrap());
+        let endpoints = HashMap::from([("signature-test".to_string(), Arc::new(Endpoint(url)) as Arc<dyn KiroEndpoint>)]);
+        let provider = KiroProvider::new(manager.clone(), endpoints, "signature-test".into());
+        let body = request_body().to_string();
+        assert_eq!(provider.test_credential_model(&body, 2).await.unwrap().credential_id, 2);
+        let limited = provider.test_credential_model(&body, 2).await.err().unwrap();
+        assert!(is_local_rate_limit(&limited));
+        assert!(provider.test_credential_model(&body, 3).await.is_err());
+        manager.set_disabled(3, true).unwrap();
+        assert!(provider.test_credential_model(&body, 3).await.is_err());
+        assert!(provider.test_credential_model(&body, 99).await.is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.call_api(&body, None, None).await.unwrap().credential_id, 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn header_deadline_preserves_mcp_retry_and_stream_body_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for case in [
+            "mcp_default",
+            "mcp_split",
+            "body_default",
+            "body_split",
+            "header_split",
+        ] {
+            let n = Arc::new(AtomicUsize::new(0));
+            let observed = n.clone();
+            let app = Router::new().fallback(move || {
+                let attempt = observed.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    use axum::response::IntoResponse;
+                    if case.starts_with("body") {
+                        let stream = futures::stream::unfold(0, |i| async move {
+                            if i == 2 {
+                                return None;
+                            }
+                            if i == 1 {
+                                tokio::time::sleep(Duration::from_millis(1500)).await;
+                            }
+                            Some((Ok::<_, std::io::Error>(Bytes::from_static(b"x")), i + 1))
+                        });
+                        return axum::body::Body::from_stream(stream).into_response();
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                    }
+                    "ok".into_response()
+                }
+            });
+            let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", sock.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(sock, app).await.unwrap();
+            });
+            let credentials = KiroCredentials {
+                id: Some(1),
+                auth_method: Some("api_key".into()),
+                kiro_api_key: Some("ksk_offline_signature_test".into()),
+                ..Default::default()
+            };
+            let mut cfg = serde_json::json!({"upstreamReadTimeoutSecs":1});
+            if case.ends_with("split") {
+                cfg["upstreamStreamIdleTimeoutSecs"] = json!(3);
+            }
+            let manager = Arc::new(
+                MultiTokenManager::new(
+                    serde_json::from_value(cfg).unwrap(),
+                    vec![credentials],
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap(),
+            );
+            let endpoints = HashMap::from([(
+                "signature-test".to_string(),
+                Arc::new(Endpoint(url)) as Arc<dyn KiroEndpoint>,
+            )]);
+            let p = KiroProvider::new(manager, endpoints, "signature-test".into());
+            let sink = Sink::default();
+            let outcome = if case.starts_with("mcp") {
+                p.call_mcp_with_retry("{}", Some(&sink), None)
+                    .await
+                    .map(|_| "ok")
+                    .unwrap_or("error")
+            } else {
+                match p
+                    .call_api_stream(&request_body().to_string(), Some(&sink), None)
+                    .await
+                {
+                    Ok(r) => match r.response.text().await {
+                        Ok(s) if s == "xx" => "complete",
+                        Ok(_) => "other",
+                        Err(_) => "body_error",
+                    },
+                    Err(_) => "header_error",
+                }
+            };
+            server.abort();
+            if case.starts_with("mcp") {
+                assert_eq!(outcome, "ok");
+                assert_eq!(n.load(Ordering::SeqCst), 2);
+                assert_eq!(sink.0.lock().len(), 1);
+            } else if case == "body_split" {
+                assert_eq!(outcome, "complete");
+            } else if case == "header_split" {
+                assert_eq!(outcome, "header_error");
+            } else {
+                assert_eq!(outcome, "body_error");
+            }
+        }
+    }
+
     async fn execute_case(is_stream: bool, second_success: bool, first_error: &str, include_reasoning: bool) -> (bool, Vec<Value>, Vec<TraceAttempt>) {
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let recorded = requests.clone();
@@ -1963,7 +2118,7 @@ mod history_reasoning_retry_tests {
         let mut request = request_body().to_string();
         if !include_reasoning { request = strip_history_reasoning_content(&request).unwrap(); }
         let result = tokio::time::timeout(Duration::from_secs(5),
-            provider.call_api_with_retry(&request, is_stream, Some(&sink), None)).await.unwrap();
+            provider.call_api_with_retry(&request, is_stream, Some(&sink), None, None)).await.unwrap();
         let success = result.is_ok();
         drop(result);
         server.abort();

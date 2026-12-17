@@ -158,7 +158,7 @@ export function OverviewPage() {
         groupOptions={groupOptions}
         onGroupChange={filters.setGroupFilter}
       />
-      <PeriodReport filter={filters.statsFilter} />
+      <PeriodReport filter={filters.statsFilter} clientKeys={keysData?.keys ?? []} />
       <TrendCard
         customEndDate={filters.customEndDate}
         customStartDate={filters.customStartDate}

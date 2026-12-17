@@ -17,8 +17,9 @@ interface BalanceDialogProps {
 }
 
 export function BalanceDialog({ credentialId, open, onOpenChange }: BalanceDialogProps) {
-  const catalog = useQuery({ queryKey: ['model-catalog'], queryFn: getModelCatalog, enabled: open && credentialId !== null, retry: false })
+  const catalog = useQuery({ queryKey: ['model-catalog', credentialId], queryFn: () => getModelCatalog(credentialId!), enabled: open && credentialId !== null, retry: false })
   const row = catalog.data?.find(item => item.id === credentialId)
+  const details = new Map(row?.details?.map(m => [m.modelId, m]))
   const { data: balance, isLoading, error } = useCredentialBalance(credentialId)
 
   const formatDate = (timestamp: number | null) => {
@@ -42,7 +43,7 @@ export function BalanceDialog({ credentialId, open, onOpenChange }: BalanceDialo
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-md max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>
             凭据 #{credentialId} 余额信息
@@ -123,9 +124,19 @@ export function BalanceDialog({ credentialId, open, onOpenChange }: BalanceDialo
           </div>
         )}
         <div className="border-t pt-3 space-y-2 text-sm">
-          <strong>支持模型 · {row?.stale ? '已过期' : '本地目录'}</strong>
-          <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto text-xs text-muted-foreground">
-            {catalog.isError ? '目录加载失败' : catalog.isLoading ? '正在读取…' : !row?.models ? '暂无缓存，请在模型对比中查询。' : row.models.length === 0 ? '目录为空' : row.models.map(model => <span className="rounded bg-muted px-2 py-1" key={model}>{model}</span>)}
+          <strong>模型目录 · {row?.stale ? '已过期' : '本地缓存'}</strong>
+          {row?.refreshFailed && <p className="text-xs text-amber-600">上次刷新失败，显示最近一次成功结果。</p>}
+          <div className="max-h-48 space-y-1.5 overflow-y-auto text-xs text-muted-foreground">
+            {catalog.isError ? '目录加载失败' : catalog.isLoading ? '正在读取…' : !row?.models ? '暂无缓存，请在模型对比中查询。' : row.models.length === 0 ? '目录为空' : row.models.map(id => {
+              const model = details.get(id)
+              return <div className="rounded bg-muted px-2 py-1.5 break-words" key={id}>
+                <p className="font-medium text-foreground">{model?.modelName || id}</p>
+                {model?.modelName && model.modelName !== id && <p>{id}</p>}
+                {model?.maxInputTokens != null && <span>输入上限 {model.maxInputTokens.toLocaleString()} Token　</span>}
+                {model?.maxOutputTokens != null && <span>输出上限 {model.maxOutputTokens.toLocaleString()} Token</span>}
+                {model?.description && <p>{model.description}</p>}
+              </div>
+            })}
           </div>
         </div>
       </DialogContent>

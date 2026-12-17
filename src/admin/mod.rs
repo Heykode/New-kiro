@@ -29,6 +29,7 @@ pub mod client_keys;
 pub mod costs;
 pub mod groups;
 pub mod usage_stats;
+mod usage_daily;
 pub mod trace_db;
 
 pub use client_keys::ClientKeyManager;

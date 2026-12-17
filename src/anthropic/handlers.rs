@@ -59,18 +59,20 @@ pub(crate) struct UsageRecordHook {
     pub aggregator: Option<SharedAggregator>,
     pub client_keys: Option<SharedClientKeyManager>,
     pub key_id: u64,
+    pub routing_group: Option<String>,
     pub model: String,
     pub started_at: Instant,
     pub count_call: bool,
 }
 
 impl UsageRecordHook {
-    pub fn from_state(state: &AppState, key_id: u64, model: String) -> Self {
+    pub fn from_state(state: &AppState, key_id: u64, routing_group: Option<String>, model: String) -> Self {
         Self {
             recorder: state.usage_recorder.clone(),
             aggregator: state.usage_aggregator.clone(),
             client_keys: state.client_keys.clone(),
             key_id,
+            routing_group,
             model,
             started_at: Instant::now(),
             count_call: true,
@@ -105,7 +107,7 @@ impl UsageRecordHook {
             status: status.to_string(),
         };
         if let Some(r) = &self.recorder {
-            r.record(&rec);
+            r.record_grouped(&rec, self.routing_group.as_deref());
         }
         if let Some(a) = &self.aggregator {
             a.ingest(&rec);
@@ -1154,7 +1156,7 @@ pub(super) async fn post_messages_with_native_reasoning(
         );
     }
     let original_model = payload.model.clone();
-    let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, original_model.clone());
+    let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, key_ctx.group.clone(), original_model.clone());
     // 检查 KiroProvider 是否可用
     let provider = match &state.kiro_provider {
         Some(p) => p.clone(),
@@ -3001,7 +3003,7 @@ pub async fn post_messages_cc(
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
     let original_model = payload.model.clone();
-    let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, original_model.clone());
+    let hook = UsageRecordHook::from_state(&state, key_ctx.key_id, key_ctx.group.clone(), original_model.clone());
 
     // 检查 KiroProvider 是否可用
     let provider = match &state.kiro_provider {
@@ -3529,7 +3531,7 @@ mod tests {
             None,
             Some(aggregator.clone()),
         );
-        let hook = UsageRecordHook::from_state(&state, 0, "test-model".to_string());
+        let hook = UsageRecordHook::from_state(&state, 0, None, "test-model".to_string());
         let tracer = std::sync::Arc::new(RequestTracer::new(
             &state,
             RequestTraceOptions {
@@ -3577,7 +3579,7 @@ mod tests {
         let state = AppState::new(false, ToolCompatibilityMode::Raw)
             .with_usage(None, None, Some(aggregator.clone()))
             .with_trace_store(Some(store.clone()));
-        let hook = UsageRecordHook::from_state(&state, 0, "test-model".to_string());
+        let hook = UsageRecordHook::from_state(&state, 0, None, "test-model".to_string());
         let tracer = std::sync::Arc::new(RequestTracer::new(
             &state,
             RequestTraceOptions {

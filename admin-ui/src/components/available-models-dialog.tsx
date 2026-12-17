@@ -23,6 +23,7 @@ import {
   useTestModel,
 } from '@/hooks/use-credentials'
 import { formatNumber, parseError } from '@/lib/utils'
+import { compareModelIds } from '@/lib/model-catalog'
 import type {
   AvailableModelItem,
   AvailableModelsResponse,
@@ -93,7 +94,7 @@ export function AvailableModelsDialog({
     })
 
     try {
-      const data = await testMutation.mutateAsync(modelId)
+      const data = await testMutation.mutateAsync({ modelId, credentialId: fixedCredentialId })
       if (requestSequence.current !== sequence) return
       setTestResults((current) => ({
         ...current,
@@ -153,12 +154,16 @@ export function AvailableModelsDialog({
                 <span className="inline-flex items-center gap-1 text-[11px]">
                   <Radio className="h-3 w-3 text-emerald-500" />
                   <span className="tabular-nums" title={new Date(query.dataUpdatedAt).toLocaleString('zh-CN')}>
-                    实时 · {relativeTime(query.dataUpdatedAt)}
+                    {query.isError ? '上次成功' : '更新于'} · {relativeTime(query.dataUpdatedAt)}
                   </span>
                 </span>
               )}
             </div>
           )}
+          <p className="text-xs text-muted-foreground">
+            {fixedCredentialId === null ? '账号池测试由调度选择账号，实际账号见结果。' : `仅测试凭据 #${fixedCredentialId}，失败不切换账号。`}
+            测试可能产生用量，不验证客户端 Key。
+          </p>
         </DialogHeader>
 
         <div className="min-h-0 overflow-y-auto pr-1">
@@ -171,9 +176,13 @@ export function AvailableModelsDialog({
 
           {query.error && <QueryError error={query.error} />}
 
+          {fixedCredentialId !== null && open && query.data && (
+            <LocalComparison key={fixedCredentialId} models={query.data.models} cached={query.isError || query.isFetching} />
+          )}
+
           {query.data && query.data.models.length === 0 && (
             <div className="py-10 text-center text-sm text-muted-foreground">
-              该凭据当前没有可用模型
+              本次目录未列出模型，无法由此判断对话权限
             </div>
           )}
 
@@ -185,7 +194,7 @@ export function AvailableModelsDialog({
                   model={model}
                   result={testResults[model.modelId]}
                   testing={testingModelId === model.modelId}
-                  testDisabled={testingModelId !== null}
+                  testDisabled={testingModelId !== null || query.isFetching || query.isError || (fixedCredentialId !== null && query.data.id !== fixedCredentialId)}
                   onTest={() => handleTest(model.modelId)}
                 />
               ))}
@@ -195,6 +204,25 @@ export function AvailableModelsDialog({
       </DialogContent>
     </Dialog>
   )
+}
+
+function LocalComparison({ models, cached }: { models: AvailableModelItem[]; cached: boolean }) {
+  const [value, setValue] = useState('')
+  const ids = value.trim().split(/[\s,，]+/).filter(Boolean)
+  const valid = ids.length > 0 && ids.every(id => /^[a-zA-Z0-9][a-zA-Z0-9._:/+-]{0,127}$/.test(id))
+  const delta = valid ? compareModelIds(models.map(m => m.modelId), ids) : null
+  return <details className="mb-3 rounded-md border p-3 text-xs">
+    <summary className="cursor-pointer font-medium">与同一账号的 CLI 模型列表对比</summary>
+    <p className="my-2 text-muted-foreground">粘贴同一账号在 CLI 中列出的模型 ID，每行一个。仅在此窗口比较，不上传、不保存。差异只表示目录不同。</p>
+    <textarea className="w-full rounded border bg-background p-2 font-mono" rows={3} aria-label="CLI 模型 ID"
+      autoComplete="off" spellCheck={false} maxLength={16000} value={value} onChange={e => setValue(e.target.value)} />
+    {ids.length > 0 && !valid && <p role="alert">请输入纯模型 ID。</p>}
+    {delta && <div className="space-y-1 break-words pt-2">
+      <p>{cached ? '使用上次成功的 IDE 目录' : '使用本次 IDE 目录'} · 共同列出 {delta.common.length} 个</p>
+      <p>仅 IDE 列出：{delta.leftOnly.join('、') || '无'}</p>
+      <p>仅手动输入的 CLI 列出：{delta.rightOnly.join('、') || '无'}</p>
+    </div>}
+  </details>
 }
 
 function QueryError({ error }: { error: unknown }) {
@@ -298,7 +326,7 @@ function TestResult({ result }: { result: ModelTestResult }) {
         <span className="flex items-center gap-1 font-medium text-emerald-600">
           <CheckCircle2 className="h-4 w-4" />请求成功
         </span>
-        <span>凭据 #{data.credentialId}</span>
+        <span>实际凭据 #{data.credentialId}</span>
         <span className="flex items-center gap-1 tabular-nums">
           <Clock3 className="h-3.5 w-3.5" />{data.latencyMs} ms
         </span>

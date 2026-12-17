@@ -96,6 +96,26 @@ pub struct ProcessedImage {
 type ImageCache = std::collections::VecDeque<([u8; 32], std::time::Instant, ProcessedImage)>;
 static RESIZED: parking_lot::Mutex<ImageCache> = parking_lot::Mutex::new(ImageCache::new());
 
+fn cached_image(cache: &mut ImageCache, key: [u8; 32]) -> Option<ProcessedImage> {
+    cache.retain(|(_, saved, _)| saved.elapsed().as_secs() < 120);
+    let index = cache.iter().position(|(hash, _, _)| *hash == key)?;
+    let item = cache.remove(index)?;
+    let result = item.2.clone();
+    cache.push_back(item); // Move to MRU without extending the retention time.
+    Some(result)
+}
+
+fn remember_image(cache: &mut ImageCache, key: [u8; 32], image: &ProcessedImage) {
+    if !image.was_resized || image.data_base64.len() > 512 * 1024 {
+        return;
+    }
+    cache.retain(|(hash, saved, _)| *hash != key && saved.elapsed().as_secs() < 120);
+    if cache.len() >= 16 {
+        cache.pop_front();
+    }
+    cache.push_back((key, std::time::Instant::now(), image.clone()));
+}
+
 fn image_cache_key(cfg: ResizeConfig, format: &str, data: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::new()
@@ -149,20 +169,12 @@ pub fn maybe_shrink_image(
 
     // 4) Actually shrink the image
     let key = image_cache_key(cfg, &format_lc, data_base64);
-    {
-        let mut cache = RESIZED.lock();
-        cache.retain(|(_, saved, _)| saved.elapsed().as_secs() < 120);
-        if let Some((_, _, result)) = cache.iter().find(|(hash, _, _)| *hash == key) {
-            return result.clone();
-        }
+    if let Some(result) = cached_image(&mut RESIZED.lock(), key) {
+        return result;
     }
     match shrink_static_image(cfg, &format_lc, data_base64) {
         Ok(processed) => {
-            if processed.was_resized && processed.data_base64.len() <= 512 * 1024 {
-                let mut cache = RESIZED.lock();
-                if cache.len() == 16 { cache.pop_front(); }
-                cache.push_back((key, std::time::Instant::now(), processed.clone()));
-            }
+            remember_image(&mut RESIZED.lock(), key, &processed);
             processed
         },
         Err(e) => {
@@ -381,6 +393,29 @@ enum ResizeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_cache_evicts_least_recent_not_oldest_and_limits_lifetime() {
+        let mut cache = ImageCache::new();
+        let mut image = passthrough("png".into(), "fixture");
+        remember_image(&mut cache, [0; 32], &image);
+        assert!(cache.is_empty());
+        image.was_resized = true;
+        for id in 0..16 {
+            remember_image(&mut cache, [id; 32], &image);
+        }
+        assert!(cached_image(&mut cache, [0; 32]).is_some());
+        remember_image(&mut cache, [16; 32], &image);
+        remember_image(&mut cache, [16; 32], &image);
+        assert_eq!(cache.len(), 16);
+        assert!(cached_image(&mut cache, [1; 32]).is_none());
+        assert!(cached_image(&mut cache, [0; 32]).is_some());
+        cache.back_mut().unwrap().1 -= std::time::Duration::from_secs(121);
+        assert!(cached_image(&mut cache, [0; 32]).is_none());
+        image.data_base64 = "x".repeat(512 * 1024 + 1);
+        remember_image(&mut cache, [17; 32], &image);
+        assert!(cached_image(&mut cache, [17; 32]).is_none());
+    }
 
     #[test]
     fn repeated_image_respects_changed_size_limit() {

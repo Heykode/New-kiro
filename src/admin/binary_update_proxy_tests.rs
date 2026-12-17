@@ -11,6 +11,108 @@ use tokio::task::JoinHandle;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
+#[cfg(unix)]
+#[tokio::test]
+async fn private_release_validates_redirect_checksum_staging_and_rollback_offline() {
+    use axum::{Json, Router, http::HeaderMap, response::Redirect, routing::get};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = DownloadDir(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    fs::create_dir(&root.0).unwrap();
+    let live = root.0.join(binary_name());
+    let staged = root.0.join("fixture.staged-1.2.3");
+    fs::write(&live, "old").unwrap();
+    let archive = archive_filename("1.2.3").unwrap();
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(3);
+    header.set_mode(0o755);
+    header.set_cksum();
+    tar.append_data(&mut header, "fixture/kiro-rs", &b"new"[..])
+        .unwrap();
+    let bytes = tar.into_inner().unwrap().finish().unwrap();
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let line = format!("{digest}  {archive}\n");
+    let metadata = serde_json::json!({"tag_name":"v1.2.3", "assets":[
+        {"id":12,"name":archive}, {"id":13,"name":"SHA256SUMS.txt"}
+    ]});
+    // A second local origin receives the redirected binary, never the API authorization.
+    let binary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = format!("http://{}/download", binary.local_addr().unwrap());
+    let storage = Router::new().route(
+        "/download",
+        get(move |headers: HeaderMap| async move {
+            assert!(!headers.contains_key("authorization"));
+            bytes
+        }),
+    );
+    let storage_task = tokio::spawn(async move { axum::serve(binary, storage).await.unwrap() });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let bad = Arc::new(AtomicBool::new(true));
+    let send_bad = bad.clone();
+    let app = Router::new()
+        .route(
+            "/tags/v1.2.3",
+            get(move |h: HeaderMap| async move {
+                assert_eq!(h["authorization"], "Bearer synthetic");
+                Json(metadata)
+            }),
+        )
+        .route(
+            "/assets/12",
+            get(move |h: HeaderMap| async move {
+                assert_eq!(h["authorization"], "Bearer synthetic");
+                assert_eq!(h["accept"], "application/octet-stream");
+                Redirect::temporary(&destination)
+            }),
+        )
+        .route(
+            "/assets/13",
+            get(move |h: HeaderMap| async move {
+                assert_eq!(h["authorization"], "Bearer synthetic");
+                assert_eq!(h["accept"], "application/octet-stream");
+                if send_bad.load(Ordering::SeqCst) {
+                    line.replacen(&digest, "bad", 1)
+                } else {
+                    line
+                }
+            }),
+        );
+    let api_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(DEADLINE)
+        .build()
+        .unwrap();
+    let download = || stage_release(&client, &api, "1.2.3", Some("synthetic"), &staged);
+    assert!(
+        download()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("校验和不匹配")
+    );
+    assert!(!staged.exists());
+    bad.store(false, Ordering::SeqCst);
+    download().await.unwrap();
+    assert!(staged_matches(&staged));
+    fs::write(&staged, "changed").unwrap();
+    assert!(install_binary(&live, &staged).is_err());
+    assert_eq!(fs::read(&live).unwrap(), b"old");
+    download().await.unwrap();
+    install_binary(&live, &staged).unwrap();
+    assert_eq!(fs::read(&live).unwrap(), b"new");
+    restore_backup(&live).unwrap();
+    assert_eq!(fs::read(&live).unwrap(), b"old");
+    assert!(restore_backup(&live).is_err());
+    api_task.abort();
+    storage_task.abort();
+}
+
 async fn connect_proxy() -> (SocketAddr, JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

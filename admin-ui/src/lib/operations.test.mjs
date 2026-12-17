@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { analyzeCatalog } from './model-catalog.ts'
+import { analyzeCatalog, catalogChanges } from './model-catalog.ts'
 import { reportWindow } from './report-period.ts'
 
 test('preview limits model counts to fresh, enabled rows of the selected group', () => {
@@ -13,6 +13,18 @@ test('preview limits model counts to fresh, enabled rows of the selected group',
   assert.equal(result.usable, 2)
   assert.deepEqual(analyzeCatalog(rows, 'unassigned').models, [])
   assert.deepEqual(analyzeCatalog(rows, 'development', true).models, [])
+})
+
+test('preview separates stale and failed catalogs without counting other groups or duplicate IDs', () => {
+  const row = { groups: ['a'], models: ['one'] }
+  const failed = { ...row, refreshFailed: true, previousIds: ['old', 'old', 'one'], models: ['one', 'two'] }
+  const result = analyzeCatalog([row, failed, { ...row, stale: true, models: ['three'] },
+    { ...row, stale: true, groups: ['b'], models: ['hidden'] }], 'a')
+  assert.deepEqual(result.fallbackOnly, ['three', 'two'])
+  assert.deepEqual(result.models, [['one', 1]])
+  assert.deepEqual(catalogChanges(failed), { added: ['two'], removed: ['old'] })
+  assert.equal(catalogChanges(row), null)
+  assert.deepEqual(catalogChanges({ ...row, previousIds: [] }), { added: ['one'], removed: [] })
 })
 
 test('report dates cover calendar months including leap day and reject invalid dates', () => {

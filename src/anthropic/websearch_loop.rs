@@ -2302,6 +2302,7 @@ mod tests {
     async fn receiver_disconnect_settles_accumulated_usage_once() {
         let aggregator = Arc::new(crate::admin::usage_stats::UsageAggregator::new());
         let hook = UsageRecordHook {
+            routing_group: None,
             recorder: None,
             aggregator: Some(aggregator.clone()),
             client_keys: None,
@@ -3487,6 +3488,7 @@ mod tests {
     #[test]
     fn settlement_source_marks_any_simulated_round_as_simulated() {
         let hook = UsageRecordHook {
+            routing_group: None,
             recorder: None,
             aggregator: None,
             client_keys: None,
@@ -3606,6 +3608,7 @@ mod tests {
     #[test]
     fn final_responses_sum_credit_usage_across_model_rounds() {
         let hook = UsageRecordHook {
+            routing_group: None,
             recorder: None,
             aggregator: None,
             client_keys: None,
@@ -3666,6 +3669,7 @@ mod tests {
             let manager = Arc::new(ClientKeyManager::new());
             let entry = manager.create("billable".into(), None, None);
             let hook = UsageRecordHook {
+                routing_group: None,
                 recorder: None,
                 aggregator: None,
                 client_keys: Some(manager.clone()),

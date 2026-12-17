@@ -1922,4 +1922,8 @@ pub struct ModelCatalogRow {
     pub age_secs: Option<u64>,
     pub stale: bool,
     pub models: Option<Vec<String>>,
+    pub previous_ids: Option<Vec<String>>,
+    pub refresh_failed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Vec<AvailableModelItem>>,
 }

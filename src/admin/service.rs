@@ -340,7 +340,7 @@ pub struct AdminService {
     /// 请求链路追踪存储（用于日志治理：开关 + 保留天数运行时可改）
     trace_store: Option<crate::admin::trace_db::SharedTraceStore>,
     /// 用量日志记录器（用于日志治理：保留天数运行时可改）
-    usage_recorder: Option<crate::admin::usage_stats::SharedRecorder>,
+    pub(super) usage_recorder: Option<crate::admin::usage_stats::SharedRecorder>,
     /// prompt cache 本地计量模拟句柄（开关运行时可改）
     cache_meter: Option<crate::anthropic::cache_metering::SharedCacheMeter>,
     /// 自定义响应头管理器（热重载）
@@ -506,6 +506,7 @@ fn cleanup_other_staged(exe: &std::path::Path, keep_version: &str) {
         keep_version.trim().trim_start_matches('v')
     );
     let prefix = format!("{}.staged-", exe_name);
+    let receipt = format!("{keep}.sha256");
     let entries = match std::fs::read_dir(dir) {
         Ok(it) => it,
         Err(_) => return,
@@ -515,7 +516,7 @@ fn cleanup_other_staged(exe: &std::path::Path, keep_version: &str) {
             Ok(n) => n,
             Err(_) => continue,
         };
-        if name.starts_with(&prefix) && name != keep {
+        if name.starts_with(&prefix) && name != keep && name != receipt {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -654,20 +655,28 @@ fn subscription_type_from_title(title: Option<&str>) -> &'static str {
 
 /// GitHub Release 仓库名（owner/repo）。
 /// 在线更新所需的版本号、changelog、二进制资产都从这里取。
-const GITHUB_RELEASES_REPO: &str = "Heykode/kiro-rs";
+const GITHUB_RELEASES_REPO: &str = super::binary_update::GITHUB_REPO;
 
 impl AdminService {
-    pub fn model_catalog(&self) -> Vec<super::types::ModelCatalogRow> {
-        self.token_manager.snapshot().entries.into_iter().map(|entry| {
-            let cached = self.token_manager.model_catalog_snapshot(entry.id);
+    pub fn model_catalog(&self, target: Option<u64>) -> Vec<super::types::ModelCatalogRow> {
+        self.token_manager.snapshot().entries.into_iter()
+            .filter(|entry| target.is_none_or(|id| entry.id == id))
+            .map(|entry| {
+            let mut cached = self.token_manager.model_catalog_snapshot(entry.id, target.is_some());
+            let details = cached.as_mut().and_then(|m| m.details.take()).map(|response| {
+                available_models_response(entry.id, ModelSelectionMode::Specified, response).models
+            });
             super::types::ModelCatalogRow {
                 id: entry.id,
                 groups: entry.groups,
                 disabled: entry.disabled,
                 cooling: entry.throttled_remaining_secs.unwrap_or(0) > 0,
-                age_secs: cached.as_ref().map(|m| m.1),
-                stale: cached.as_ref().is_some_and(|m| m.2),
-                models: cached.map(|m| m.0),
+                age_secs: cached.as_ref().map(|m| m.age_secs),
+                stale: cached.as_ref().is_some_and(|m| m.stale),
+                previous_ids: cached.as_mut().and_then(|m| m.previous_ids.take()),
+                refresh_failed: cached.as_ref().is_some_and(|m| m.refresh_failed),
+                models: cached.map(|m| m.models),
+                details,
             }
         }).collect()
     }
@@ -1720,6 +1729,7 @@ impl AdminService {
     pub async fn test_model(
         &self,
         request: ModelTestRequest,
+        target: Option<u64>,
     ) -> Result<ModelTestResponse, AdminServiceError> {
         let model_id = validate_model_id(&request.model_id)?;
 
@@ -1744,8 +1754,19 @@ impl AdminService {
         let started = std::time::Instant::now();
         let (credential_id, response_text, credit_usage, credit_unit) =
             tokio::time::timeout(std::time::Duration::from_secs(90), async {
-                let mut call = provider.call_api(&body, None, None).await
-                    .map_err(|error| AdminServiceError::UpstreamError(error.to_string()))?;
+                let mut call = match target {
+                    Some(id) => provider.test_credential_model(&body, id).await,
+                    None => provider.call_api(&body, None, None).await,
+                }.map_err(|error| classify_rate_limit(&error).unwrap_or_else(|| {
+                    if error.is::<crate::kiro::error::NoAvailableCredentialsError>() {
+                        AdminServiceError::InvalidCredential("凭据不可用，请检查状态及模型支持情况".into())
+                    } else {
+                        AdminServiceError::UpstreamError("模型测试请求失败，请查看服务端日志".into())
+                    }
+                }))?;
+                if target.is_some_and(|id| call.credential_id != id) {
+                    return Err(AdminServiceError::InternalError("测试账号与指定账号不一致".into()));
+                }
                 let mut decoder = EventStreamDecoder::new().with_cost_meter(call.cost_meter.take());
                 let mut text = String::new();
                 let mut credits = 0.0;
@@ -1778,13 +1799,13 @@ impl AdminService {
                 if decoder.has_pending_data() {
                     return Err(AdminServiceError::UpstreamError("模型事件流不完整".into()));
                 }
-                decoder.finish_cost(true).await;
+                let text = strip_tool_use_xml_leaks(&text);
+                decoder.finish_cost(!text.trim().is_empty()).await;
                 Ok((call.credential_id, text, credits, unit))
             })
             .await
             .map_err(|_| AdminServiceError::UpstreamError("模型测试请求超时".to_string()))??;
 
-        let response_text = strip_tool_use_xml_leaks(&response_text);
         if response_text.trim().is_empty() {
             return Err(AdminServiceError::UpstreamError(
                 "模型返回了空响应".to_string(),
@@ -2933,7 +2954,7 @@ impl AdminService {
         let staged = staged_binary_path(&exe, &version);
 
         // 已经下载过同版本时直接复用，避免重复网络请求
-        let reused = staged.exists();
+        let reused = super::binary_update::staged_matches(&staged);
         if !reused {
             super::binary_update::download_release_binary(
                 &version,
@@ -2980,7 +3001,7 @@ impl AdminService {
         let version = self.resolve_target_version(true).await?;
         let staged = staged_binary_path(&exe, &version);
 
-        let reused = staged.exists();
+        let reused = super::binary_update::staged_matches(&staged);
         if !reused {
             super::binary_update::download_release_binary(
                 &version,
@@ -3101,6 +3122,7 @@ impl AdminService {
                 info.current_version
             )));
         }
+        super::binary_update::archive_filename(&info.latest_version)?;
         Ok(info.latest_version)
     }
 
@@ -5958,7 +5980,7 @@ mod tests {
         let message = service.classify_model_list_error(anyhow::anyhow!("Invalid profileArn"), 1).to_string();
         assert!(message.contains("模型") && !message.contains("余额"));
         let metrics = service.get_credential_pool_metrics(&crate::admin::usage_stats::UsageAggregator::new());
-        let catalog = service.model_catalog();
+        let catalog = service.model_catalog(None);
         assert_eq!(metrics.total_credentials, catalog.len());
         assert_eq!(metrics.available_rpm, 0);
         assert!(metrics.estimated_remaining_hours.is_none());

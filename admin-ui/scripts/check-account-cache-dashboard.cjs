@@ -50,7 +50,7 @@ async function main() {
   try {
     browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL })
     async function scenario(options = {}) {
-      const state = { mode: 'ok', rangeDelay: null, noCredentials: false, cacheRequests: [], ...options }
+      const state = { mode: 'ok', rangeDelay: null, noCredentials: false, cacheRequests: [], modelTests: [], modelQueries: 0, ...options }
       const context = await browser.newContext({ viewport: { width: 1440, height: 1100 } })
       await context.addInitScript(mode => {
         localStorage.setItem('adminApiKey', 'synthetic-review-key')
@@ -66,11 +66,31 @@ async function main() {
           unexpectedRequests.push(request.url()); return route.abort()
         }
         if (!url.pathname.startsWith('/api/')) return route.continue()
+        const send = (json, status = 200) => route.fulfill({ status, json })
+        if (request.method() === 'POST' && url.pathname === '/api/admin/credentials/101/models/test') {
+          state.modelTests.push(request.postDataJSON())
+          return send({credentialId: state.modelTests.length === 1 ? 102 : 101, modelId: 'model-one', responseText: 'OK', latencyMs: 7})
+        }
         if (request.method() !== 'GET') {
           unexpectedRequests.push(`${request.method()} ${url.pathname}`); return route.abort()
         }
-        const send = (json, status = 200) => route.fulfill({ status, json })
         switch (url.pathname) {
+          case '/api/admin/credentials/101/balance': return send(credentials[0].balance)
+          case '/api/admin/credentials/101/models':
+            state.modelQueries++
+            if (state.modelQueries > 1) return send({error: {message:'模拟查询失败'}}, 503)
+            return send({id: 101, selectionMode: 'specified', models: [{modelId: 'model-one'}]})
+          case '/api/admin/config/custom-models':
+            return send({models: [{id:'local-alias',backendId:'model-one'}]})
+          case '/api/admin/stats/period-report': {
+            if (state.reportError) return send({error: 'offline'}, 503)
+            const key = url.searchParams.get('by') === 'key'
+            const date = url.searchParams.get('startDate')
+            const monthly = date !== url.searchParams.get('endDate')
+            return send({rows: [{...rows[0], id: key ? 12 : 101, credits: key && monthly ? 5.75 : 3.25}],
+              coveredDays: [date], missingDays: monthly ? [date.slice(0,8)+'02'] : [],
+              asOf: '2099-01-01', unknownGroupCalls: monthly ? 2 : 0, invalidRecords: monthly ? 1 : 0})
+          }
           case '/api/admin/credentials': {
             const search = url.searchParams.get('search') || ''
             const status = url.searchParams.get('status')
@@ -109,9 +129,17 @@ async function main() {
             burnRateCreditsPerMin: 0, todayConsumedCredits: 2.5, enabledRecent1mCredits: 0,
             availableRpm: 3, availableRpmSuccess: 2, availableRpmErrors: 1, loadBalancingMode: 'balanced', invertPriority: false,
           })
-          case '/api/admin/stats/model-catalog': return send([
-            { id: 101, groups: ['A'], disabled: false, cooling: false, ageSecs: 2, stale: false, models: ['model-one'] },
+          case '/api/admin/stats/model-catalog':
+            if (url.searchParams.get('credentialId') === '101') return send([{
+              id:101, models:['model-one','name-only'], details:[
+                {modelId:'model-one', modelName:'Model One', maxInputTokens:128000, maxOutputTokens:4096},
+                {modelId:'name-only'}
+              ]
+            }])
+            return send([
+            { id: 101, groups: ['A'], disabled: false, cooling: false, ageSecs: 2, stale: false, models: ['model-one'], previousIds: ['model-old'] },
             { id: 102, groups: ['B'], disabled: false, cooling: false, ageSecs: 2, stale: false, models: ['model-two'] },
+            ...Array.from({length: 9}, (_, i) => ({id: i+103, groups:['B'], disabled:true, ageSecs:null, models:null})),
           ])
           case '/api/admin/client-keys': return send({ total: 1, keys: [{ id: 12, name: 'Test', group: 'A', disabled: false }] })
           case '/api/admin/stats/credential-activity': return send({})
@@ -141,13 +169,54 @@ async function main() {
     await page.getByRole('button', { name: '模型对比与 Key 预览' }).click()
     const dialog = page.getByRole('dialog')
     await assertText(dialog, /model-two/)
+    await dialog.getByRole('button', {name:'下一页'}).click()
+    await assertText(dialog, /#111/)
     await dialog.getByLabel('客户端 Key').selectOption('12')
     await assertText(dialog, /匹配 1 个账号/)
     assert.doesNotMatch(await dialog.innerText(), /model-two/)
+    await assertText(dialog, /local-alias → model-one/)
+    await assertText(dialog, /不再列出 model-old/)
+    assert.equal(state.modelQueries, 0)
     await page.screenshot({ path: path.join(output, 'model-preview.png') })
+    await dialog.getByRole('button', { name: '查询', exact: true }).click()
+    const testDialog = page.getByRole('dialog', {name:'凭据 #101 可用模型'})
+    await testDialog.getByText('与同一账号的 CLI 模型列表对比').click()
+    await testDialog.getByLabel('CLI 模型 ID').fill('model-one\nmodel-cli\nmodel-one')
+    await assertText(testDialog, /共同列出 1 个/)
+    await assertText(testDialog, /仅手动输入的 CLI 列出：model-cli/)
+    assert.equal(state.modelQueries, 1)
+    assert.equal(state.modelTests.length, 0)
+    checks.push('manual CLI comparison deduplicates pasted IDs in the browser without sending model requests')
+    const run = testDialog.getByRole('button', {name:'真实测试'})
+    await run.click()
+    await assertText(testDialog, /与测试目标不符/)
+    assert.doesNotMatch(await testDialog.innerText(), /请求成功/)
+    await run.click()
+    await assertText(testDialog, /实际凭据 #101/)
+    assert.deepEqual(state.modelTests, [{ modelId:'model-one' }, { modelId:'model-one' }])
+    await testDialog.getByTitle('刷新模型列表').click()
+    await assertText(testDialog, /上次成功/)
+    assert.equal(await run.isDisabled(), true)
+    await page.keyboard.press('Escape')
+    await testDialog.waitFor({state:'hidden'})
+    checks.push('single-account request rejects mismatched results; failed refresh cannot show a fresh success')
     await page.keyboard.press('Escape')
     await dialog.waitFor({ state: 'hidden' })
     checks.push('catalog only previews cached models for the selected Key group')
+    const queriesBeforeBalance = state.modelQueries
+    await page.getByRole('button', {name:'凭据 #101 更多操作', exact:true}).click()
+    await page.getByRole('menuitem', {name:'查看余额与模型'}).click()
+    const balanceDialog = page.getByRole('dialog', {name:'凭据 #101 余额信息'})
+    await assertText(balanceDialog, /Model One/)
+    await assertText(balanceDialog, /输入上限 128,000 Token/)
+    await assertText(balanceDialog, /输出上限 4,096 Token/)
+    await assertText(balanceDialog, /name-only/)
+    assert.equal(await balanceDialog.getByText(/输入上限/).count(), 1)
+    assert.equal(queriesBeforeBalance, state.modelQueries)
+    await page.screenshot({path:path.join(output,'balance-models.png')})
+    await page.keyboard.press('Escape')
+    await balanceDialog.waitFor({state:'hidden'})
+    checks.push('balance details show only the requested cached metadata without a model query or invented limits')
     const search = page.getByPlaceholder('搜索来源渠道 / 备注 / 邮箱')
     await search.fill('no-such-account')
     await page.getByRole('button', { name: '显示全部凭据', exact: true }).waitFor()
@@ -275,10 +344,21 @@ async function main() {
     await report.page.getByText('用量报表 · 日报 / 月报').click()
     const panel = report.page.locator('details').filter({hasText: '用量报表'})
     await assertText(panel, /3\.2500 Credit/)
+    await assertText(panel, /归档合计/)
     await panel.getByLabel('报表周期').selectOption('month')
     await panel.getByLabel('汇总维度').selectOption('key')
     await assertText(panel, /5\.7500 Credit/)
+    await assertText(panel, /Test #12/)
+    await assertText(panel, /已记录小计/)
+    await assertText(panel, /2 次调用的分组未知/)
+    await assertText(panel, /1 条记录无法解析/)
+    await assertText(panel, /1 天没有日志或归档/)
     await report.page.screenshot({path: path.join(output, 'period-report.png'), fullPage: true})
+    report.state.reportError = true
+    await panel.getByRole('button', {name:'刷新', exact:true}).click()
+    await assertText(panel, /报表加载失败/)
+    assert.doesNotMatch(await panel.innerText(), /5\.7500 Credit/)
+    checks.push('missing dates, malformed records and historical group gaps are explicit; failed reload clears totals')
     await report.context.close()
     checks.push('daily report by account and calendar month by Key use separate totals')
     assert.deepEqual(pageErrors, [])

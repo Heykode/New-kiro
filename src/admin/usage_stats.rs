@@ -58,6 +58,7 @@ pub struct UsageRecord {
 pub struct UsageRecorder {
     inner: Mutex<RecorderState>,
     dir: PathBuf,
+    pub(super) daily: super::usage_daily::DailyReports,
     /// 保留天数（运行时可改），cleanup_old_logs 时读取。
     retention_days: std::sync::atomic::AtomicI64,
 }
@@ -83,6 +84,7 @@ impl UsageRecorder {
             }
         }
         Self {
+            daily: super::usage_daily::DailyReports::new(&dir),
             inner: Mutex::new(RecorderState {
                 current_date: None,
                 writer: None,
@@ -98,15 +100,29 @@ impl UsageRecorder {
     }
 
     /// 同步写入一条记录。失败仅 warn，不阻塞请求。
+    #[cfg(test)]
     pub fn record(&self, rec: &UsageRecord) {
-        let line = match serde_json::to_string(rec) {
+        self.record_grouped(rec, None);
+    }
+
+    pub fn record_grouped(&self, rec: &UsageRecord, group: Option<&str>) {
+        #[derive(Serialize)]
+        struct Logged<'a> {
+            #[serde(flatten)]
+            usage: &'a UsageRecord,
+            #[serde(rename = "routingGroup")]
+            group: &'a str,
+        }
+        let line = match serde_json::to_string(&Logged { usage: rec, group: group.unwrap_or("") }) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("usage_log 序列化失败: {}", e);
                 return;
             }
         };
-        let today = Local::now().date_naive();
+        let today = DateTime::parse_from_rfc3339(&rec.ts)
+            .map(|dt| dt.with_timezone(&Local).date_naive())
+            .unwrap_or_else(|_| Local::now().date_naive());
         let mut state = self.inner.lock();
         if state.current_date != Some(today) || state.writer.is_none() {
             // 切换到当日文件
@@ -128,7 +144,9 @@ impl UsageRecorder {
                 return;
             }
             // 立即 flush，保证崩溃时不丢失最近一条
-            let _ = w.flush();
+            if let Err(e) = w.flush() {
+                tracing::warn!("刷新 usage_log 失败: {}", e);
+            }
         }
     }
 
@@ -144,6 +162,28 @@ impl UsageRecorder {
             .store(days.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Only the final metadata check and unlink share the append lock.
+    pub(super) fn remove_archived_log(
+        &self,
+        date: NaiveDate,
+        bytes: u64,
+        modified: std::time::SystemTime,
+    ) -> anyhow::Result<()> {
+        let mut state = self.inner.lock();
+        if state.current_date == Some(date) {
+            if let Some(writer) = &mut state.writer {
+                writer.flush()?;
+            }
+            state.writer = None;
+            state.current_date = None;
+        }
+        let path = self.log_path(date);
+        let meta = path.metadata()?;
+        anyhow::ensure!(meta.len() == bytes && meta.modified()? == modified, "归档期间文件发生变化");
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
     /// 清理超过保留期的旧文件
     pub fn cleanup_old_logs(&self) {
         let cutoff = Local::now().date_naive() - Duration::days(self.retention_days());
@@ -157,9 +197,10 @@ impl UsageRecorder {
                 Err(_) => continue,
             };
             if let Some(date) = parse_usage_log_filename(&name) {
-                if date < cutoff {
-                    let _ = std::fs::remove_file(entry.path());
-                    tracing::info!("已清理过期 usage_log: {}", name);
+                if date < Local::now().date_naive() {
+                    if let Err(error) = self.daily.archive(date, (date < cutoff).then_some(self)) {
+                        tracing::warn!(%date, %error, "用量归档失败，保留原始日志");
+                    }
                 }
             }
         }
@@ -173,7 +214,7 @@ fn parse_usage_log_filename(name: &str) -> Option<NaiveDate> {
 }
 
 /// 单个时间桶的统计
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BucketStats {
     pub input_tokens: u64,
@@ -186,7 +227,7 @@ pub struct BucketStats {
 }
 
 impl BucketStats {
-    fn add(&mut self, rec: &UsageRecord) {
+    pub(super) fn add(&mut self, rec: &UsageRecord) {
         self.input_tokens += rec.input_tokens;
         self.output_tokens += rec.output_tokens;
         self.cache_creation_tokens += rec.cache_creation_tokens;
@@ -199,7 +240,7 @@ impl BucketStats {
     }
 
     /// 把另一个 stats 累加到自己上（用于 group 过滤后重新汇总）
-    fn add_stats(&mut self, other: &BucketStats) {
+    pub(super) fn add_stats(&mut self, other: &BucketStats) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
         self.cache_creation_tokens += other.cache_creation_tokens;

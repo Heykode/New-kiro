@@ -63,7 +63,7 @@ Telegram 讨论群组：[kiro.rs](https://t.me/+SXAjVkZDWFUyMWVl)
 - 客户端 Key 分发：Admin 面板生成 `sk-...` Key，支持独立启停、轮换、分组、统计，以及按积分或有效调用次数计费；鉴权不强制 Key 前缀。
 - **Admin UI**：概览、凭据管理、客户端 Key、请求日志四个主视图。
 - 代理能力：全局代理、凭据级代理、代理池、健康检查、轮询分配、在用代理自动检测与不可用时自动轮换。
-- **在线更新**：从 GitHub Release / Docker Hub 拉取新版本，支持镜像定时自动更新与手动回退。
+- **在线更新**：下载本仓库 GitHub Release 中的二进制文件，校验后暂存，支持回退到本地备份。私有 Release 需配置有读取权限的 GitHub Token。
 - **多平台发布**：GitHub Release 构建 Windows、Linux、macOS 和 Docker Hub 多架构镜像。
 
 <a id="quick-start"></a>
@@ -320,11 +320,14 @@ codex
 | `/admin` | 嵌入式 Web 管理界面 |
 | `/api/admin/credentials` | 凭据列表、新增、编辑、删除 |
 | `/api/admin/credentials/{id}/balance` | 查询单个凭据订阅 / 用量 |
-| `/api/admin/credentials/{id}/models` | 查询该凭据上游实际可用模型 |
+| `/api/admin/credentials/{id}/models` | 查询该凭据的上游模型目录；目录与对话成功是两项独立检查 |
+| `/api/admin/credentials/{id}/models/test` | POST，指定凭据的单次真实测试，失败不切换账号，可能产生用量 |
 | `/api/admin/models` | 使用账号池当前选中的可用凭据实时查询模型 |
-| `/api/admin/models/test` | 对指定模型发送真实的最小化请求并返回响应、耗时和 credit |
+| `/api/admin/models/test` | POST，账号池调度的真实测试，返回实际凭据 ID、响应、耗时和 credit；不验证客户端 Key |
 | `/api/admin/client-keys` | 客户端 Key 管理 |
 | `/api/admin/stats/*` | 用量统计 |
+| `/api/admin/stats/model-catalog` | 只读本地目录；可传 `credentialId` 读取单个账号的缓存详情 |
+| `/api/admin/stats/period-report` | 按服务端自然日汇总 JSONL 和日归档；`startDate`、`endDate` 均包含，最多 31 天，`by=account` 或 `by=key`，可筛选 `keyId` 和调用时的 `group` |
 | `/api/admin/traces` | 请求链路追踪查询 |
 | `/api/admin/proxy-pool` | 代理池 |
 | `/api/admin/proxy-pool/check-all` | 一轮完整巡检：检测在用代理、健康探测、凭据代理轮换 |

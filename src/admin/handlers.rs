@@ -219,7 +219,19 @@ pub async fn test_model(
     State(state): State<AdminState>,
     Json(request): Json<ModelTestRequest>,
 ) -> impl IntoResponse {
-    match state.service.test_model(request).await {
+    match state.service.test_model(request, None).await {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => error.into_http_response(),
+    }
+}
+
+/// Separate path so older servers never silently run a pool test instead.
+pub async fn test_credential_model(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+    Json(request): Json<ModelTestRequest>,
+) -> impl IntoResponse {
+    match state.service.test_model(request, Some(id)).await {
         Ok(response) => Json(response).into_response(),
         Err(error) => error.into_http_response(),
     }
@@ -1652,8 +1664,48 @@ pub async fn stats_credential_activity(State(state): State<AdminState>) -> impl 
     Json(state.usage_aggregator.query_credential_activity())
 }
 
-pub async fn stats_model_catalog(State(state): State<AdminState>) -> impl IntoResponse {
-    Json(state.service.model_catalog())
+#[derive(serde::Deserialize)]
+pub struct CatalogQuery {
+    #[serde(rename = "credentialId")]
+    credential_id: Option<u64>,
+}
+
+pub async fn stats_model_catalog(
+    State(state): State<AdminState>,
+    Query(query): Query<CatalogQuery>,
+) -> impl IntoResponse {
+    Json(state.service.model_catalog(query.credential_id))
+}
+
+pub async fn stats_period_report(
+    State(state): State<AdminState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    let dates = |field| parse_stats_date(params.get(field).map(String::as_str).unwrap_or(""), field);
+    let (start, end, key) = match (dates("startDate"), dates("endDate"), parse_key_id(&params)) {
+        (Ok(a), Ok(b), Ok(k)) if b >= a && (b - a).num_days() < 31 => (a, b, k),
+        _ => return stats_bad_request("报表日期或 Key 无效，最多选择 31 天".into()),
+    };
+    let by_key = match params.get("by").map(String::as_str) {
+        Some("key") => true,
+        Some("account") => false,
+        _ => return stats_bad_request("报表维度应为 key 或 account".into()),
+    };
+    let group = parse_group_filter(&params);
+    let Some(recorder) = state.service.usage_recorder.clone() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match tokio::task::spawn_blocking(move || {
+        recorder.daily.query(start, end, by_key, key, group.as_deref())
+    }).await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        error => {
+            if let Ok(Err(e)) = error {
+                tracing::warn!(error = %e, "用量归档读取失败");
+            }
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// GET /api/admin/stats/credential-pool-metrics

@@ -24,7 +24,7 @@ use crate::http_client::ProxyConfig;
 const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
 
 /// GitHub Releases 仓库 owner/repo。
-const GITHUB_REPO: &str = "Heykode/kiro-rs";
+pub(super) const GITHUB_REPO: &str = "Heykode/kiro-rs";
 
 /// release 包内（解压后）二进制文件名。Linux/macOS 是 `kiro-rs`，
 /// Windows 是 `kiro-rs.exe`。
@@ -77,65 +77,97 @@ fn platform_suffix() -> Result<&'static str, AdminServiceError> {
 }
 
 /// 期望的 release archive 文件名，例如 `kiro-rs-0.3.0-Linux-musl-x64.tar.gz`。
-fn archive_filename(version: &str) -> Result<String, AdminServiceError> {
+pub(super) fn archive_filename(version: &str) -> Result<String, AdminServiceError> {
     let v = version.trim().trim_start_matches('v');
-    if v.is_empty() {
+    if !v.starts_with(|c: char| c.is_ascii_digit())
+        || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        || v.len() > 100
+    {
         return Err(AdminServiceError::InternalError(
-            "版本号为空，无法定位 release 资产".to_string(),
+            "版本号无效，无法定位 release 资产".to_string(),
         ));
     }
     Ok(format!("kiro-rs-{}-{}", v, platform_suffix()?))
 }
 
-/// 下载并校验某个 release 版本的二进制压缩包，把内部的 `kiro-rs` 提取到 `dest`。
-///
-/// `proxy` 为 `Some` 时所有 HTTP 请求走该代理（与项目其它出站路径一致）。
-/// 下载并校验某个 release 版本的二进制压缩包，把内部的 `kiro-rs` 提取到 `dest`。
-///
-/// `proxy` 为 `Some` 时所有 HTTP 请求走该代理（与项目其它出站路径一致）。
-/// `github_token` 不为空时给所有请求带上 `Authorization: Bearer <token>`，
-/// 把 GitHub API 限流从匿名 60/h 提升到认证 5000/h。
+/// Authenticated updates use the GitHub asset API, not the browser download link.
 pub async fn download_release_binary(
     version: &str,
     proxy: Option<&ProxyConfig>,
     github_token: Option<&str>,
     dest: &Path,
 ) -> Result<(), AdminServiceError> {
-    let archive = archive_filename(version)?;
-    let base = format!(
-        "https://github.com/{}/releases/download/v{}",
-        GITHUB_REPO,
-        version.trim().trim_start_matches('v')
-    );
-    let archive_url = format!("{}/{}", base, archive);
-    let checksums_url = format!("{}/SHA256SUMS.txt", base);
-
     let client = build_http_client(proxy)?;
-    let token = github_token.and_then(|t| {
-        let trimmed = t.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
+    let api = format!("https://api.github.com/repos/{GITHUB_REPO}/releases");
+    let token = github_token.map(str::trim).filter(|t| !t.is_empty());
+    stage_release(&client, &api, version, token, dest).await
+}
+
+#[derive(serde::Deserialize)]
+struct Release {
+    tag_name: String,
+    assets: Vec<Asset>,
+}
+
+#[derive(serde::Deserialize)]
+struct Asset {
+    name: String,
+    id: u64,
+}
+
+struct DownloadDir(PathBuf);
+
+impl Drop for DownloadDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn stage_release(
+    client: &reqwest::Client,
+    api: &str,
+    version: &str,
+    token: Option<&str>,
+    dest: &Path,
+) -> Result<(), AdminServiceError> {
+    let archive = archive_filename(version)?;
+    let tag = format!("v{}", version.trim().trim_start_matches('v'));
+    let (archive_url, checksums_url) = if let Some(token) = token {
+        let release: Release = client.get(format!("{api}/tags/{tag}"))
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .send().await.and_then(reqwest::Response::error_for_status)
+            .map_err(|e| AdminServiceError::InternalError(format!("读取发布信息失败: {}", e.without_url())))?
+            .json().await.map_err(|_| AdminServiceError::InternalError("发布信息格式错误".into()))?;
+        if release.tag_name != tag {
+            return Err(AdminServiceError::InternalError("发布版本不匹配".into()));
         }
-    });
+        let asset = |name: &str| {
+            let mut matches = release.assets.iter().filter(|a| a.name == name);
+            match (matches.next(), matches.next()) {
+                (Some(a), None) if a.id > 0 => Ok(format!("{api}/assets/{}", a.id)),
+                _ => Err(AdminServiceError::InternalError(format!("缺少或重复的发布文件: {name}"))),
+            }
+        };
+        (asset(&archive)?, asset("SHA256SUMS.txt")?)
+    } else {
+        let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
+        (format!("{base}/{archive}"), format!("{base}/SHA256SUMS.txt"))
+    };
 
     // 下载到临时目录，确保失败时不会污染 exe 所在目录
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "kiro-rs-update-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    fs::create_dir_all(&tmp_dir).map_err(|e| {
+    let tmp_dir = std::env::temp_dir().join(format!("kiro-rs-update-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&tmp_dir).map_err(|e| {
         AdminServiceError::InternalError(format!("创建更新临时目录失败: {}", e))
     })?;
+    let _cleanup = DownloadDir(tmp_dir.clone());
     let archive_path = tmp_dir.join(&archive);
 
-    download_to_file(&client, &archive_url, token.as_deref(), &archive_path).await?;
+    download_to_file(client, &archive_url, token, &archive_path).await?;
     verify_checksum(
-        &client,
+        client,
         &checksums_url,
-        token.as_deref(),
+        token,
         &archive,
         &archive_path,
     )
@@ -148,21 +180,42 @@ pub async fn download_release_binary(
     extract_archive(&archive_path, &extract_dir)?;
 
     let extracted = locate_binary(&extract_dir)?;
-    // 复制到调用方指定的目标位置（通常是 exe 所在目录的临时文件，方便原子替换）
-    fs::copy(&extracted, dest).map_err(|e| {
-        AdminServiceError::InternalError(format!("拷贝新二进制失败: {}", e))
-    })?;
-    set_executable(dest)?;
+    let tmp = dest.with_file_name(format!(".kiro-stage-{}", uuid::Uuid::new_v4()));
+    let result = (|| {
+        fs::copy(&extracted, &tmp).map_err(|e| AdminServiceError::InternalError(format!("暂存失败: {e}")))?;
+        set_executable(&tmp)?;
+        let digest = sha256_file(&tmp)?;
+        fs::rename(&tmp, dest).map_err(|e| AdminServiceError::InternalError(format!("暂存替换失败: {e}")))?;
+        crate::common::fs::write_atomic(&receipt_path(dest), digest)
+            .map_err(|e| AdminServiceError::InternalError(format!("写入暂存校验值失败: {e}")))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
 
-    // 清理临时目录（失败仅记录，不影响主流程）
-    let _ = fs::remove_dir_all(&tmp_dir);
-    Ok(())
+fn receipt_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(".sha256");
+    PathBuf::from(s)
+}
+
+/// Detect truncated or changed staging files before reuse. This local receipt
+/// is not a release signature; the archive checksum is checked before extraction.
+pub(super) fn staged_matches(path: &Path) -> bool {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return false;
+    }
+    let Ok(expected) = fs::read_to_string(receipt_path(path)) else { return false };
+    sha256_file(path).is_ok_and(|actual| actual == expected)
 }
 
 pub(super) fn build_http_client(
     proxy: Option<&ProxyConfig>,
 ) -> Result<reqwest::Client, AdminServiceError> {
     let mut builder = reqwest::Client::builder()
+        .https_only(true)
         .user_agent("kiro-rs-updater")
         .timeout(std::time::Duration::from_secs(180));
     if let Some(config) = proxy.filter(|p| !p.url.trim().is_empty()) {
@@ -187,12 +240,12 @@ async fn download_to_file(
     token: Option<&str>,
     dest: &Path,
 ) -> Result<(), AdminServiceError> {
-    let mut req = client.get(url);
+    let mut req = client.get(url).header("Accept", "application/octet-stream");
     if let Some(t) = token {
-        req = req.header("Authorization", format!("Bearer {}", t));
+        req = req.bearer_auth(t);
     }
     let resp = req.send().await.map_err(|e| {
-        AdminServiceError::InternalError(format!("下载 {} 失败: {}", url, e))
+        AdminServiceError::InternalError(format!("下载失败: {}", e.without_url()))
     })?;
     if !resp.status().is_success() {
         return Err(AdminServiceError::InternalError(format!(
@@ -232,12 +285,12 @@ async fn verify_checksum(
     archive_name: &str,
     archive_path: &Path,
 ) -> Result<(), AdminServiceError> {
-    let mut req = client.get(checksums_url);
+    let mut req = client.get(checksums_url).header("Accept", "application/octet-stream");
     if let Some(t) = token {
-        req = req.header("Authorization", format!("Bearer {}", t));
+        req = req.bearer_auth(t);
     }
     let resp = req.send().await.map_err(|e| {
-        AdminServiceError::InternalError(format!("下载 SHA256SUMS.txt 失败: {}", e))
+        AdminServiceError::InternalError(format!("下载 SHA256SUMS.txt 失败: {}", e.without_url()))
     })?;
     if !resp.status().is_success() {
         return Err(AdminServiceError::InternalError(format!(
@@ -374,9 +427,12 @@ fn locate_binary(root: &Path) -> Result<PathBuf, AdminServiceError> {
                 AdminServiceError::InternalError(format!("枚举目录项失败: {}", e))
             })?;
             let path = entry.path();
-            if path.is_dir() {
+            let kind = entry.file_type().map_err(|e| {
+                AdminServiceError::InternalError(format!("读取归档文件类型失败: {e}"))
+            })?;
+            if kind.is_dir() {
                 stack.push(path);
-            } else if path
+            } else if kind.is_file() && path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(|n| n == target)
@@ -416,6 +472,9 @@ fn set_executable(_path: &Path) -> Result<(), AdminServiceError> {
 /// "rename current → backup; rename staged → current" 的两步流程，
 /// 保证任何一步失败都能回滚。
 pub fn install_binary(exe: &Path, staged: &Path) -> Result<(), AdminServiceError> {
+    if !staged_matches(staged) {
+        return Err(AdminServiceError::InternalError("暂存文件校验失败，请重新下载".into()));
+    }
     let backup = backup_path(exe);
     // 旧的 backup 留着没用，先清掉。
     let _ = fs::remove_file(&backup);
@@ -434,6 +493,7 @@ pub fn install_binary(exe: &Path, staged: &Path) -> Result<(), AdminServiceError
             e
         )));
     }
+    let _ = fs::remove_file(receipt_path(staged));
     Ok(())
 }
 

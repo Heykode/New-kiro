@@ -785,13 +785,20 @@ function CredentialCardImpl({
   const moreMenu = (
     <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild>
-        <Button size="icon" variant="ghost" className="h-8 w-8 hover:bg-accent" title="更多操作">
+        <Button size="icon" variant="ghost" className="h-8 w-8 hover:bg-accent" title="更多操作" aria-label={`凭据 #${credential.id} 更多操作`}>
           <MoreHorizontal className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-48">
         <DropdownMenuItem asChild>
           <a href={`#/costs?credential=${credential.id}`}>查看账号成本</a>
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          onSelect={() => setShowBalanceDialog(true)}
+          disabled={credential.disabled || isThrottled}
+        >
+          <Wallet className="mr-2 h-4 w-4" />
+          查看余额与模型
         </DropdownMenuItem>
         <DropdownMenuItem
           onSelect={(e) => {

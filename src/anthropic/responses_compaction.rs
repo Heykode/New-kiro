@@ -320,7 +320,7 @@ async fn run_attempt(
         &anthropic_req.messages,
         anthropic_req.tools.as_deref(),
     ) as i32;
-    let mut hook = UsageRecordHook::from_state(&state, key_ctx.key_id, model.to_string());
+    let mut hook = UsageRecordHook::from_state(&state, key_ctx.key_id, key_ctx.group.clone(), model.to_string());
     hook.count_call = false;
     let cache_usage = match state.cache_meter.as_ref() {
         Some(cache) => {

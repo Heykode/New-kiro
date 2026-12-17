@@ -199,6 +199,9 @@ export async function getCredentialBalance(id: number): Promise<BalanceResponse>
 // 获取凭据当前可用的模型列表（实时查询上游并更新服务端缓存）
 export async function getCredentialModels(id: number): Promise<AvailableModelsResponse> {
   const { data } = await api.get<AvailableModelsResponse>(`/credentials/${id}/models`)
+  if (data?.id !== id || !Array.isArray(data.models)) {
+    throw new Error('模型目录与指定账号不符或响应无效。')
+  }
   return data
 }
 
@@ -209,12 +212,16 @@ export async function getCurrentCredentialModels(): Promise<AvailableModelsRespo
 }
 
 // 对所选模型发送真实的最小请求；超时时间略长于服务端的 90 秒上限
-export async function testModel(modelId: string): Promise<ModelTestResponse> {
+export async function testModel({ modelId, credentialId }: { modelId: string; credentialId: number | null }): Promise<ModelTestResponse> {
   const { data } = await api.post<ModelTestResponse>(
-    '/models/test',
+    credentialId === null ? '/models/test' : `/credentials/${credentialId}/models/test`,
     { modelId },
     { timeout: 100000 },
   )
+  if (data?.modelId !== modelId || !Number.isSafeInteger(data.credentialId) ||
+    (credentialId !== null && data.credentialId !== credentialId)) {
+    throw new Error('返回的账号或模型与测试目标不符，无法确认成功。')
+  }
   return data
 }
 

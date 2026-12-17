@@ -95,7 +95,31 @@ export async function getByKey(time: StatsTimeFilter, filter?: StatsFilter): Pro
   return data
 }
 
-export async function getModelCatalog() {
-  const { data } = await api.get<import('@/lib/model-catalog').CatalogRow[]>('/stats/model-catalog')
+export async function getModelCatalog(credentialId?: number) {
+  const { data } = await api.get<import('@/lib/model-catalog').CatalogRow[]>('/stats/model-catalog', { params: { credentialId } })
+  return data
+}
+
+export interface PeriodUsage {
+  rows: Array<Omit<CredentialDistribution, 'email' | 'credentialId'> & { id: number; credits: number }>
+  coveredDays: string[]
+  missingDays: string[]
+  invalidRecords: number
+  unknownGroupCalls: number
+  asOf: string
+}
+
+export async function getPeriodReport(time: StatsTimeFilter, by: 'account' | 'key', filter: StatsFilter) {
+  const { data } = await api.get<PeriodUsage>('/stats/period-report', {
+    params: { ...statsParams(time, filter), by },
+    timeout: 60000,
+  })
+  if (!Array.isArray(data?.rows) || !data.rows.every(row => Number.isFinite(row.credits) && row.credits >= 0 &&
+      [row.calls, row.errors, row.id, row.inputTokens, row.outputTokens, row.cacheCreationTokens, row.cacheReadTokens]
+        .every(n => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0)) ||
+      !Array.isArray(data.coveredDays) || !Array.isArray(data.missingDays) || !data.asOf ||
+      !Number.isSafeInteger(data.unknownGroupCalls) || !Number.isSafeInteger(data.invalidRecords)) {
+    throw new Error('用量归档响应无效')
+  }
   return data
 }

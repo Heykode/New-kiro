@@ -274,7 +274,10 @@ async fn main() {
             let day = std::time::Duration::from_secs(24 * 3600);
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             loop {
-                recorder.cleanup_old_logs();
+                let logs = recorder.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || logs.cleanup_old_logs()).await {
+                    tracing::warn!(%error, "用量日志归档任务失败");
+                }
                 if let Some(ts) = &trace_store {
                     ts.cleanup();
                 }

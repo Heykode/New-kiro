@@ -1398,6 +1398,24 @@ pub struct ManagerSnapshot {
 struct ModelCacheEntry {
     response: ListAvailableModelsResponse,
     refreshed_at: Instant,
+    previous_ids: Option<Vec<String>>,
+    refresh_failed: bool,
+}
+
+pub(crate) struct CatalogSnapshot {
+    pub models: Vec<String>,
+    pub previous_ids: Option<Vec<String>>,
+    pub refresh_failed: bool,
+    pub age_secs: u64,
+    pub stale: bool,
+    pub details: Option<ListAvailableModelsResponse>,
+}
+
+fn catalog_ids(response: &ListAvailableModelsResponse) -> Vec<String> {
+    let mut ids = response.models.iter().map(|m| m.model_id.clone()).collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1932,14 +1950,18 @@ impl MultiTokenManager {
     }
 
     /// Only inspect the existing catalog; opening the admin console must not send requests.
-    pub(crate) fn model_catalog_snapshot(&self, id: u64) -> Option<(Vec<String>, u64, bool)> {
+    pub(crate) fn model_catalog_snapshot(&self, id: u64, details: bool) -> Option<CatalogSnapshot> {
         let cache = self.model_cache.lock();
         let entry = cache.get(&id)?;
         let age = entry.refreshed_at.elapsed();
-        let mut models: Vec<_> = entry.response.models.iter().map(|m| m.model_id.clone()).collect();
-        models.sort_unstable();
-        models.dedup();
-        Some((models, age.as_secs(), age >= self.model_cache_ttl()))
+        Some(CatalogSnapshot {
+            models: catalog_ids(&entry.response),
+            previous_ids: entry.previous_ids.clone(),
+            refresh_failed: entry.refresh_failed,
+            age_secs: age.as_secs(),
+            stale: age >= self.model_cache_ttl(),
+            details: details.then(|| entry.response.clone()),
+        })
     }
 
     fn cached_model_response(
@@ -2049,6 +2071,14 @@ impl MultiTokenManager {
                     if self.get_suspended_detection_enabled() {
                         self.report_suspended_for_request(id, None, None);
                     }
+                } else {
+                    let generations = self.model_cache_generations.lock();
+                    if generation == generations.get(&id).copied().unwrap_or(0)
+                        && let Some(entry) = self.model_cache.lock().get_mut(&id)
+                        && epoch == self.model_cache_epoch.load(Ordering::Relaxed)
+                    {
+                        entry.refresh_failed = true;
+                    }
                 }
                 return Err(error);
             }
@@ -2058,9 +2088,12 @@ impl MultiTokenManager {
         if generation == generations.get(&id).copied().unwrap_or(0) {
             let mut cache = self.model_cache.lock();
             if epoch == self.model_cache_epoch.load(Ordering::Relaxed) {
+                let previous_ids = cache.get(&id).map(|old| catalog_ids(&old.response));
                 cache.insert(
                     id,
                     ModelCacheEntry {
+                        previous_ids,
+                        refresh_failed: false,
                         response: response.clone(),
                         refreshed_at: Instant::now(),
                     },
@@ -2361,12 +2394,15 @@ impl MultiTokenManager {
     /// 在选择阶段同时通过检查后全部写入窗口。返回 `false` 表示额度已被其它请求
     /// 抢先占用，调用方应重新选择凭据。
     fn record_request(&self, id: u64) -> bool {
-        let now = Instant::now();
-        let window = StdDuration::from_secs(RPM_WINDOW_SECS);
         let mut entries = self.entries.lock();
         let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
             return false;
         };
+        self.reserve_request(entry, Instant::now())
+    }
+
+    fn reserve_request(&self, entry: &mut CredentialEntry, now: Instant) -> bool {
+        let window = StdDuration::from_secs(RPM_WINDOW_SECS);
         if !self.account_rpm_limit_enabled.load(Ordering::Relaxed) {
             if !entry.rpm_window.is_empty() {
                 entry.rpm_window.clear();
@@ -2594,6 +2630,56 @@ impl MultiTokenManager {
         self.acquire_context_impl(model, group, session, true)
             .await
             .map(|(context, _, route)| (context, route))
+    }
+
+    /// A diagnostic must fail closed. Never change the current account, heal,
+    /// or switch to a different credential if the requested one is unavailable.
+    pub(super) async fn acquire_diagnostic_context(
+        &self,
+        id: u64,
+        model: Option<&str>,
+        group: Option<&str>,
+    ) -> anyhow::Result<(CallContext, RouteDecision)> {
+        let unavailable = || NoAvailableCredentialsError::new(format!("指定凭据 #{id} 当前不可用"));
+        let check = |entry: &CredentialEntry, now| -> anyhow::Result<()> {
+            if self.entry_available_for_request(entry, model, group, now) {
+                return Ok(());
+            }
+            if let Some(wait) = self.rpm_retry_after_secs(std::slice::from_ref(entry), model, group, now) {
+                return Err(UpstreamRateLimitError::local_rpm_limit(wait).into());
+            }
+            if !entry.disabled && group_matches(&entry.credentials.groups, group)
+                && let Some(wait) = entry.throttled_until.and_then(|t| t.checked_duration_since(now))
+            {
+                return Err(UpstreamRateLimitError::new(Some(wait.as_secs_f64().ceil().to_string())).into());
+            }
+            Err(unavailable().into())
+        };
+        let (credentials, counter) = {
+            let entries = self.entries.lock();
+            let entry = entries.iter().find(|e| e.id == id).ok_or_else(unavailable)?;
+            check(entry, Instant::now())?;
+            (entry.credentials.clone(), Arc::clone(&entry.in_flight))
+        };
+        let mut ctx = match self.try_ensure_token(id, &credentials).await {
+            Ok(ctx) => ctx,
+            Err(e) if e.is::<RefreshSupersededError>() => return Err(unavailable().into()),
+            Err(e) => {
+                self.handle_token_refresh_error(id, e)?;
+                return Err(unavailable().into());
+            }
+        };
+        // The account could have been disabled, removed, replaced or throttled while waiting.
+        let mut entries = self.entries.lock();
+        let entry = entries.iter_mut().find(|e| e.id == id && Arc::ptr_eq(&counter, &e.in_flight))
+            .ok_or_else(unavailable)?;
+        let now = Instant::now();
+        check(entry, now)?;
+        if !self.reserve_request(entry, now) {
+            return Err(UpstreamRateLimitError::local_rpm_limit(1).into());
+        }
+        ctx._in_flight = Some(Arc::new(InFlightGuard::new(counter)));
+        Ok((ctx, RouteDecision::none()))
     }
 
     /// 记录「该凭据成功服务了该会话」，供下一轮粘性命中。
@@ -8709,6 +8795,8 @@ mod tests {
         manager.model_cache.lock().insert(
             id,
             ModelCacheEntry {
+                previous_ids: None,
+                refresh_failed: false,
                 response: model_response(models),
                 refreshed_at: Instant::now(),
             },
@@ -8723,6 +8811,8 @@ mod tests {
         manager.model_cache.lock().insert(
             1,
             ModelCacheEntry {
+                previous_ids: None,
+                refresh_failed: false,
                 response: model_response(&["glm-5"]),
                 refreshed_at: Instant::now() - StdDuration::from_secs(2),
             },
@@ -8736,6 +8826,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_keeps_two_successful_observations_across_failure() {
+        let manager = balanced_manager(vec![grouped_cred("fixture", &[])]);
+        seed_model_cache(&manager, 1, &["old", "old"]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        manager.set_test_models_fetcher(test_fetcher(calls.clone(), |_| async {
+            Ok(model_response(&["new"]))
+        }));
+        manager.get_available_models_for(1).await.unwrap();
+        let snapshot = manager.model_catalog_snapshot(1, false).unwrap();
+        assert!(snapshot.details.is_none() && !snapshot.refresh_failed);
+        manager.set_test_models_fetcher(test_fetcher(calls.clone(), |_| async {
+            anyhow::bail!("offline")
+        }));
+        assert!(manager.get_available_models_for(1).await.is_err());
+        let snapshot = manager.model_catalog_snapshot(1, true).unwrap();
+        assert!(snapshot.refresh_failed);
+        assert_eq!(snapshot.models, vec!["new"]);
+        assert_eq!(snapshot.previous_ids.unwrap(), vec!["old"]);
+        assert_eq!(snapshot.details.unwrap().models[0].model_id, "new");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn suspended_catalog_clears_stale_data_and_blocks_new_probes() {
         let manager = balanced_manager(vec![grouped_cred("fixture", &[])]);
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -8744,7 +8857,7 @@ mod tests {
         }));
         seed_model_cache(&manager, 1, &["fixture"]);
         assert!(manager.get_available_models_for(1).await.is_err());
-        assert!(manager.model_catalog_snapshot(1).is_none());
+        assert!(manager.model_catalog_snapshot(1, false).is_none());
         assert!(manager.get_available_models_for(1).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(manager.available_count(), 0);
