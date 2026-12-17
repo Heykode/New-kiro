@@ -50,7 +50,7 @@ Telegram 讨论群组：[kiro.rs](https://t.me/+SXAjVkZDWFUyMWVl)
 - 自动 token 刷新：支持刷新后回写 `credentials.json`。
 - **多凭据调度**：`priority` 固定优先级和 `balanced` 均衡分配。
 - **故障转移**：凭据失败、额度用尽、账号级 429 限流冷却、token 失效强制刷新。
-- **profileArn 策略**：流式端点与 MCP（WebSearch）按账号类型注入真实 ARN 或 Builder ID 占位 ARN；列表查询单独识别 Builder ID；余额查询跳过占位 ARN。
+- **profileArn 策略**：流式端点与 MCP（WebSearch）按账号类型注入真实 ARN 或 Builder ID 占位 ARN；列表查询单独识别 Builder ID；`kiro` 域名下，来源明确且无专属 Profile 的 Builder ID 使用服务 Profile 查询额度，查询区域仍按账号选择。
 - **可切换上游域名**：对话 / MCP 可发往 `q.{region}.amazonaws.com`（默认）或新版 Kiro 客户端使用的 `runtime.{region}.kiro.dev`，Admin 面板热切换。
 - **端点抽象**：按凭据选择 `ide` 或 `cli` endpoint。
 - **工具调用**：支持 `tool_use` / `tool_result` 配对、工具名缩短与反向映射。
@@ -506,7 +506,9 @@ Admin API（均使用现有 Admin 鉴权）：
 
 Enterprise / IdC 账号在流式调用前会按需调用 `ListAvailableProfiles` 解析真实 `profileArn`，成功后写回凭据。纯 Builder ID/free 账号没有 Enterprise profile 时，会回退到官方 IDE 使用的 Builder ID 占位 ARN，以避免流式端点缺少 `profileArn` 返回 400。
 
-上游对这类账号的 `ListAvailableProfiles` 固定返回 403 `AWS Builder ID is not supported for this operation`，该结果按「无 Enterprise profile」处理：不再请求另一区域，并在进程内标记已解析，后续请求不再重复查询（避免每个请求首字前多出两次串行握手）。
+上游对 `ListAvailableProfiles` 返回 403 `AWS Builder ID is not supported for this operation` 时，该结果按「无 Enterprise profile」处理：不再请求另一区域，并在进程内标记已解析，后续请求不再重复查询。该结果不能用来判断额度或对话是否可用。
+
+在 `kiro` 管理域名查询余额时，来源明确且无专属 Profile 的 Builder ID 账号直接使用 `GetUsageLimits` JSON 接口，无需先查企业 Profile。仅当服务端返回 404、405 或 415 时尝试原 REST 接口；权限拒绝和限流不会触发协议切换。`amazonaws` 域名仍从 REST 查询开始。REST 仅在这类 Builder ID 遇到特定 400 Profile 参数错误时，才在同一区域补发带服务 Profile 的请求。已有专属 Profile 或只有 IdC 自动占位值的账号不套用此规则。
 
 #### Social 登录
 

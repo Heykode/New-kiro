@@ -36,6 +36,10 @@ use crate::model::config::{ApiDomain, Config, ToolCompatibilityMode};
 #[path = "token_manager_tool_compatibility_tests.rs"]
 mod tool_compatibility_tests;
 
+#[cfg(test)]
+#[path = "balance_tests.rs"]
+mod balance_tests;
+
 /// 检查 Token 是否在指定时间内过期
 pub(crate) fn is_token_expiring_within(
     credentials: &KiroCredentials,
@@ -573,6 +577,35 @@ fn model_list_profile_arn(credentials: &KiroCredentials) -> Option<&str> {
     })
 }
 
+/// 普通 IdC 也会自动填入占位值，不能据此认定为 Builder ID。
+/// 仅在来源明确、没有冲突的登录信息且没有账号专属 Profile 时使用服务 Profile。
+fn uses_builder_balance_profile(credentials: &KiroCredentials) -> bool {
+    is_builder_id_without_profile(credentials)
+        && credentials.auth_method.as_deref().is_none_or(|method| {
+            crate::kiro::model::credentials::canonicalize_auth_method_value(method)
+                .eq_ignore_ascii_case("idc")
+        })
+        && credentials.start_url.as_deref().map(str::trim).is_none_or(|url| {
+            url.is_empty() || url == crate::kiro::auth::idc::BUILDER_ID_START_URL
+        })
+}
+
+fn uses_builder_usage_rpc(credentials: &KiroCredentials, domain: ApiDomain) -> bool {
+    domain == ApiDomain::Kiro && uses_builder_balance_profile(credentials)
+}
+
+fn is_balance_profile_error(status: u16, body: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let json = serde_json::from_str::<serde_json::Value>(body).ok();
+    let message = json.as_ref().and_then(|v| v.get("message")?.as_str()).unwrap_or(body);
+    matches!(
+        message.trim().trim_end_matches('.').to_ascii_lowercase().as_str(),
+        "invalid profilearn" | "profilearn is required" | "profilearn is required for this request"
+    )
+}
+
 /// 判断带真实 profileArn 的用量请求是否应回退到旧版无 ARN 形态。
 ///
 /// 上游对不同租户的灰度行为不一致：有的租户缺 ARN 返回 403，有的租户
@@ -634,68 +667,90 @@ pub(crate) async fn get_usage_limits(
     token: &str,
     proxy: Option<&ProxyConfig>,
 ) -> anyhow::Result<UsageLimitsResponse> {
-    match get_usage_limits_with_version(
+    tracing::debug!("正在获取使用额度信息...");
+
+    let client = if uses_builder_usage_rpc(credentials, api_domain) {
+        crate::http_client::build_client_no_redirect(proxy, 60, config.tls_backend)?
+    } else {
+        build_client(proxy, 60, config.tls_backend)?
+    };
+    fetch_usage_limits(
         credentials,
         config,
         api_domain,
         token,
-        proxy,
-        USAGE_API_KIRO_VERSION,
+        &client,
+        reqwest::RequestBuilder::send,
     )
     .await
-    {
-        Ok(data) => Ok(data),
-        Err((true, first_err)) => {
-            let latest = crate::kiro::kiro_version::effective(&config.kiro_version);
-            if latest == USAGE_API_KIRO_VERSION {
-                return Err(first_err);
-            }
-            tracing::info!(
-                old_version = USAGE_API_KIRO_VERSION,
-                new_version = %latest,
-                "getUsageLimits 遇到上游版本淘汰（FEATURE_NOT_SUPPORTED），自动切换新版 Kiro UA 重试"
-            );
-            get_usage_limits_with_version(credentials, config, api_domain, token, proxy, &latest)
-                .await
-                .map_err(|(_, err)| err)
-        }
-        Err((false, err)) => Err(err),
-    }
 }
 
-async fn get_usage_limits_with_version(
+async fn fetch_usage_limits<F, Fut>(
     credentials: &KiroCredentials,
     config: &Config,
     api_domain: ApiDomain,
     token: &str,
-    proxy: Option<&ProxyConfig>,
-    kiro_version: &str,
-) -> Result<UsageLimitsResponse, (bool, anyhow::Error)> {
-    tracing::debug!("正在获取使用额度信息...");
-
-    // getUsageLimits 仅在 us-east-1 / eu-central-1 提供服务，
-    // 依据凭据 SSO 区域选择主端点，403 时回退到另一个端点。
+    client: &reqwest::Client,
+    mut send: F,
+) -> anyhow::Result<UsageLimitsResponse>
+where
+    F: FnMut(reqwest::RequestBuilder) -> Fut,
+    Fut: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+{
+    // 保留管理接口的区域选择规则；旧 REST 接口仍有独立的 403 回退逻辑。
     let sso_region = credentials.effective_auth_region(config);
     let candidates = rest_api_region_candidates(sso_region);
+    // OpenCodex #5937：服务 Profile 不代表账号所在区域，也不写回账号。
+    // Kiro 的 JSON 接口在查询串和请求体中都接收这三个参数。
+    if uses_builder_usage_rpc(credentials, api_domain) {
+        let host = api_domain.management_host(candidates[0]);
+        let profile = credentials.streaming_profile_arn();
+        let profile = profile.as_deref().ok_or(BuilderBalanceProfileRejected)?;
+        let request = client
+            .post(format!("https://{host}/"))
+            .query(&[
+                ("origin", "AI_EDITOR"),
+                ("isEmailRequired", "true"),
+                ("profileArn", profile),
+            ])
+            .bearer_auth(token)
+            .header("content-type", "application/x-amz-json-1.0")
+            .header("accept", "application/json")
+            .header("x-amz-target", "AmazonCodeWhispererService.GetUsageLimits")
+            .header("x-amzn-codewhisperer-optout", "true")
+            .json(&serde_json::json!({
+                "origin": "AI_EDITOR", "isEmailRequired": true, "profileArn": profile,
+            }));
+        let response = send(request).await.map_err(reqwest::Error::without_url)?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response.json().await.map_err(reqwest::Error::without_url)?);
+        }
+        // 仅当端点明确不支持此路径、方法或内容类型，才回到原有 REST 查询。
+        // 身份、权限、限流或服务端错误不能解释为协议不兼容。
+        match status.as_u16() {
+            404 | 405 | 415 => {}
+            429 => return Err(UpstreamRateLimitError::from_headers(response.headers()).into()),
+            400 if is_balance_profile_error(400, &response.text().await.unwrap_or_default()) => {
+                return Err(BuilderBalanceProfileRejected.into());
+            }
+            _ => bail!("获取使用额度失败: {status}"),
+        }
+    }
+
     let machine_id = machine_id::generate_from_credentials(credentials, config);
     let os_name = &config.system_version;
     let node_version = &config.node_version;
 
-    // 构建 User-Agent headers
-    let user_agent = format!(
-        "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
-        os_name, node_version, kiro_version, machine_id
-    );
-    let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
-
-    let client = build_client(proxy, 60, config.tls_backend).map_err(|e| (false, e))?;
-
-    let attempts = rest_api_attempts(credentials.effective_profile_arn(), &candidates);
-
-    let mut last_error: Option<String> = None;
-    for (idx, (region, profile_arn)) in attempts.iter().enumerate() {
+    let latest = crate::kiro::kiro_version::effective(&config.kiro_version);
+    query_usage_limits(credentials, &candidates, &latest, |region, profile_arn, kiro_version| {
+        let user_agent = format!(
+            "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
+            os_name, node_version, kiro_version, machine_id
+        );
+        let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
         let host = api_domain.management_host(region);
-        let url = usage_limits_url(&host, *profile_arn);
+        let url = usage_limits_url(&host, profile_arn);
 
         let mut request = client
             .get(&url)
@@ -711,71 +766,90 @@ async fn get_usage_limits_with_version(
             request = request.header("tokentype", token_type);
         }
 
-        let response = request.send().await.map_err(|e| (false, e.into()))?;
+        send(request)
+    }).await
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("上游拒绝该 Builder ID 的余额查询参数，无法确认余额。此错误不能判断账号或模型是否可用。")]
+pub(crate) struct BuilderBalanceProfileRejected;
+
+async fn query_usage_limits<F, Fut>(
+    credentials: &KiroCredentials,
+    candidates: &[&'static str],
+    latest: &str,
+    mut send: F,
+) -> anyhow::Result<UsageLimitsResponse>
+where
+    F: FnMut(&str, Option<&str>, &str) -> Fut,
+    Fut: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+{
+    let mut attempts = rest_api_attempts(credentials.effective_profile_arn(), candidates)
+        .into_iter().peekable();
+    let mut kiro_version = USAGE_API_KIRO_VERSION;
+    let mut retry = None;
+    while let Some((region, profile_arn)) = retry.take().or_else(|| attempts.next()) {
+        let response = send(region, profile_arn, kiro_version).await.map_err(reqwest::Error::without_url)?;
 
         let status = response.status();
-        let rate_limit_error = (status.as_u16() == 429)
-            .then(|| UpstreamRateLimitError::from_headers(response.headers()));
+        if status.as_u16() == 429 {
+            return Err(UpstreamRateLimitError::from_headers(response.headers()).into());
+        }
         if status.is_success() {
-            let data: UsageLimitsResponse =
-                response.json().await.map_err(|e| (false, e.into()))?;
-            return Ok(data);
+            return Ok(response.json().await.map_err(reqwest::Error::without_url)?);
         }
 
         let body_text = response.text().await.unwrap_or_default();
-        if let Some(error) = rate_limit_error {
-            return Err((false, error.into()));
-        }
-
         if is_unsupported_kiro_version(status.as_u16(), &body_text) {
-            return Err((
-                true,
-                anyhow::anyhow!(
-                    "当前 Kiro IDE 版本 ({}) 已不被上游支持: {} {}",
-                    kiro_version,
-                    status,
-                    body_text
-                ),
-            ));
+            if kiro_version == latest {
+                bail!("获取使用额度失败：当前 Kiro IDE 版本已不被上游支持");
+            }
+            tracing::info!(old_version = kiro_version, new_version = latest, "用新版本重试当前用量请求");
+            kiro_version = latest;
+            if profile_arn == Some(BUILDER_ID_PROFILE_ARN) {
+                // 已经补发过，版本重试只重放当前参数。
+                retry = Some((region, profile_arn));
+            } else {
+                // 其余请求保留原版本切换流程，包括重新使用真实 Profile。
+                attempts = rest_api_attempts(credentials.effective_profile_arn(), candidates)
+                    .into_iter().peekable();
+            }
+            continue;
         }
 
-        // 带 ARN 遇到租户兼容性错误时回退：带 profileArn → 不带 → 备用区域端点。
-        // 无 ARN 请求的 403 仍需保留原有的跨区域回退行为。
-        let should_try_next = status.as_u16() == 403
-            || should_retry_usage_api_without_profile_arn(
-                status.as_u16(),
-                &body_text,
-                *profile_arn,
-            );
-        if should_try_next && idx + 1 < attempts.len() {
+        if uses_builder_balance_profile(credentials)
+            && is_balance_profile_error(status.as_u16(), &body_text)
+        {
+            if profile_arn.is_some() {
+                return Err(BuilderBalanceProfileRejected.into());
+            }
+            retry = Some((region, Some(BUILDER_ID_PROFILE_ARN)));
+            continue;
+        }
+        // 补发后直接返回结果，不能再次降级或切换区域。
+        let should_try_next = profile_arn != Some(BUILDER_ID_PROFILE_ARN)
+            && (status.as_u16() == 403
+                || should_retry_usage_api_without_profile_arn(status.as_u16(), &body_text, profile_arn));
+        if should_try_next && attempts.peek().is_some() {
             tracing::debug!(
                 "getUsageLimits 在 {} 返回 {}（profileArn={}），尝试下一候选",
                 region,
                 status,
                 profile_arn.is_some()
             );
-            last_error = Some(format!("{} {}", status, body_text));
             continue;
         }
 
         let error_msg = match status.as_u16() {
             401 => "认证失败，Token 无效或已过期",
             403 => "权限不足，无法获取使用额度",
-            429 => "请求过于频繁，已被限流",
             500..=599 => "服务器错误，AWS 服务暂时不可用",
             _ => "获取使用额度失败",
         };
-        return Err((false, anyhow::anyhow!("{}: {} {}", error_msg, status, body_text)));
+        bail!("{}: {} {}", error_msg, status, body_text);
     }
 
-    // 所有候选端点均失败（理论上循环内已 return / bail，此处为兜底）
-    Err((
-        false,
-        anyhow::anyhow!(
-            "权限不足，无法获取使用额度: {}",
-            last_error.unwrap_or_else(|| "无可用端点".to_string())
-        ),
-    ))
+    bail!("无法获取使用额度：无可用端点")
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -4788,20 +4862,22 @@ impl MultiTokenManager {
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?
         };
 
-        // Enterprise / IdC 账号必须带真实 profileArn，先解析回填；
-        // 失败不阻断查询，由 get_usage_limits 内部按候选表回退。
-        match self.resolve_profile_arn_for(id, &token).await {
-            Ok(Some(arn)) => credentials.profile_arn = Some(arn),
-            Ok(None) => {}
-            Err(error) => {
-                tracing::debug!("凭据 #{} 查询用量前解析 profileArn 失败: {}", id, error)
+        let api_domain = self.api_domain();
+        // Builder ID 没有企业 Profile。额度查询不应先探测无关的企业列表。
+        if !uses_builder_usage_rpc(&credentials, api_domain) {
+            match self.resolve_profile_arn_for(id, &token).await {
+                Ok(Some(arn)) => credentials.profile_arn = Some(arn),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!("凭据 #{} 查询用量前解析 profileArn 失败: {}", id, error)
+                }
             }
         }
 
         let global_proxy = self.proxy.lock().clone();
         let effective_proxy = credentials.effective_proxy(global_proxy.as_ref());
         let usage_limits =
-            get_usage_limits(&credentials, &self.config, self.api_domain(), &token, effective_proxy.as_ref()).await?;
+            get_usage_limits(&credentials, &self.config, api_domain, &token, effective_proxy.as_ref()).await?;
 
         if let Some((used, limit)) = usage_limits.credit_totals_at(Utc::now().timestamp() as f64) {
             self.observe_first_balance(id, used, limit);
@@ -9180,8 +9256,8 @@ mod tests {
     }
 
     #[test]
-    fn test_usage_rest_urls_omit_builder_id_placeholder() {
-        // BuilderID 占位符不发送：这些账号沿用不带 profileArn 的老式请求
+    fn test_usage_rest_urls_omit_unattributed_builder_id_placeholder() {
+        // 只有占位符，缺少登录来源：仍沿用不带 profileArn 的老式请求。
         use crate::kiro::model::credentials::BUILDER_ID_PROFILE_ARN;
 
         let credentials = KiroCredentials {

@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 适配 Builder ID 的额度查询（参考 [OpenCodex #5937](https://github.com/lidge-jun/opencodex/pull/5937)）。使用 `kiro` 域名且账号来源明确、没有专属 Profile 时，直接用服务 Profile 查询，不再先请求企业 Profile 列表。缺少额度明细时显示查询失败，不将其当作零用量。
+
 ## [0.10.0] - 2026-12-17
 
 这是 New kiro 首个独立维护版本，基于 Kiro.rs v0.9.11。重点改进模型查询、批量导入、账号调度和用量核对。

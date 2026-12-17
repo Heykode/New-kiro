@@ -574,6 +574,41 @@ pub struct BalanceResponse {
     pub overage_capability_raw: Option<String>,
 }
 
+impl BalanceResponse {
+    /// 只有可计算的额度明细才是有效余额；仅有重置时间不代表用量为零。
+    pub(crate) fn from_usage(
+        id: u64,
+        usage: &crate::kiro::model::usage_limits::UsageLimitsResponse,
+        now: f64,
+    ) -> Option<Self> {
+        let (current_usage, usage_limit) = usage.credit_totals_at(now)?;
+        // 开启超额时保留负的剩余额度及大于 100% 的使用率。
+        let usage_percentage = if usage_limit > 0.0 {
+            current_usage / usage_limit * 100.0
+        } else {
+            0.0
+        };
+        if !usage_percentage.is_finite() {
+            return None;
+        }
+        Some(Self {
+            id,
+            subscription_title: usage.subscription_title().map(str::to_owned),
+            current_usage,
+            usage_limit,
+            remaining: usage_limit - current_usage,
+            usage_percentage,
+            next_reset_at: usage.next_reset_at(),
+            overage_enabled: usage.overage_enabled(),
+            overage_capable: usage.overage_capable(),
+            overage_capability_raw: usage
+                .subscription_info
+                .as_ref()
+                .and_then(|s| s.overage_capability.clone()),
+        })
+    }
+}
+
 // ============ 可用模型查询 ============
 
 /// 某个凭据当前可用的模型列表响应
