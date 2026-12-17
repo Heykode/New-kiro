@@ -18,7 +18,7 @@ pub(super) fn inject_system_instruction(
     payload: &mut MessagesRequest,
     legacy_schema: Option<Value>,
 ) -> Option<Value> {
-    append_schema_instruction(payload.output_config.as_ref(), &mut payload.system, legacy_schema)
+    append_schema_instruction(payload.output_config.as_ref(), &mut payload.system, legacy_schema, payload.tools.as_deref())
 }
 
 /// `inject_system_instruction` 的底层实现；count_tokens 也用它，使估算包含注入的指令。
@@ -26,10 +26,15 @@ pub(super) fn append_schema_instruction(
     output_config: Option<&OutputConfig>,
     system: &mut Option<Vec<SystemMessage>>,
     legacy_schema: Option<Value>,
+    tools: Option<&[super::types::Tool]>,
 ) -> Option<Value> {
     let schema = output_config.and_then(OutputConfig::json_schema).cloned().or(legacy_schema)?;
+    let mut text = system_instruction(&schema);
+    if tools.unwrap_or_default().iter().any(super::websearch::is_native_web_search_tool) {
+        text.insert_str(0, "Tool calls are allowed before the final response. Only the final answer must match this format.\n");
+    }
     system.get_or_insert_with(Vec::new).push(SystemMessage {
-        text: system_instruction(&schema),
+        text,
         cache_control: None,
     });
     Some(schema)
@@ -49,6 +54,10 @@ pub(super) fn rewrite_message_json(body: &mut Value, schema: &Value, model: &str
     let Some(content) = body.get_mut("content").and_then(Value::as_array_mut) else {
         return false;
     };
+    rewrite_content(content, schema, model)
+}
+
+pub(super) fn rewrite_content(content: &mut Vec<Value>, schema: &Value, model: &str) -> bool {
     let is_text = |block: &Value| block.get("type").and_then(Value::as_str) == Some("text");
     let text: String = content
         .iter()

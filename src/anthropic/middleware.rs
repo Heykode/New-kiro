@@ -35,6 +35,7 @@ pub struct KeyContext {
 /// 应用共享状态
 #[derive(Clone)]
 pub struct AppState {
+    pub(super) search_history: super::search_policy::SearchHistory,
     /// Kiro Provider（可选，用于实际 API 调用）
     /// 内部使用 MultiTokenManager，已支持线程安全的多凭据管理
     pub kiro_provider: Option<Arc<KiroProvider>>,
@@ -73,6 +74,7 @@ impl AppState {
         tool_compatibility_mode: crate::model::config::ToolCompatibilityMode,
     ) -> Self {
         Self {
+            search_history: Default::default(),
             kiro_provider: None,
             extract_thinking,
             tool_compatibility_mode,

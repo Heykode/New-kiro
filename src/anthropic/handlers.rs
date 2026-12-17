@@ -612,8 +612,9 @@ fn request_has_no_credentials(
     provider: &crate::kiro::provider::KiroProvider,
     payload: &MessagesRequest,
     group: Option<&str>,
+    direct_search: bool,
 ) -> bool {
-    if websearch::has_web_search_tool(payload) {
+    if direct_search {
         return !provider.token_manager().has_available_credentials(None, group);
     }
     super::converter::map_model(&payload.model).is_some_and(|model| {
@@ -1214,7 +1215,7 @@ pub async fn post_messages(
     JsonExtractor(payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
     post_messages_with_native_reasoning(
-        State(state), Extension(key_ctx), MessagesJson(payload, None), MessageSource::Messages,
+        State(state), Extension(key_ctx), MessagesJson(payload, None), MessageSource::Messages, false,
     )
     .await
 }
@@ -1226,6 +1227,7 @@ pub(super) async fn post_messages_with_native_reasoning(
     Extension(key_ctx): Extension<KeyContext>,
     MessagesJson(mut payload, legacy_schema): MessagesJson<MessagesRequest>,
     source: MessageSource,
+    model_search: bool,
 ) -> Response {
     let request_started = Instant::now();
     let client_effort = super::converter::describe_client_effort(&payload);
@@ -1276,7 +1278,10 @@ pub(super) async fn post_messages_with_native_reasoning(
     let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
 
     // 检查是否有可用凭据（无可用账号直接返回 401，避免创建 tracer 和写入日志）
-    if request_has_no_credentials(&provider, &payload, key_ctx.group.as_deref()) {
+    let pure_search = websearch::has_web_search_tool(&payload);
+    let direct_search = pure_search && !model_search && legacy_schema.is_none()
+        && payload.output_config.as_ref().and_then(|c| c.json_schema()).is_none();
+    if request_has_no_credentials(&provider, &payload, key_ctx.group.as_deref(), direct_search) {
         tracing::warn!(
             model = %payload.model,
             group = ?key_ctx.group,
@@ -1294,10 +1299,14 @@ pub(super) async fn post_messages_with_native_reasoning(
         return resp;
     }
 
-    warn_structured_output_with_web_search(&payload, legacy_schema.is_some());
+    let policy = match prepare_search_policy(&state, &key_ctx, payload.tools.as_deref(), &mut payload.messages) {
+        Ok(policy) => policy,
+        Err(response) => return response,
+    };
+    let structured_schema = inject_system_instruction(&mut payload, legacy_schema);
 
     // 检查是否为 WebSearch 请求
-    if websearch::has_web_search_tool(&payload) {
+    if direct_search {
         tracing::info!("检测到 WebSearch 工具，路由到 WebSearch 处理");
 
         // 估算输入 tokens
@@ -1312,6 +1321,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             provider,
             &payload,
             input_tokens,
+            &policy,
             key_ctx.group.as_deref(),
         )
         .await;
@@ -1335,11 +1345,9 @@ pub(super) async fn post_messages_with_native_reasoning(
 
     let payload_stream = payload.stream;
     let extract_thinking = thinking_output(&payload, state.extract_thinking, source);
-    // Mixed-tools (web_search + exec...) case: web_search coexists with other tools and falls onto the normal chat path,
-    // where the upstream may return a tool_use with name=web_search. Take the internal agentic loop: search internally and feed the results back.
-    if websearch::has_web_search_among_tools(&payload) {
+    if pure_search || websearch::has_web_search_among_tools(&payload) {
         tracing::info!(
-            "detected mixed tools containing web_search, entering the web_search agentic loop"
+            "entering the web_search agentic loop"
         );
         let tracer = std::sync::Arc::new(RequestTracer::new(
             &state,
@@ -1381,12 +1389,12 @@ pub(super) async fn post_messages_with_native_reasoning(
             key_ctx.key_id,
             state.custom_headers.clone(),
             ws_fallback,
+            super::websearch_loop::SearchOptions {
+                policy, structured_schema, messages: source == MessageSource::Messages,
+            },
         )
         .await;
     }
-
-    // output_config.format=json_schema：Kiro 无原生字段，注入 schema 指令，响应侧再提取改写。
-    let structured_schema = inject_system_instruction(&mut payload, legacy_schema);
 
     // 转换请求
     let convert_start = Instant::now();
@@ -2899,23 +2907,22 @@ fn override_thinking_from_model_name(payload: &mut MessagesRequest) {
     }
 }
 
-/// web_search 路径（纯 web_search 与混合工具循环）暂不支持结构化输出：请求按普通方式处理，
-/// 这里只记一条 warn，避免调用方拿到自由文本却无从排查。
-fn warn_structured_output_with_web_search(payload: &MessagesRequest, legacy: bool) {
-    let wants_schema = legacy || payload
-        .output_config
-        .as_ref()
-        .and_then(|config| config.json_schema())
-        .is_some();
-    if wants_schema
-        && (websearch::has_web_search_tool(payload)
-            || websearch::has_web_search_among_tools(payload))
-    {
-        tracing::warn!(
-            model = %payload.model,
-            "structured output: output_config.format is not supported together with web_search; the reply is returned unchanged"
-        );
-    }
+fn wants_model_search(headers: &HeaderMap) -> bool {
+    headers.get("x-web-search-mode").and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("model"))
+}
+
+fn prepare_search_policy(
+    state: &AppState, key: &KeyContext, tools: Option<&[super::types::Tool]>,
+    messages: &mut [super::types::Message],
+) -> Result<super::search_policy::SearchPolicy, Response> {
+    let policy = super::search_policy::SearchPolicy::new(
+        tools, &state.search_history, key.key_id, key.group.as_deref(),
+    ).map_err(|reason| (
+        StatusCode::BAD_REQUEST, Json(ErrorResponse::new("invalid_request_error", reason)),
+    ).into_response())?;
+    policy.restore(messages);
+    Ok(policy)
 }
 
 /// 旧版 output_format 独立保留。不能为它创建 output_config，否则会隐式开启 high
@@ -2965,7 +2972,8 @@ where
 ///
 /// 计算消息的 token 数量
 pub async fn count_tokens(
-    Extension(_key_ctx): Extension<KeyContext>,
+    State(state): State<AppState>,
+    Extension(key_ctx): Extension<KeyContext>,
     MessagesJson(mut payload, legacy_schema): MessagesJson<CountTokensRequest>,
 ) -> impl IntoResponse {
     tracing::info!(
@@ -2974,8 +2982,11 @@ pub async fn count_tokens(
         "Received POST /v1/messages/count_tokens request"
     );
 
+    if let Err(response) = prepare_search_policy(&state, &key_ctx, payload.tools.as_deref(), &mut payload.messages) {
+        return response;
+    }
     // 与 /v1/messages 一致：结构化输出注入的 schema 指令也要计入
-    append_schema_instruction(payload.output_config.as_ref(), &mut payload.system, legacy_schema);
+    append_schema_instruction(payload.output_config.as_ref(), &mut payload.system, legacy_schema, payload.tools.as_deref());
 
     let total_tokens = token::count_all_tokens(
         payload.model,
@@ -2986,7 +2997,7 @@ pub async fn count_tokens(
 
     Json(CountTokensResponse {
         input_tokens: total_tokens.max(1) as i32,
-    })
+    }).into_response()
 }
 
 #[cfg(test)]
@@ -2995,7 +3006,7 @@ pub async fn post_messages_cc(
     Extension(key_ctx): Extension<KeyContext>,
     JsonExtractor(payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
-    post_messages_cc_inner(State(state), Extension(key_ctx), MessagesJson(payload, None)).await
+    post_messages_cc_inner(State(state), Extension(key_ctx), MessagesJson(payload, None), false).await
 }
 
 /// POST /cc/v1/messages
@@ -3003,6 +3014,7 @@ async fn post_messages_cc_inner(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
     MessagesJson(mut payload, legacy_schema): MessagesJson<MessagesRequest>,
+    model_search: bool,
 ) -> Response {
     let request_started = Instant::now();
     let client_effort = super::converter::describe_client_effort(&payload);
@@ -3042,7 +3054,10 @@ async fn post_messages_cc_inner(
     let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
 
     // 检查是否有可用凭据（无可用账号直接返回 401，避免创建 tracer 和写入日志）
-    if request_has_no_credentials(&provider, &payload, key_ctx.group.as_deref()) {
+    let pure_search = websearch::has_web_search_tool(&payload);
+    let direct_search = pure_search && !model_search && legacy_schema.is_none()
+        && payload.output_config.as_ref().and_then(|c| c.json_schema()).is_none();
+    if request_has_no_credentials(&provider, &payload, key_ctx.group.as_deref(), direct_search) {
         tracing::warn!(
             model = %payload.model,
             group = ?key_ctx.group,
@@ -3060,10 +3075,14 @@ async fn post_messages_cc_inner(
         return resp;
     }
 
-    warn_structured_output_with_web_search(&payload, legacy_schema.is_some());
+    let policy = match prepare_search_policy(&state, &key_ctx, payload.tools.as_deref(), &mut payload.messages) {
+        Ok(policy) => policy,
+        Err(response) => return response,
+    };
+    let structured_schema = inject_system_instruction(&mut payload, legacy_schema);
 
     // 检查是否为 WebSearch 请求
-    if websearch::has_web_search_tool(&payload) {
+    if direct_search {
         tracing::info!("检测到 WebSearch 工具，路由到 WebSearch 处理");
 
         // 估算输入 tokens
@@ -3078,6 +3097,7 @@ async fn post_messages_cc_inner(
             provider,
             &payload,
             input_tokens,
+            &policy,
             key_ctx.group.as_deref(),
         )
         .await;
@@ -3096,11 +3116,9 @@ async fn post_messages_cc_inner(
 
     let payload_stream = payload.stream;
     let extract_thinking = thinking_output(&payload, state.extract_thinking, MessageSource::Messages);
-    // Mixed-tools (web_search + exec...) case: web_search coexists with other tools and falls onto the normal chat path,
-    // where the upstream may return a tool_use with name=web_search. Take the internal agentic loop: search internally and feed the results back.
-    if websearch::has_web_search_among_tools(&payload) {
+    if pure_search || websearch::has_web_search_among_tools(&payload) {
         tracing::info!(
-            "detected mixed tools containing web_search, entering the web_search agentic loop"
+            "entering the web_search agentic loop"
         );
         let tracer = std::sync::Arc::new(RequestTracer::new(
             &state,
@@ -3142,12 +3160,12 @@ async fn post_messages_cc_inner(
             key_ctx.key_id,
             state.custom_headers.clone(),
             ws_fallback,
+            super::websearch_loop::SearchOptions {
+                policy, structured_schema, messages: true,
+            },
         )
         .await;
     }
-
-    // output_config.format=json_schema：Kiro 无原生字段，注入 schema 指令，响应侧再提取改写。
-    let structured_schema = inject_system_instruction(&mut payload, legacy_schema);
 
     // 转换请求
     let convert_start = Instant::now();
@@ -3398,7 +3416,7 @@ pub async fn post_messages_route(
 ) -> Response {
     fill_session_metadata_from_headers(&mut payload.0, &headers);
     post_messages_with_native_reasoning(
-        State(state), Extension(key_ctx), payload, MessageSource::Messages,
+        State(state), Extension(key_ctx), payload, MessageSource::Messages, wants_model_search(&headers),
     ).await
 }
 
@@ -3410,7 +3428,7 @@ pub async fn post_messages_cc_route(
     mut payload: MessagesJson<MessagesRequest>,
 ) -> Response {
     fill_session_metadata_from_headers(&mut payload.0, &headers);
-    post_messages_cc_inner(State(state), Extension(key_ctx), payload).await
+    post_messages_cc_inner(State(state), Extension(key_ctx), payload, wants_model_search(&headers)).await
 }
 
 #[cfg(test)]
@@ -3536,7 +3554,7 @@ mod tests {
             ).await.unwrap();
             assert_eq!(message.output_config.as_ref().unwrap().effort, "low");
             assert_eq!(inject_system_instruction(&mut message, legacy), expected);
-            assert_eq!(append_schema_instruction(count.output_config.as_ref(), &mut count.system, count_legacy), expected);
+            assert_eq!(append_schema_instruction(count.output_config.as_ref(), &mut count.system, count_legacy, count.tools.as_deref()), expected);
             assert_eq!(json!(message.system), json!(count.system));
         }
     }
@@ -3553,13 +3571,13 @@ mod tests {
         };
         let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]});
         let mut with_format = request(json!({"format": {"type": "json_schema", "schema": schema}}));
-        assert!(append_schema_instruction(with_format.output_config.as_ref(), &mut with_format.system, None).is_some());
+        assert!(append_schema_instruction(with_format.output_config.as_ref(), &mut with_format.system, None, with_format.tools.as_deref()).is_some());
         let system = with_format.system.as_ref().unwrap();
         assert_eq!(system.len(), 1);
         assert!(system[0].text.contains("\"ok\""));
         // 不带 format：不注入
         let mut plain = request(json!({"effort": "high"}));
-        assert!(append_schema_instruction(plain.output_config.as_ref(), &mut plain.system, None).is_none());
+        assert!(append_schema_instruction(plain.output_config.as_ref(), &mut plain.system, None, plain.tools.as_deref()).is_none());
         assert!(plain.system.is_none());
         // output_config 不会被转发给外部 count_tokens API
         assert!(serde_json::to_value(&with_format).unwrap().get("output_config").is_none());

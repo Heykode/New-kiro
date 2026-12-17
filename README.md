@@ -732,7 +732,7 @@ Messages 的用户消息、历史和 `tool_result` 支持 `source.type=base64`�
 
 ### 结构化输出（`output_config.format`）
 
-Kiro 上游没有原生的结构化输出字段，因此 `output_config.format = {"type":"json_schema","schema":{...}}` 通过「提示词注入 + 响应提取」实现（`/v1/messages`、`/cc/v1/messages`）：schema 以系统提示追加到请求末尾，响应中最后一个合法且符合 schema 的 JSON 会替换 text 内容（模型通常先说明理由再给结论）（校验支持 `type`、`required`、`properties`、`additionalProperties`、`enum`、`const`、`items`、`anyOf`/`oneOf`/`allOf`、本地 `$ref`，其它关键字忽略）。该模式下流式响应会缓冲到结束后再一次性输出；找不到合规 JSON 时原样返回并记录一条不含内容的 warn。`format` 不会转发给 Kiro；未带 `format` 的请求行为不变。暂不覆盖 Chat Completions / Responses 适配层和 web_search（含混合工具循环），带 web_search 工具时原样返回并记录一条 warn。`/v1/messages/count_tokens` 带同样的 `output_config.format` 时，估算会包含注入的 schema 指令。
+Kiro 上游没有原生的结构化输出字段，因此 `output_config.format = {"type":"json_schema","schema":{...}}` 通过「提示词注入 + 响应提取」实现（`/v1/messages`、`/cc/v1/messages`）：schema 以系统提示追加到请求末尾，响应中最后一个合法且符合 schema 的 JSON 会替换 text 内容（模型通常先说明理由再给结论）（校验支持 `type`、`required`、`properties`、`additionalProperties`、`enum`、`const`、`items`、`anyOf`/`oneOf`/`allOf`、本地 `$ref`，其它关键字忽略）。该模式下流式响应会缓冲到结束后再一次性输出；找不到合规 JSON 时原样返回并记录一条不含内容的 warn。`format` 不会转发给 Kiro；未带 `format` 的请求行为不变。支持与 WebSearch 一起使用，仅在模型正常结束时提取最终 JSON，保留搜索过程、思考块与客户端工具调用。Chat Completions / Responses 适配层不在该格式的支持范围内。`/v1/messages/count_tokens` 带同样的 `output_config.format` 时，估算会包含注入的 schema 指令。
 
 结构化输出的校验最多执行 100,000 步；超限后停止提取，并返回此前已找到的合规值，若没有则保留原始回复并记录告警。
 
@@ -778,7 +778,13 @@ Kiro 上游没有原生的结构化输出字段，因此 `output_config.format =
 }
 ```
 
-纯 web_search 请求会直接走上游 MCP 搜索接口。混合工具场景下，如果上游返回只包含 `web_search` 的工具调用，`kiro-rs` 会内部调用同一套 MCP 搜索接口，把结果作为 tool_result 喂回上游，直到上游停止搜索或达到轮数限制；其它工具调用会原样返回给客户端。
+在 `/v1/messages` 和 `/cc/v1/messages` 上，纯搜索请求默认直接调用 MCP。发送请求头 `x-web-search-mode: model` 或指定 JSON Schema 时，模型会根据上下文决定是否搜索、搜索词和最终回答，可能产生额外模型用量。混合工具场景下，如果上游返回只包含 `web_search` 的工具调用，`kiro-rs` 会内部调用同一套 MCP 搜索接口，把结果作为 tool_result 喂回上游，直到上游停止搜索或达到轮数限制；其它工具调用会原样返回给客户端。
+
+- 在原生搜索工具中设置 `allowed_domains` 和 `blocked_domains`，网关按结果网址过滤域名和子域名，黑名单优先。模型和客户端均只能看到过滤后的搜索结果。
+- 普通流式回答会提前发送可确定的正文。需要校验 JSON、解析工具标签或等待拒答回退时会缓冲。按轮保留 Kiro 返回的原生签名，缺少签名时保留原有摘要行为。
+- 模型在正文用 Markdown 链接明确引用本轮搜索结果时，网关可附加来源和摘要，流式使用 `citations_delta`。引用索引和搜索结果的 `encrypted_content` 是本实例生成的记录标识。
+- 后续请求带回原有助手搜索结果块时，网关核对入口 Key、账号分组、网址和标题，再向模型提供历史摘要。记录仅保存在本实例内存中，最多 1024 条，有效期 24 小时。服务重启、容量淘汰或校验失败时忽略该记录，仍保留普通对话内容。
+- MCP 返回工具失败、错误的请求 ID 或损坏的结果时会报错。明确的无结果响应按空搜索处理。
 
 MCP 搜索请求通过 `x-amzn-kiro-profile-arn` 头携带 profileArn，取值规则与对话请求相同（真实 ARN，或 Builder ID / Social 占位 ARN；API Key 凭据不发送）。上游 `/mcp` 缺少该头会返回 400 `profileArn is required for this request.`，表现为客户端收到 502 `Upstream API request failed.`。
 

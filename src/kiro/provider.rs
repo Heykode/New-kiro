@@ -332,6 +332,7 @@ impl KiroProvider {
     }
 
     /// 发送 MCP API 请求（WebSearch 等工具调用）
+    #[cfg(test)]
     pub async fn call_mcp(
         &self,
         request_body: &str,
@@ -352,13 +353,13 @@ impl KiroProvider {
     pub(crate) async fn call_mcp_with_trace<T>(
         &self,
         request_body: &str,
-        sink: &dyn TraceSink,
+        sink: Option<&dyn TraceSink>,
         group: Option<&str>,
-        validate: fn(&str) -> anyhow::Result<T>,
+        validate: impl FnOnce(&str) -> anyhow::Result<T> + Send,
         is_benign_error: fn(&anyhow::Error) -> bool,
     ) -> anyhow::Result<T> {
         let result = self
-            .call_mcp_with_retry(request_body, Some(sink), group)
+            .call_mcp_with_retry(request_body, sink, group)
             .await?;
         let _in_flight = result.in_flight;
         let status = result.response.status().as_u16();
@@ -366,7 +367,7 @@ impl KiroProvider {
             Ok(body) => body,
             Err(e) => {
                 Self::emit_attempt(
-                    Some(sink),
+                    sink,
                     result.attempt,
                     result.credential_id,
                     result.endpoint,
@@ -385,9 +386,9 @@ impl KiroProvider {
             .as_ref()
             .err()
             .filter(|_| validation_outcome != outcome::SUCCESS)
-            .map(|e| format!("{}: {}", e, body));
+            .map(ToString::to_string);
         Self::emit_attempt(
-            Some(sink),
+            sink,
             result.attempt,
             result.credential_id,
             result.endpoint,

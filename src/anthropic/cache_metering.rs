@@ -3344,6 +3344,8 @@ mod tests {
                 input_schema: schema,
                 tool_type: None,
                 max_uses: None,
+                allowed_domains: None,
+                blocked_domains: None,
                 cache_control: None,
             });
         }
@@ -3733,6 +3735,8 @@ mod tests {
                 description: "desc".to_string(),
                 input_schema: schema,
                 max_uses: None,
+                allowed_domains: None,
+                blocked_domains: None,
                 cache_control: None,
             }
         };
