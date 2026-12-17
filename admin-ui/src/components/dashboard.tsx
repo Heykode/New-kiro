@@ -60,7 +60,7 @@ function GithubIcon({ className }: { className?: string }) {
     </svg>
   );
 }
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { storage, type CredentialView } from "@/lib/storage";
 import { Card, CardContent } from "@/components/ui/card";
@@ -94,7 +94,6 @@ import { BatchImportDialog } from "@/components/batch-import-dialog";
 import { BatchEditCredentialDialog } from "@/components/batch-edit-credential-dialog";
 import { IdcLoginDialog } from "@/components/idc-login-dialog";
 import { SocialLoginDialog } from "@/components/social-login-dialog";
-import { KamImportDialog } from "@/components/kam-import-dialog";
 import {
   BatchVerifyDialog,
   type VerifyResult,
@@ -162,7 +161,6 @@ import {
   overageFailureMessage,
 } from "@/lib/utils";
 import type {
-  BalanceResponse,
   CredentialActivity,
   CredentialQueryParams,
   CredentialStatusItem,
@@ -331,9 +329,6 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     current: 0,
     total: 0,
   });
-  const [balanceMap, setBalanceMap] = useState<
-    Map<number, { data: BalanceResponse; updatedAt: number }>
-  >(new Map());
   const [loadingBalanceIds, setLoadingBalanceIds] = useState<Set<number>>(
     new Set(),
   );
@@ -499,6 +494,29 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
 
   const queryClient = useQueryClient();
   const { data, isLoading, error, refetch } = useCredentials(credentialQueryParams);
+  const importTrigger = useRef<HTMLButtonElement>(null);
+  const fetchBalance = useCallback((id: number) => queryClient.fetchQuery({
+    queryKey: ["credential-balance", id], queryFn: () => getCredentialBalance(id), retry: false, staleTime: 0,
+  }), [queryClient]);
+  // 仅订阅当前页已有的请求结果，打开列表不触发任何额外余额请求。
+  const balances = useQueries({
+    queries: (data?.credentials ?? []).map(({ id }) => ({
+      queryKey: ["credential-balance", id], queryFn: () => getCredentialBalance(id), enabled: false,
+    })),
+    combine: (results) => results.map(r => ({ value: r.data, updated: r.dataUpdatedAt, error: r.isError })),
+  });
+  const { balanceMap, failedBalances } = useMemo(() => {
+    const balanceMap = new Map<number, { data: import("@/types/api").BalanceResponse; updatedAt: number }>();
+    const failedBalances = new Set<number>();
+    data?.credentials.forEach((c, i) => {
+      const q = balances[i];
+      if (q?.error) failedBalances.add(c.id);
+      if (q?.value?.id !== c.id) return;
+      const updatedAt = q.value.observedAt ?? q.updated / 1000;
+      if (updatedAt > (c.balanceUpdatedAt ?? 0)) balanceMap.set(c.id, { data: q.value, updatedAt });
+    });
+    return { balanceMap, failedBalances };
+  }, [balances, data?.credentials]);
   const { mutate: deleteCredential } = useDeleteCredential();
   const { mutate: resetFailure } = useResetFailure();
   const { data: loadBalancingData, isLoading: isLoadingMode } =
@@ -602,6 +620,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       out = out.filter(
         (c) =>
           (c.sourceChannel ?? "").toLowerCase().includes(q) ||
+          String(c.metadata?.tags?.value ?? "").toLowerCase().includes(q) ||
           (c.email ?? "").toLowerCase().includes(q),
       );
     }
@@ -871,18 +890,10 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
 
   useEffect(() => {
     if (!data?.credentials) {
-      setBalanceMap(new Map());
       setLoadingBalanceIds(new Set());
       return;
     }
     const validIds = new Set(data.credentials.map((c) => c.id));
-    setBalanceMap((prev) => {
-      const next = new Map<number, { data: BalanceResponse; updatedAt: number }>();
-      prev.forEach((v, id) => {
-        if (validIds.has(id)) next.set(id, v);
-      });
-      return next.size === prev.size ? prev : next;
-    });
     setLoadingBalanceIds((prev) => {
       if (prev.size === 0) return prev;
       const next = new Set<number>();
@@ -1174,14 +1185,8 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
           return n;
         });
         try {
-          const balance = await getCredentialBalance(id);
+          await fetchBalance(id);
           s++;
-          const updatedAt = Math.floor(Date.now() / 1000);
-          setBalanceMap((prev) => {
-            const n = new Map(prev);
-            n.set(id, { data: balance, updatedAt });
-            return n;
-          });
         } catch {
           f++;
         } finally {
@@ -1213,13 +1218,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       return n;
     });
     try {
-      const balance = await getCredentialBalance(id);
-      const updatedAt = Math.floor(Date.now() / 1000);
-      setBalanceMap((prev) => {
-        const n = new Map(prev);
-        n.set(id, { data: balance, updatedAt });
-        return n;
-      });
+      await fetchBalance(id);
       queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
       toast.success("余额已刷新");
     } catch (err) {
@@ -1231,7 +1230,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
         return n;
       });
     }
-  }, [queryClient]);
+  }, [queryClient, fetchBalance]);
 
   const handleBatchVerify = async () => {
     if (selectedIds.size === 0) {
@@ -1271,7 +1270,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
           return n;
         });
         try {
-          const balance = await getCredentialBalance(id);
+          const balance = await fetchBalance(id);
           successCount++;
           setVerifyResults((prev) => {
             const n = new Map(prev);
@@ -1471,14 +1470,8 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
         return n;
       });
       try {
-        const balance = await getCredentialBalance(id);
+        await fetchBalance(id);
         s++;
-        const updatedAt = Math.floor(Date.now() / 1000);
-        setBalanceMap((prev) => {
-          const n = new Map(prev);
-          n.set(id, { data: balance, updatedAt });
-          return n;
-        });
       } catch {
         f++;
       } finally {
@@ -2099,7 +2092,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
               {/* 导入 / 登录折叠菜单 */}
               <DropdownMenu modal={false}>
                 <DropdownMenuTrigger asChild>
-                  <Button
+                  <Button ref={importTrigger}
                     size="sm"
                     variant="outline"
                     className="w-full sm:w-auto"
@@ -2108,7 +2101,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                     登录 / 导入 / 导出
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
+                <DropdownMenuContent align="end" className="max-h-[70dvh] overflow-y-auto">
                   <DropdownMenuLabel>登录</DropdownMenuLabel>
                   <DropdownMenuItem
                     onSelect={() => setSocialLoginDialogOpen(true)}
@@ -2402,7 +2395,14 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                 <Server className="h-5 w-5" />
               </div>
               <p className="text-sm text-muted-foreground">
-                暂无凭据，点击右上角“添加凭据”开始
+                暂无凭据，选择添加方式
+              </p>
+              <div className="mt-4 flex flex-wrap gap-2 justify-center">
+                <Button onClick={() => setSocialLoginDialogOpen(true)}>网页登录</Button>
+                <Button variant="outline" onClick={() => setAddDialogOpen(true)}>手动添加</Button>
+                <Button variant="outline" onClick={() => setBatchImportDialogOpen(true)}>导入文件</Button>
+              </div>
+              <p className="sr-only">支持 JSON 和 KAM
               </p>
             </CardContent>
           </Card>
@@ -2587,6 +2587,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                         balanceMap.get(credential.id)?.updatedAt ??
                         credential.balanceUpdatedAt
                       }
+                      balanceFailed={failedBalances.has(credential.id)}
                       balanceStale={
                         !balanceMap.has(credential.id) &&
                         Boolean(credential.balanceStale)
@@ -2780,12 +2781,15 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       )}
       {batchImportDialogOpen && (
         <BatchImportDialog
+          trigger={importTrigger}
+          privacyMode={privacyMode}
           open={batchImportDialogOpen}
           onOpenChange={setBatchImportDialogOpen}
         />
       )}
       {batchEditDialogOpen && (
         <BatchEditCredentialDialog
+          privacyMode={privacyMode}
           open={batchEditDialogOpen}
           onOpenChange={setBatchEditDialogOpen}
           credentials={(data?.credentials ?? []).filter((c) =>
@@ -2825,7 +2829,10 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
         />
       )}
       {kamImportDialogOpen && (
-        <KamImportDialog
+        <BatchImportDialog
+          trigger={importTrigger}
+          initialFormat="kam"
+          privacyMode={privacyMode}
           open={kamImportDialogOpen}
           onOpenChange={setKamImportDialogOpen}
         />

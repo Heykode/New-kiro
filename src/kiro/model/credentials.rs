@@ -407,9 +407,23 @@ pub fn validate_credential_metadata(
 ///
 /// `Debug` 输出经过脱敏处理：access_token / refresh_token / client_secret /
 /// kiro_api_key / proxy_password 等敏感字段只显示长度，不会泄露明文。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitialQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_credits: Option<f64>,
+    pub observed_at: String,
+    pub remaining: f64,
+    pub limit: f64,
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct KiroCredentials {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_quota: Option<InitialQuota>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub initial_quota_pending: bool,
     /// 凭据唯一标识符（自增 ID）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
@@ -476,6 +490,11 @@ pub struct KiroCredentials {
     #[serde(skip_serializing_if = "is_default_load_factor")]
     #[serde(alias = "weight", alias = "loadFactor")]
     pub load_factor: u32,
+
+    /// 单凭据并发上限覆盖：不设置 = 跟随全局（`accountConcurrencyLimit`）；
+    /// `0` = 不限制（不受全局上限约束）；其他值 = 该凭据自己的上限（全局关闭时也生效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
 
     /// 凭据级默认 Region，作为 auth_region 和 api_region 的共同回退
     /// 未配置时分别使用 config.json 的全局 Auth / API Region
@@ -727,19 +746,22 @@ pub(crate) fn normalize_import_auth_method(raw: &str, token_endpoint: Option<&st
 ///
 /// `tokenEndpoint` 是外发 refreshToken 的目标，属新的信任边界；导入的凭据可能来自不可信
 /// 来源（如共享账号包），若指向内网/攻击者控制的主机会导致 refreshToken 泄露。故限制到
-/// 已知企业 IdP 主机（Microsoft Entra / Azure AD）。前导点锚定到真实子域边界，
+/// 已知企业 IdP 主机（Microsoft Entra / Azure AD、Okta）。前导点锚定到真实子域边界，
 /// `evil-microsoftonline.com` 无法命中。新增其它 IdP 时扩展此列表。
 pub const ALLOWED_EXTERNAL_IDP_SUFFIXES: &[&str] = &[
     ".microsoftonline.com",
     ".microsoftonline.us",
     ".microsoftonline.cn",
+    ".okta.com",
+    ".oktapreview.com",
+    ".okta-emea.com",
 ];
 
-/// 校验企业 SSO IdP 端点 URL 是否可安全外发。
+/// 返回外部 IdP URL 所属的允许家族（`"microsoft"` / `"okta"`），同时执行完整的安全校验。
 ///
 /// 要求：可解析、必须 https、host 非 IP 字面量、host 命中 [`ALLOWED_EXTERNAL_IDP_SUFFIXES`]。
-/// 用于 Token 刷新（外发 refreshToken 前）与导入校验两处，防 SSRF / 凭据外泄。
-pub fn validate_external_idp_endpoint(raw_url: &str) -> Result<(), String> {
+/// OIDC discovery 会额外比对 issuer 与 discovered endpoint 属于同一家族，防止跨 IdP 重定向。
+pub fn external_idp_endpoint_family(raw_url: &str) -> Result<&'static str, String> {
     let url =
         reqwest::Url::parse(raw_url.trim()).map_err(|e| format!("IdP 端点 URL 无法解析: {}", e))?;
 
@@ -757,14 +779,26 @@ pub fn validate_external_idp_endpoint(raw_url: &str) -> Result<(), String> {
         return Err("IdP 端点 host 不能是 IP 字面量".to_string());
     }
 
-    if ALLOWED_EXTERNAL_IDP_SUFFIXES
+    if let Some(suffix) = ALLOWED_EXTERNAL_IDP_SUFFIXES
         .iter()
-        .any(|suffix| host.ends_with(suffix))
+        .find(|suffix| host.ends_with(*suffix))
     {
-        Ok(())
+        if suffix.contains("microsoftonline") {
+            Ok("microsoft")
+        } else {
+            Ok("okta")
+        }
     } else {
         Err(format!("IdP 端点 host {:?} 不在允许列表内", host))
     }
+}
+
+/// 校验企业 SSO IdP 端点 URL 是否可安全外发。
+///
+/// 要求：可解析、必须 https、host 非 IP 字面量、host 命中 [`ALLOWED_EXTERNAL_IDP_SUFFIXES`]。
+/// 用于 Token 刷新（外发 refreshToken 前）、导入校验与 OIDC discovery 三处，防 SSRF / 凭据外泄。
+pub fn validate_external_idp_endpoint(raw_url: &str) -> Result<(), String> {
+    external_idp_endpoint_family(raw_url).map(|_| ())
 }
 
 /// 凭据配置（支持单对象或数组格式）
@@ -1267,6 +1301,7 @@ mod tests {
             scopes: None,
             priority: 0,
             load_factor: 10,
+            max_concurrency: None,
             region: None,
             auth_region: None,
             api_region: None,
@@ -1290,6 +1325,7 @@ mod tests {
             groups: vec![],
             source_channel: None,
             metadata: CredentialMetadata::default(),
+            initial_quota: None, initial_quota_pending: false,
             created_at: None,
         };
 
@@ -1548,6 +1584,7 @@ mod tests {
             scopes: None,
             priority: 0,
             load_factor: 10,
+            max_concurrency: None,
             region: Some("eu-west-1".to_string()),
             auth_region: None,
             api_region: None,
@@ -1571,6 +1608,7 @@ mod tests {
             groups: vec![],
             source_channel: None,
             metadata: CredentialMetadata::default(),
+            initial_quota: None, initial_quota_pending: false,
             created_at: None,
         };
 
@@ -1597,6 +1635,7 @@ mod tests {
             scopes: None,
             priority: 0,
             load_factor: 10,
+            max_concurrency: None,
             region: None,
             auth_region: None,
             api_region: None,
@@ -1620,6 +1659,7 @@ mod tests {
             groups: vec![],
             source_channel: None,
             metadata: CredentialMetadata::default(),
+            initial_quota: None, initial_quota_pending: false,
             created_at: None,
         };
 
@@ -1662,6 +1702,27 @@ mod tests {
 
         let json = creds.to_pretty_json().unwrap();
         assert!(!json.contains("machineId"));
+    }
+
+    #[test]
+    fn test_max_concurrency_serialization() {
+        // 跟随全局（None）时不写入文件，老数据格式不变
+        let mut creds = KiroCredentials {
+            refresh_token: Some("test".to_string()),
+            ..KiroCredentials::default()
+        };
+        assert!(!creds.to_pretty_json().unwrap().contains("maxConcurrency"));
+
+        // 0 = 不限制，必须原样往返，不能被当成缺省
+        for value in [0u32, 8] {
+            creds.max_concurrency = Some(value);
+            let json = creds.to_pretty_json().unwrap();
+            let parsed: KiroCredentials = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.max_concurrency, Some(value));
+        }
+
+        let legacy: KiroCredentials = serde_json::from_str(r#"{"refreshToken": "t"}"#).unwrap();
+        assert_eq!(legacy.max_concurrency, None);
     }
 
     #[test]
@@ -1729,6 +1790,7 @@ mod tests {
             scopes: None,
             priority: 3,
             load_factor: 10,
+            max_concurrency: None,
             region: Some("us-west-2".to_string()),
             auth_region: None,
             api_region: None,
@@ -1752,6 +1814,7 @@ mod tests {
             groups: vec![],
             source_channel: None,
             metadata: CredentialMetadata::default(),
+            initial_quota: None, initial_quota_pending: false,
             created_at: None,
         };
 

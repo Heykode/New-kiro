@@ -17,7 +17,7 @@ import {
   CredentialMetadataField,
   metadataFieldDefault,
 } from '@/components/credential-metadata-field'
-import { updateCredential } from '@/api/credentials'
+import { updateCredential, setCredentialPriority } from '@/api/credentials'
 import type {
   CredentialMetadata,
   CredentialMetadataSchema,
@@ -43,6 +43,7 @@ interface BatchEditCredentialDialogProps {
   credentials: CredentialStatusItem[]
   /** 现有分组选项（去重聚合） */
   groupOptions: string[]
+  privacyMode?: boolean
   metadataSchema?: CredentialMetadataSchema
   /** 完成后回调（清空选择等） */
   onDone: () => void
@@ -60,6 +61,7 @@ export function BatchEditCredentialDialog({
   credentials,
   groupOptions,
   metadataSchema,
+  privacyMode,
   onDone,
 }: BatchEditCredentialDialogProps) {
   const queryClient = useQueryClient()
@@ -68,6 +70,7 @@ export function BatchEditCredentialDialog({
   const [mode, setMode] = useState<GroupMode>('replace')
   const [groups, setGroups] = useState<string[]>([])
 
+  const [tags, setTags] = useState('')
   const [editSource, setEditSource] = useState(false)
   const [sourceChannel, setSourceChannel] = useState('')
   const [editType, setEditType] = useState(false)
@@ -76,6 +79,8 @@ export function BatchEditCredentialDialog({
   const [saleStatus, setSaleStatus] = useState<CredentialSaleStatus>('not_for_sale')
   const [editSalePrice, setEditSalePrice] = useState(false)
   const [salePrice, setSalePrice] = useState('')
+  const [editPriority, setEditPriority] = useState(false)
+  const [priority, setPriority] = useState('')
 
   const [running, setRunning] = useState(false)
   const [progress, setProgress] = useState({ current: 0, total: 0 })
@@ -85,6 +90,7 @@ export function BatchEditCredentialDialog({
       setEditGroups(false)
       setMode('replace')
       setGroups([])
+      setTags('')
       setEditSource(false)
       setSourceChannel('')
       setEditType(false)
@@ -95,6 +101,8 @@ export function BatchEditCredentialDialog({
       )
       setEditSalePrice(false)
       setSalePrice('')
+      setEditPriority(false)
+      setPriority('')
       setRunning(false)
       setProgress({ current: 0, total: 0 })
     }
@@ -108,8 +116,21 @@ export function BatchEditCredentialDialog({
   }
 
   const handleApply = async () => {
-    if (!editGroups && !editSource && !editType && !editSaleStatus && !editSalePrice) {
+    const changeSource = editSource && !!sourceChannel.trim()
+    const changeTags = !!tags.trim()
+    if (
+      !editGroups && !changeSource && !changeTags && !editType && !editSaleStatus && !editSalePrice
+      && !editPriority
+    ) {
       toast.error('请至少开启一项要修改的字段')
+      return
+    }
+    const parsedPriority = Number(priority)
+    if (
+      editPriority
+      && (priority.trim() === '' || !Number.isInteger(parsedPriority) || parsedPriority < 0 || parsedPriority > 0xffffffff)
+    ) {
+      toast.error('优先级必须是大于或等于 0 的整数')
       return
     }
     const parsedSalePrice = salePrice.trim() === '' ? undefined : Number(salePrice)
@@ -128,11 +149,13 @@ export function BatchEditCredentialDialog({
     for (let i = 0; i < credentials.length; i++) {
       const c = credentials[i]
       const req: UpdateCredentialRequest = {}
+      const needUpdate = editGroups || changeSource || changeTags || editType || editSaleStatus || editSalePrice
       if (editGroups) req.groups = computeGroups(c.groups ?? [])
-      if (editSource) req.sourceChannel = sourceChannel.trim()
-      if (editType || editSaleStatus || editSalePrice) {
+      if (changeSource) req.sourceChannel = sourceChannel.trim()
+      if (changeTags || editType || editSaleStatus || editSalePrice) {
         const metadata: CredentialMetadata = {
           ...metadataValues(c.metadata),
+          ...(changeTags ? { tags: tags.trim() } : {}),
           ...(editType ? { type: credentialType } : {}),
           ...(editSaleStatus ? { saleStatus } : {}),
         }
@@ -143,7 +166,9 @@ export function BatchEditCredentialDialog({
         req.metadata = metadata
       }
       try {
-        await updateCredential(c.id, req)
+        if (needUpdate) await updateCredential(c.id, req)
+        // 优先级走独立接口，与其他字段分开提交
+        if (editPriority) await setCredentialPriority(c.id, parsedPriority)
         ok++
       } catch {
         fail++
@@ -204,6 +229,30 @@ export function BatchEditCredentialDialog({
             )}
           </div>
 
+          {/* 优先级区 */}
+          <div className="space-y-3 rounded-xl border border-border/60 p-3">
+            <label className="flex items-center justify-between">
+              <span className="text-sm font-medium">修改优先级</span>
+              <Switch checked={editPriority} onCheckedChange={setEditPriority} disabled={running} />
+            </label>
+            {editPriority && (
+              <>
+                <Input
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={priority}
+                  onChange={(e) => setPriority(e.target.value)}
+                  placeholder="统一设置为该值"
+                  disabled={running}
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  应用到所有选中账号，优先顺序以当前调度设置为准。
+                </p>
+              </>
+            )}
+          </div>
+
           {/* 来源渠道区 */}
           <div className="space-y-3 rounded-xl border border-border/60 p-3">
             <label className="flex items-center justify-between">
@@ -213,7 +262,8 @@ export function BatchEditCredentialDialog({
             {editSource && (
               <>
                 <Input
-                  placeholder="应用到所有选中账号（留空 = 清除）"
+                  type={privacyMode ? 'password' : 'text'}
+                  placeholder="应用到所有选中账号（留空保留）"
                   value={sourceChannel}
                   onChange={(e) => setSourceChannel(e.target.value)}
                   disabled={running}
@@ -223,6 +273,9 @@ export function BatchEditCredentialDialog({
             )}
           </div>
 
+          <label className="block space-y-2 text-sm">标签（仅用于筛选）
+            <Input type={privacyMode ? 'password' : 'text'} disabled={running} value={tags} onChange={e => setTags(e.target.value)} placeholder="替换所选账号标签，留空保留" />
+          </label>
           {/* 账号类型区 */}
           <div className="space-y-3 rounded-xl border border-border/60 p-3">
             <label className="flex items-center justify-between">

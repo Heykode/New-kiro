@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crate::admin::client_keys::SharedClientKeyManager;
 use crate::admin::trace_db::{
-    SharedTraceStore, TraceAttempt, TraceKeySource, TraceRecord, TraceRoute, TraceSink, outcome,
+    SharedTraceStore, TraceAttempt, TraceKeySource, TraceRecord, TraceRoute, TraceSink, TraceStage, outcome,
     usage_source,
 };
 use crate::admin::usage_stats::{SharedAggregator, SharedRecorder, UsageRecord};
@@ -139,6 +139,7 @@ pub(crate) struct RequestTracer {
     started_at: Instant,
     /// 首个上游 chunk 到达时刻（仅流式标记；取第一次）
     first_token_at: parking_lot::Mutex<Option<Instant>>,
+    stages: parking_lot::Mutex<Vec<TraceStage>>,
     attempts: parking_lot::Mutex<Vec<TraceAttempt>>,
     /// 首次选号的路由决策。web_search 一条 trace 内多次 provider 调用，
     /// 「是否沿用了上一轮账号」只看第一次。
@@ -237,6 +238,7 @@ impl RequestTracer {
             is_stream: options.is_stream,
             started_at: options.started_at,
             first_token_at: parking_lot::Mutex::new(None),
+            stages: parking_lot::Mutex::new(Vec::new()),
             attempts: parking_lot::Mutex::new(Vec::new()),
             route: parking_lot::Mutex::new(None),
             client_effort: parking_lot::Mutex::new(None),
@@ -327,7 +329,9 @@ impl RequestTracer {
         }
         let mut slot = self.first_token_at.lock();
         if slot.is_none() {
-            *slot = Some(Instant::now());
+            let now = Instant::now();
+            *slot = Some(now);
+            self.on_stage("first_content", now, now);
         }
     }
 
@@ -448,6 +452,7 @@ impl RequestTracer {
             stop_reason,
             fallback_model,
             refusal_detail,
+            stages: std::mem::take(&mut *self.stages.lock()),
             attempts,
         };
         store.insert(&rec);
@@ -492,6 +497,15 @@ impl Drop for RequestTracer {
 }
 
 impl TraceSink for RequestTracer {
+    fn on_stage(&self, name: &'static str, start: Instant, end: Instant) {
+        if self.store.is_none() { return; }
+        self.stages.lock().push(TraceStage {
+            name: name.into(),
+            offset_ms: start.saturating_duration_since(self.started_at).as_millis() as u64,
+            duration_ms: end.saturating_duration_since(start).as_millis() as u64,
+        });
+    }
+
     fn request_id(&self) -> Option<&str> { Some(&self.trace_id) }
 
     fn on_attempt(&self, mut attempt: TraceAttempt) {
@@ -710,12 +724,20 @@ pub(super) fn map_provider_error(err: Error) -> Response {
     }
 
     if let Some(rate_limit) = err.downcast_ref::<crate::kiro::error::UpstreamRateLimitError>() {
-        let message = if rate_limit.is_local() {
-            tracing::warn!(error = %err, "本地单账号 RPM 限流（映射为 429）");
-            "Gateway per-account rate limit reached. Retry later."
-        } else {
-            tracing::warn!(error = %err, "上游限流（映射为 429）");
-            "Upstream rate limit exceeded. Retry later."
+        use crate::kiro::error::LocalRateLimit;
+        let message = match rate_limit.local_kind() {
+            Some(LocalRateLimit::Rpm) => {
+                tracing::warn!(error = %err, "本地单账号 RPM 限流（映射为 429）");
+                "Gateway per-account rate limit reached. Retry later."
+            }
+            Some(LocalRateLimit::Concurrency) => {
+                tracing::warn!(error = %err, "本地单账号并发上限（映射为 429）");
+                "Gateway per-account concurrency limit reached. Retry later."
+            }
+            None => {
+                tracing::warn!(error = %err, "上游限流（映射为 429）");
+                "Upstream rate limit exceeded. Retry later."
+            }
         };
         let mut response = (
             StatusCode::TOO_MANY_REQUESTS,
@@ -853,6 +875,18 @@ fn merge_token_limits(target: &mut Option<TokenLimits>, incoming: Option<TokenLi
     }
 }
 
+/// 合并多个凭据返回的同一模型计费信息：倍率取最大值（与 token 限额的合并口径一致），
+/// 单位取第一个非空值。
+fn merge_rate(target: &mut UpstreamModel, incoming: &UpstreamModel) {
+    target.rate_multiplier = match (target.rate_multiplier, incoming.rate_multiplier) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if target.rate_unit.is_none() {
+        target.rate_unit = incoming.rate_unit.clone();
+    }
+}
+
 fn infer_model_owner(model_id: &str) -> &'static str {
     let id = model_id.to_ascii_lowercase();
     if id.starts_with("claude-") {
@@ -887,7 +921,11 @@ fn model_from_upstream(upstream: UpstreamModel) -> Model {
         .unwrap_or(64_000);
     let context_window =
         context_window_from_upstream(&upstream.model_id, upstream.token_limits.as_ref());
+    let supported_efforts = upstream.supported_efforts();
     Model {
+        rate_multiplier: upstream.rate_multiplier,
+        rate_unit: upstream.rate_unit.clone(),
+        supported_efforts,
         display_name: upstream
             .model_name
             .clone()
@@ -910,11 +948,17 @@ fn aggregate_available_models_with_custom(
     for incoming in upstream_models {
         match merged_upstream.get_mut(&incoming.model_id) {
             Some(existing) => {
+                // merge_rate 需要整体借用 incoming，必须排在下面各字段 move 之前。
+                merge_rate(existing, &incoming);
                 if existing.model_name.is_none() {
                     existing.model_name = incoming.model_name;
                 }
                 if existing.description.is_none() {
                     existing.description = incoming.description;
+                }
+                if existing.additional_model_request_fields_schema.is_none() {
+                    existing.additional_model_request_fields_schema =
+                        incoming.additional_model_request_fields_schema;
                 }
                 merge_token_limits(&mut existing.token_limits, incoming.token_limits);
             }
@@ -949,6 +993,9 @@ fn aggregate_available_models_with_custom(
                 .context_window
                 .unwrap_or_else(|| get_context_window_size(&custom.id)),
             max_tokens: custom.max_tokens.unwrap_or(64_000),
+            rate_multiplier: None,
+            rate_unit: None,
+            supported_efforts: Vec::new(),
         };
         models.insert(model.id.clone(), model);
     }
@@ -1291,6 +1338,7 @@ pub(super) async fn post_messages_with_native_reasoning(
     let structured_schema = inject_system_instruction(&mut payload);
 
     // 转换请求
+    let convert_start = Instant::now();
     let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode)
     {
         Ok(result) => result,
@@ -1342,6 +1390,7 @@ pub(super) async fn post_messages_with_native_reasoning(
         additional_model_request_fields: conversion_result.additional_model_request_fields,
     };
 
+    let serialize_start = Instant::now();
     let request_body = match serde_json::to_string(&kiro_request) {
         Ok(body) => body,
         Err(e) => {
@@ -1365,7 +1414,7 @@ pub(super) async fn post_messages_with_native_reasoning(
         }
     };
 
-    tracing::debug!("Kiro request body: {}", request_body);
+    let count_start = Instant::now();
 
     // 估算输入 tokens
     let total_input_tokens = token::count_all_tokens_ref(
@@ -1387,6 +1436,7 @@ pub(super) async fn post_messages_with_native_reasoning(
 
     // CacheMeter：根据 cache_control 断点查 / 写中转层提示词缓存。
     // 返回 estimate 口径的覆盖量；真实 input/cache 互斥分摊在拿到 total 真值时进行。
+    let meter_start = Instant::now();
     let cache_usage = match state.cache_meter.as_ref() {
         Some(cache) => {
             super::cache_metering::compute_cache_usage(cache, &payload, key_ctx.key_id).await
@@ -1403,6 +1453,10 @@ pub(super) async fn post_messages_with_native_reasoning(
             started_at: request_started,
         },
     ));
+    tracer.on_stage("convert", convert_start, serialize_start);
+    tracer.on_stage("serialize", serialize_start, count_start);
+    tracer.on_stage("token_count", count_start, meter_start);
+    tracer.on_stage("cache_meter", meter_start, Instant::now());
     tracer.set_thinking_request(client_effort, upstream_thinking);
 
     // Responses reasoning requests must expose native reasoning even when the
@@ -3134,6 +3188,7 @@ pub async fn post_messages_cc(
     let structured_schema = inject_system_instruction(&mut payload);
 
     // 转换请求
+    let convert_start = Instant::now();
     let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode)
     {
         Ok(result) => result,
@@ -3185,6 +3240,7 @@ pub async fn post_messages_cc(
         additional_model_request_fields: conversion_result.additional_model_request_fields,
     };
 
+    let serialize_start = Instant::now();
     let request_body = match serde_json::to_string(&kiro_request) {
         Ok(body) => body,
         Err(e) => {
@@ -3208,7 +3264,7 @@ pub async fn post_messages_cc(
         }
     };
 
-    tracing::debug!("Kiro request body: {}", request_body);
+    let count_start = Instant::now();
 
     // 计算总 input tokens
     let total_input_tokens = token::count_all_tokens_ref(
@@ -3229,6 +3285,7 @@ pub async fn post_messages_cc(
     let known_tool_names = conversion_result.known_tool_names;
 
     // CacheMeter：根据 cache_control 断点查 / 写中转层提示词缓存（estimate 口径）。
+    let meter_start = Instant::now();
     let cache_usage = match state.cache_meter.as_ref() {
         Some(cache) => {
             super::cache_metering::compute_cache_usage(cache, &payload, key_ctx.key_id).await
@@ -3245,6 +3302,10 @@ pub async fn post_messages_cc(
             started_at: request_started,
         },
     ));
+    tracer.on_stage("convert", convert_start, serialize_start);
+    tracer.on_stage("serialize", serialize_start, count_start);
+    tracer.on_stage("token_count", count_start, meter_start);
+    tracer.on_stage("cache_meter", meter_start, Instant::now());
     tracer.set_thinking_request(client_effort, upstream_thinking);
 
     let extract_thinking =
@@ -3400,6 +3461,7 @@ pub async fn post_messages_cc_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kiro::model::available_models::ListAvailableModelsResponse;
 
     #[test]
     fn session_affinity_header_scopes_cache_metering() {
@@ -3642,6 +3704,7 @@ mod tests {
             is_stream: false,
             started_at: Instant::now(),
             first_token_at: parking_lot::Mutex::new(None),
+            stages: parking_lot::Mutex::new(Vec::new()),
             attempts: parking_lot::Mutex::new(Vec::new()),
             route: parking_lot::Mutex::new(None),
             client_effort: parking_lot::Mutex::new(None),
@@ -3721,6 +3784,7 @@ mod tests {
             is_stream: false,
             started_at: Instant::now(),
             first_token_at: parking_lot::Mutex::new(None),
+            stages: parking_lot::Mutex::new(Vec::new()),
             attempts: parking_lot::Mutex::new(Vec::new()),
             route: parking_lot::Mutex::new(None),
             client_effort: parking_lot::Mutex::new(None),
@@ -3761,6 +3825,7 @@ mod tests {
             is_stream: true,
             started_at: Instant::now(),
             first_token_at: parking_lot::Mutex::new(None),
+            stages: parking_lot::Mutex::new(Vec::new()),
             attempts: parking_lot::Mutex::new(Vec::new()),
             route: parking_lot::Mutex::new(None),
             client_effort: parking_lot::Mutex::new(None),
@@ -3822,7 +3887,8 @@ mod tests {
                 is_stream: true,
                 started_at: Instant::now(),
                 first_token_at: parking_lot::Mutex::new(None),
-                attempts: parking_lot::Mutex::new(Vec::new()),
+                stages: parking_lot::Mutex::new(Vec::new()),
+            attempts: parking_lot::Mutex::new(Vec::new()),
                 client_ip: None,
                 route: parking_lot::Mutex::new(None),
                 client_effort: parking_lot::Mutex::new(None),
@@ -3871,7 +3937,8 @@ mod tests {
                 is_stream: true,
                 started_at: Instant::now(),
                 first_token_at: parking_lot::Mutex::new(None),
-                attempts: parking_lot::Mutex::new(Vec::new()),
+                stages: parking_lot::Mutex::new(Vec::new()),
+            attempts: parking_lot::Mutex::new(Vec::new()),
                 client_ip: None,
                 route: parking_lot::Mutex::new(None),
                 client_effort: parking_lot::Mutex::new(None),
@@ -3917,7 +3984,8 @@ mod tests {
                 is_stream: false,
                 started_at: Instant::now(),
                 first_token_at: parking_lot::Mutex::new(None),
-                attempts: parking_lot::Mutex::new(Vec::new()),
+                stages: parking_lot::Mutex::new(Vec::new()),
+            attempts: parking_lot::Mutex::new(Vec::new()),
                 client_ip: None,
                 route: parking_lot::Mutex::new(None),
                 client_effort: parking_lot::Mutex::new(None),
@@ -3958,7 +4026,8 @@ mod tests {
                 is_stream: false,
                 started_at: Instant::now(),
                 first_token_at: parking_lot::Mutex::new(None),
-                attempts: parking_lot::Mutex::new(Vec::new()),
+                stages: parking_lot::Mutex::new(Vec::new()),
+            attempts: parking_lot::Mutex::new(Vec::new()),
                 route: parking_lot::Mutex::new(None),
                 client_effort: parking_lot::Mutex::new(None),
                 upstream_effort: parking_lot::Mutex::new(None),
@@ -3994,7 +4063,8 @@ mod tests {
                 is_stream: true,
                 started_at: Instant::now(),
                 first_token_at: parking_lot::Mutex::new(None),
-                attempts: parking_lot::Mutex::new(Vec::new()),
+                stages: parking_lot::Mutex::new(Vec::new()),
+            attempts: parking_lot::Mutex::new(Vec::new()),
                 route: parking_lot::Mutex::new(None),
                 client_effort: parking_lot::Mutex::new(None),
                 upstream_effort: parking_lot::Mutex::new(None),
@@ -4207,6 +4277,9 @@ mod tests {
             model_name: Some("Claude Opus 5".to_string()),
             description: None,
             token_limits: None,
+            rate_multiplier: None,
+            rate_unit: None,
+            additional_model_request_fields_schema: None,
         }]);
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
 
@@ -4281,6 +4354,9 @@ mod tests {
                     max_input_tokens: Some(200_000),
                     max_output_tokens: None,
                 }),
+                rate_multiplier: Some(1.0),
+                rate_unit: None,
+                additional_model_request_fields_schema: None,
             },
             UpstreamModel {
                 model_id: "glm-5".to_string(),
@@ -4290,6 +4366,9 @@ mod tests {
                     max_input_tokens: Some(1_000_000),
                     max_output_tokens: Some(32_000),
                 }),
+                rate_multiplier: Some(1.5),
+                rate_unit: Some("Credit".to_string()),
+                additional_model_request_fields_schema: None,
             },
         ]);
 
@@ -4298,6 +4377,49 @@ mod tests {
         assert_eq!(models[0].owned_by, "kiro");
         assert_eq!(models[0].context_window, 1_000_000);
         assert_eq!(models[0].max_tokens, 32_000);
+        // 多凭据合并：倍率取最大值，单位取第一个非空值
+        assert_eq!(models[0].rate_multiplier, Some(1.5));
+        assert_eq!(models[0].rate_unit.as_deref(), Some("Credit"));
+    }
+
+    #[test]
+    fn dynamic_models_expose_rate_and_supported_efforts() {
+        let upstream: ListAvailableModelsResponse = serde_json::from_value(serde_json::json!({
+            "models": [
+                {
+                    "modelId": "claude-sonnet-5.5",
+                    "rateMultiplier": 1.3,
+                    "rateUnit": "Credit",
+                    "additionalModelRequestFieldsSchema": {
+                        "properties": { "output_config": { "properties": { "effort": {
+                            "enum": ["low", "medium", "high", "xhigh", "max"]
+                        }}}}
+                    }
+                },
+                { "modelId": "auto", "rateMultiplier": 1.0, "rateUnit": "Credit" },
+                { "modelId": "no-rate" }
+            ]
+        }))
+        .unwrap();
+        let models = aggregate_available_models_with_custom(upstream.models, &[]);
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+
+        let sonnet = by_id("claude-sonnet-5.5");
+        assert_eq!(sonnet.rate_multiplier, Some(1.3));
+        assert_eq!(sonnet.rate_unit.as_deref(), Some("Credit"));
+        assert_eq!(
+            sonnet.supported_efforts,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+
+        // JSON 输出：有值时带 camelCase 字段；无值时字段省略，保持对既有客户端兼容
+        let value = serde_json::to_value(sonnet).unwrap();
+        assert_eq!(value["rate_multiplier"], 1.3);
+        let bare = serde_json::to_value(by_id("no-rate")).unwrap();
+        assert!(bare.get("rate_multiplier").is_none());
+        assert!(bare.get("rate_unit").is_none());
+        assert!(bare.get("supported_efforts").is_none());
+        assert_eq!(by_id("auto").rate_multiplier, Some(1.0));
     }
 
     #[test]
@@ -4320,6 +4442,9 @@ mod tests {
                     max_input_tokens: Some(300_000),
                     max_output_tokens: Some(64_000),
                 }),
+                rate_multiplier: Some(2.0),
+                rate_unit: Some("Credit".to_string()),
+                additional_model_request_fields_schema: None,
             }],
             &[custom],
         );
@@ -4329,6 +4454,8 @@ mod tests {
         assert_eq!(models[0].owned_by, "configured-owner");
         assert_eq!(models[0].context_window, 500_000);
         assert_eq!(models[0].max_tokens, 12_345);
+        // 自定义别名整体覆盖上游条目，不继承上游倍率
+        assert_eq!(models[0].rate_multiplier, None);
     }
 
     #[test]

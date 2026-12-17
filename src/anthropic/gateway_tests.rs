@@ -1453,6 +1453,11 @@ async fn gateway_first_token_trace_ignores_metadata() {
         "metadata was counted as the first token: {:?}",
         records[0].first_token_ms
     );
+    let stages = &records[0].stages;
+    let headers = stages.iter().find(|s| s.name == "headers").unwrap();
+    let first = stages.iter().find(|s| s.name == "first_content").unwrap();
+    assert_eq!(Some(first.offset_ms), records[0].first_token_ms);
+    assert!(first.offset_ms >= headers.offset_ms + headers.duration_ms + 80);
 }
 
 #[tokio::test]

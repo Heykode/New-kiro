@@ -43,6 +43,15 @@ pub struct TraceAttempt {
     pub duration_ms: u64,
 }
 
+/// 时间起点相对请求入口；里程碑的 duration_ms 为 0，不能与阶段耗时相加。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceStage {
+    pub name: String,
+    pub offset_ms: u64,
+    pub duration_ms: u64,
+}
+
 /// 调用方使用的入口 Key 类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +177,8 @@ pub struct TraceRecord {
     pub refusal_detail: Option<String>,
     /// 每跳明细
     pub attempts: Vec<TraceAttempt>,
+    #[serde(default)]
+    pub stages: Vec<TraceStage>,
 }
 
 /// 思考强度三段式一致性判定（record.thinking_match 取值）
@@ -270,6 +281,7 @@ pub fn truncate_snippet(body: &str) -> Option<String> {
 pub trait TraceSink: Send + Sync {
     fn request_id(&self) -> Option<&str> { None }
     fn on_attempt(&self, attempt: TraceAttempt);
+    fn on_stage(&self, _name: &'static str, _start: std::time::Instant, _end: std::time::Instant) {}
     /// 凭据选择结果（粘性命中 / 换号）。默认空实现，非 trace 场景零开销。
     fn on_route(&self, _route: TraceRoute) {}
 }
@@ -380,7 +392,8 @@ impl TraceStore {
         // (列名, 定义) —— 与 SCHEMA 中新增列保持一致
         // 注意 key_source 不带 NOT NULL：老库已有行需先以 NULL 添加再回填（SQLite ALTER ADD COLUMN
         // NOT NULL 不带常量 DEFAULT 时无法对已有行赋值）。新插入永远写入合法值。
-        let columns: [(&str, &str); 20] = [
+        let columns: [(&str, &str); 21] = [
+            ("stages", "TEXT"),
             ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
@@ -475,9 +488,9 @@ impl TraceStore {
                  credits, first_token_ms, session_id, sticky_outcome, previous_credential_id, \
                  usage_source, client_ip, client_effort, upstream_effort, \
                  returned_thinking_mode, returned_thinking_chars, thinking_match, stop_reason, \
-                 fallback_model, refusal_detail) \
+                 fallback_model, refusal_detail, stages) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,\
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)",
                 rusqlite::params![
                     rec.trace_id,
                     rec.ts,
@@ -512,6 +525,7 @@ impl TraceStore {
                     rec.stop_reason,
                     rec.fallback_model,
                     rec.refusal_detail,
+                    serde_json::to_string(&rec.stages).ok(),
                 ],
             )?;
             for a in &rec.attempts {
@@ -690,7 +704,7 @@ impl TraceStore {
              input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, credits, first_token_ms, \
              session_id, sticky_outcome, previous_credential_id, usage_source, client_ip, \
              client_effort, upstream_effort, returned_thinking_mode, returned_thinking_chars, \
-             thinking_match, stop_reason, fallback_model, refusal_detail \
+             thinking_match, stop_reason, fallback_model, refusal_detail, stages \
              FROM traces {} ORDER BY ts_epoch DESC LIMIT {} OFFSET {}",
             where_sql, limit, q.offset
         );
@@ -730,6 +744,7 @@ impl TraceStore {
                 stop_reason: row.get(29)?,
                 fallback_model: row.get(30)?,
                 refusal_detail: row.get(31)?,
+                stages: row.get::<_, Option<String>>(32)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
                 attempts: Vec::new(),
             })
         })?;
@@ -941,7 +956,8 @@ CREATE TABLE IF NOT EXISTS traces (
     thinking_match    TEXT,
     stop_reason       TEXT,
     fallback_model    TEXT,
-    refusal_detail    TEXT
+    refusal_detail    TEXT,
+    stages            TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces(ts_epoch DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_status ON traces(final_status);
@@ -1029,6 +1045,7 @@ mod tests {
             },
             fallback_model: None,
             refusal_detail: None,
+            stages: vec![TraceStage { name: "convert".into(), offset_ms: 2, duration_ms: 19 }],
             attempts: vec![
                 TraceAttempt {
                     attempt: 0,
@@ -1082,6 +1099,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].trace_id, "t1");
         assert_eq!(out[0].attempts.len(), 2);
+        assert_eq!(out[0].stages[0].duration_ms, 19);
         assert_eq!(out[0].attempts[0].outcome, outcome::ACCOUNT_THROTTLED);
         assert_eq!(out[0].key_source, TraceKeySource::ClientKey);
         // token 分项往返

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -94,6 +94,7 @@ pub enum KeyAuth {
 /// `by_key` 仅用于判重；鉴权扫描 `entries` 并做常量时间比较。
 pub struct ClientKeyManager {
     inner: RwLock<Inner>,
+    save_lock: Mutex<u64>,
     path: Option<PathBuf>,
 }
 
@@ -101,12 +102,15 @@ struct Inner {
     entries: HashMap<u64, ClientKey>,
     by_key: HashMap<String, u64>,
     next_id: u64,
+    version: u64,
 }
 
 impl ClientKeyManager {
     pub fn new() -> Self {
         Self {
+            save_lock: Mutex::new(0),
             inner: RwLock::new(Inner {
+                version: 0,
                 entries: HashMap::new(),
                 by_key: HashMap::new(),
                 next_id: 1,
@@ -139,7 +143,9 @@ impl ClientKeyManager {
         }
 
         Ok(Self {
+            save_lock: Mutex::new(0),
             inner: RwLock::new(Inner {
+                version: 0,
                 entries: by_id,
                 by_key,
                 next_id: max_id + 1,
@@ -148,20 +154,46 @@ impl ClientKeyManager {
         })
     }
 
-    fn save_locked(&self, inner: &Inner) {
-        let path = match &self.path {
-            Some(p) => p,
-            None => return,
+    /// 落盘：在写锁内生成快照，释放写锁后再写文件，避免持锁做磁盘 I/O 挡住
+    /// 请求路径上的读锁（鉴权）。并发保存时按版本号只写最新快照，
+    /// 较旧的快照不会覆盖较新的；先写同目录临时文件再 rename 原子替换，防止半截文件。
+    /// 调用后写锁已释放，调用方不能再使用 `inner`。
+    fn persist(&self, mut inner: RwLockWriteGuard<'_, Inner>) {
+        let Some(path) = &self.path else {
+            return;
         };
-        let mut list: Vec<&ClientKey> = inner.entries.values().collect();
-        list.sort_by_key(|k| k.id);
-        match serde_json::to_string_pretty(&list) {
-            Ok(json) => {
-                if let Err(e) = crate::common::fs::write_atomic(path, json) {
-                    tracing::warn!("写入客户端 Key 文件失败: {}", e);
-                }
+        inner.version += 1;
+        let version = inner.version;
+        let json = {
+            let mut list: Vec<&ClientKey> = inner.entries.values().collect();
+            list.sort_by_key(|k| k.id);
+            serde_json::to_string_pretty(&list)
+        };
+        drop(inner);
+
+        let json = match json {
+            Ok(json) => json,
+            Err(e) => {
+                tracing::warn!("序列化客户端 Key 失败: {}", e);
+                return;
             }
-            Err(e) => tracing::warn!("序列化客户端 Key 失败: {}", e),
+        };
+        let write_snapshot = || {
+            let mut written = self.save_lock.lock();
+            if version <= *written {
+                // 更新的快照已经落盘
+                return;
+            }
+            match crate::common::fs::write_atomic(path, &json) {
+                Ok(()) => *written = version,
+                Err(e) => tracing::warn!("写入客户端 Key 文件失败: {}", e),
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(write_snapshot);
+            }
+            _ => write_snapshot(),
         }
     }
 
@@ -220,7 +252,7 @@ impl ClientKeyManager {
         };
         inner.by_key.insert(plaintext, id);
         inner.entries.insert(id, entry.clone());
-        self.save_locked(&inner);
+        self.persist(inner);
         entry
     }
 
@@ -296,7 +328,7 @@ impl ClientKeyManager {
         inner.by_key = by_key;
 
         if changed {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
     }
 
@@ -314,7 +346,7 @@ impl ClientKeyManager {
             None => false,
         };
         if removed {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         removed
     }
@@ -329,7 +361,7 @@ impl ClientKeyManager {
             None => false,
         };
         if updated {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         updated
     }
@@ -363,7 +395,7 @@ impl ClientKeyManager {
             None => false,
         };
         if updated {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         updated
     }
@@ -419,7 +451,7 @@ impl ClientKeyManager {
             }
         }
         if affected > 0 {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         affected
     }
@@ -436,7 +468,7 @@ impl ClientKeyManager {
             }
         }
         if affected > 0 {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         affected
     }
@@ -452,7 +484,7 @@ impl ClientKeyManager {
         entry.key = new_key.clone();
         let snapshot = entry.clone();
         inner.by_key.insert(new_key, id);
-        self.save_locked(&inner);
+        self.persist(inner);
         Some(snapshot)
     }
 
@@ -473,7 +505,7 @@ impl ClientKeyManager {
             None => false,
         };
         if updated {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         updated
     }
@@ -560,7 +592,7 @@ impl ClientKeyManager {
             None => false,
         };
         if updated {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         updated
     }
@@ -580,8 +612,8 @@ impl ClientKeyManager {
                 entry.total_credits += usage.credits;
             }
             entry.last_used_at = Some(Utc::now().to_rfc3339());
+            self.persist(inner);
         }
-        self.save_locked(&inner);
     }
 
     pub fn record_successful_call(&self, id: u64) {
@@ -589,7 +621,7 @@ impl ClientKeyManager {
         if let Some(entry) = inner.entries.get_mut(&id) {
             entry.total_successful_calls = entry.total_successful_calls.saturating_add(1);
             entry.last_used_at = Some(Utc::now().to_rfc3339());
-            self.save_locked(&inner);
+            self.persist(inner);
         }
     }
 
@@ -663,6 +695,32 @@ mod tests {
             duration_ms: 0,
             status: "success".into(),
         }
+    }
+
+    #[test]
+    fn readers_progress_during_blocked_save_and_newest_snapshot_survives_restart() {
+        let path = std::env::temp_dir().join(format!("key-lock-{}.json", uuid::Uuid::new_v4()));
+        let manager = ClientKeyManager::load(&path).unwrap();
+        let id = manager.create("synthetic".into(), None, None).id;
+        std::thread::scope(|scope| {
+            // 模拟写盘暂停，所有结算仍须能发布内存快照，读者可继续查询。
+            let blocked = manager.save_lock.lock();
+            for _ in 0..12 {
+                scope.spawn(|| manager.record_usage(&usage(id, 1, 2, 0, 0, 0.25), true));
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                if manager.inner.try_read().is_some_and(|inner| inner.entries[&id].total_successful_calls == 12) { break; }
+                assert!(std::time::Instant::now() < deadline, "blocked disk write stalled readers");
+                std::thread::yield_now();
+            }
+            drop(blocked);
+        });
+        let persisted = ClientKeyManager::load(&path).unwrap().list();
+        assert_eq!(persisted[0].total_successful_calls, 12);
+        assert_eq!(persisted[0].total_calls, 0);
+        assert_eq!(persisted[0].total_credits, 3.0);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

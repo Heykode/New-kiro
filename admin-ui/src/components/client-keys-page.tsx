@@ -583,6 +583,15 @@ export function ClientKeysPage() {
           ),
       },
       {
+        id: 'creditWindows',
+        header: 'Credit · 今天 / 近30天 / 累计',
+        align: 'right',
+        cell: (k) => <span className="console-num" title={`服务端自然日，仅统计可用日志。近 30 天有日志的天数：${k.recordedDays ?? '未知'}；— 表示无记录。`}>
+          {k.todayCredits == null ? '—' : formatCredits(k.todayCredits)} / {k.last30DaysCredits == null ? '—' : formatCredits(k.last30DaysCredits)} / {formatCredits(k.totalCredits)}
+          {k.recordedDays != null && k.recordedDays < 30 && <small className="block text-muted-foreground">有记录 {k.recordedDays}/30 天</small>}
+        </span>,
+      },
+      {
         id: 'totalCalls',
         header: '总调用',
         align: 'right',

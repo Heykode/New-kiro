@@ -25,7 +25,8 @@ use super::{
         CreateClientKeyRequest, CreateClientKeyResponse, CredentialsQuery, GroupsQuery,
         ModelTestRequest,
         CredentialMetadataSchemaConfig,
-        SetAccountRpmLimitConfigRequest, SetAccountThrottleConfigRequest, SetDisabledRequest,
+        SetAccountConcurrencyLimitConfigRequest, SetAccountRpmLimitConfigRequest,
+        SetAccountThrottleConfigRequest, SetDisabledRequest, SetMaxConcurrencyRequest,
         SetGlobalProxyRequest,
         SetCacheMeteringConfigRequest, SetSessionAffinityConfigRequest,
         SetLoadBalancingModeRequest, SetLoadFactorRequest, SetLogGovernanceConfigRequest, SetPriorityRequest,
@@ -134,6 +135,39 @@ pub async fn set_credential_priority(
     }
 }
 
+/// POST /api/admin/credentials/:id/max-concurrency
+/// 设置凭据并发上限：`null` = 跟随全局，`0` = 不限制
+pub async fn set_credential_max_concurrency(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+    Json(payload): Json<SetMaxConcurrencyRequest>,
+) -> impl IntoResponse {
+    match state.service.set_max_concurrency(id, payload.max_concurrency) {
+        Ok(persisted) => {
+            let desc = match payload.max_concurrency {
+                None => "跟随全局".to_string(),
+                Some(0) => "不限制".to_string(),
+                Some(n) => n.to_string(),
+            };
+            let message = if persisted {
+                format!("凭据 #{} 并发上限已设置为 {}", id, desc)
+            } else {
+                format!(
+                    "凭据 #{} 并发上限已设置为 {}，但未写回凭据文件（单凭据格式或未指定凭据文件时不回写），重启后失效",
+                    id, desc
+                )
+            };
+            Json(super::types::SetMaxConcurrencyResponse {
+                success: true,
+                message,
+                persisted,
+            })
+            .into_response()
+        }
+        Err(e) => e.into_http_response(),
+    }
+}
+
 /// POST /api/admin/credentials/:id/load-factor
 /// 设置凭据负载因子（均衡模式下的调度权重）
 pub async fn set_credential_load_factor(
@@ -187,7 +221,16 @@ pub async fn get_credential_balance(
     Path(id): Path<u64>,
 ) -> impl IntoResponse {
     match state.service.get_balance(id).await {
-        Ok(response) => Json(response).into_response(),
+        Ok(response) => {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all="camelCase")]
+            struct Observation {
+                #[serde(flatten)]
+                balance: super::types::BalanceResponse,
+                observed_at: Option<f64>,
+            }
+            Json(Observation { balance: response, observed_at: state.service.balance_observation(id) }).into_response()
+        },
         Err(e) => e.into_http_response(),
     }
 }
@@ -307,83 +350,15 @@ pub async fn batch_import_credentials(
     Json(req): Json<BatchImportRequest>,
 ) -> Response {
     let concurrency = req.concurrency.unwrap_or(8).clamp(1, 16) as usize;
-    let total = req.credentials.len();
     let verify = req.verify;
 
     let (tx, rx) = futures::channel::mpsc::unbounded::<BatchImportEvent>();
     let service = state.service.clone();
 
-    // 单个 orchestrator 任务：buffer_unordered 提供有界并发，逐条把结果写回 SSE 流。
-    tokio::spawn(async move {
-        let mut work = futures::stream::iter(req.credentials.into_iter().enumerate())
-            .map(|(index, cred_req)| {
-                let service = Arc::clone(&service);
-                async move {
-                    let result = service.import_one_credential(cred_req, verify).await;
-                    (index, result)
-                }
-            })
-            .buffer_unordered(concurrency);
-
-        let mut imported = 0_usize;
-        let mut verified = 0_usize;
-        let mut duplicate = 0_usize;
-        let mut failed = 0_usize;
-        let mut rolled_back = 0_usize;
-        let mut cancelled = false;
-
-        while let Some((index, result)) = work.next().await {
-            let event = result.into_event(index);
-            match event.status.as_str() {
-                "imported" => imported += 1,
-                "verified" => verified += 1,
-                "duplicate" => duplicate += 1,
-                "failed" => {
-                    failed += 1;
-                    if event.rolled_back == Some(true) {
-                        rolled_back += 1;
-                    }
-                }
-                _ => {}
-            }
-            // 客户端断开（abort / 关闭连接）→ 接收端随响应体被 drop，send 失败：
-            // 停止处理剩余凭据。break 会丢弃 buffer_unordered 内 in-flight 的 future。
-            if tx.unbounded_send(event).is_err() {
-                let processed = imported + verified + duplicate + failed;
-                tracing::info!(
-                    "批量导入被客户端中断，停止剩余凭据（已完成 {}/{}）",
-                    processed,
-                    total
-                );
-                cancelled = true;
-                break;
-            }
-        }
-
-        // 仅在正常结束时发汇总；客户端中断则不发（流已被对端关闭）。
-        if !cancelled {
-            let summary = BatchImportEvent {
-                index: None,
-                status: "summary".to_string(),
-                credential_id: None,
-                email: None,
-                usage: None,
-                subscription: None,
-                error: None,
-                rolled_back: None,
-                summary: Some(BatchImportSummary {
-                    total,
-                    imported,
-                    verified,
-                    duplicate,
-                    failed,
-                    rolled_back,
-                }),
-            };
-            let _ = tx.unbounded_send(summary);
-        }
-        // tx 在此 drop，SSE 流随之关闭
-    });
+    tokio::spawn(run_batch(req.credentials, concurrency, tx, move |request| {
+        let service = Arc::clone(&service);
+        async move { service.import_one_credential(request, verify).await }
+    }));
 
     let body = rx.map(|event| {
         let json = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
@@ -398,6 +373,120 @@ pub async fn batch_import_credentials(
         .header(header::CONNECTION, "keep-alive")
         .body(Body::from_stream(body))
         .unwrap()
+}
+
+async fn run_batch<T, F, Fut>(
+    items: Vec<T>,
+    concurrency: usize,
+    tx: futures::channel::mpsc::UnboundedSender<BatchImportEvent>,
+    mut process: F,
+) where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = super::service::ImportItemResult>,
+{
+    // 断开后不再启动新的条目，但让已开始的任务完成验证或清理。
+    let total = items.len();
+    let mut remaining = items.into_iter().enumerate();
+    let mut work = futures::stream::FuturesUnordered::new();
+    let mut imported = 0_usize;
+    let mut verified = 0_usize;
+    let mut duplicate = 0_usize;
+    let mut failed = 0_usize;
+    let mut rolled_back = 0_usize;
+    let mut cleanup_unconfirmed = 0_usize;
+    let mut cancelled = false;
+
+    loop {
+        while !cancelled && !tx.is_closed() && work.len() < concurrency {
+            let Some((index, request)) = remaining.next() else { break };
+            let item = process(request);
+            work.push(async move { (index, item.await) });
+        }
+        let Some((index, result)) = work.next().await else { break };
+        if cancelled { continue; }
+        let event = result.into_event(index);
+        match event.status.as_str() {
+            "imported" => imported += 1,
+            "verified" => verified += 1,
+            "duplicate" => duplicate += 1,
+            "failed" => {
+                failed += 1;
+                if event.rolled_back == Some(true) {
+                    rolled_back += 1;
+                } else if event.credential_id.is_some() {
+                    cleanup_unconfirmed += 1;
+                }
+            }
+            _ => {}
+        }
+        // 客户端断开（abort / 关闭连接）→ 接收端随响应体被 drop，send 失败：
+        // 停止添加新的任务，让已开始的任务收尾。
+        if tx.unbounded_send(event).is_err() {
+            let processed = imported + verified + duplicate + failed;
+            tracing::info!(
+                "批量导入被客户端中断，停止剩余凭据（已完成 {}/{}）",
+                processed,
+                total
+            );
+            cancelled = true;
+        }
+    }
+
+    // 仅在正常结束时发汇总；客户端中断则不发（流已被对端关闭）。
+    if !cancelled {
+        let summary = BatchImportEvent {
+            index: None,
+            status: "summary".to_string(),
+            credential_id: None,
+            email: None,
+            usage: None,
+            subscription: None,
+            error: None,
+            rolled_back: None,
+            summary: Some(BatchImportSummary {
+                total,
+                imported,
+                verified,
+                duplicate,
+                failed,
+                rolled_back,
+                cleanup_unconfirmed,
+                not_created: failed - rolled_back - cleanup_unconfirmed,
+            }),
+        };
+        let _ = tx.unbounded_send(summary);
+    }
+}
+
+#[tokio::test]
+async fn disconnect_drains_started_verifications_without_scheduling_more() {
+    use super::service::{ImportItemResult, ImportStatus};
+    use tokio::sync::{Semaphore, mpsc};
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let (finished, mut finishes) = mpsc::unbounded_channel();
+    let gate = Arc::new(Semaphore::new(0));
+    let barrier = gate.clone();
+    let task = tokio::spawn(run_batch(vec![1, 2, 3, 4], 2, tx, move |id| {
+        let gate = barrier.clone();
+        let done = finished.clone();
+        started.send(id).unwrap();
+        async move {
+            gate.acquire().await.unwrap().forget();
+            done.send(id).unwrap();
+            ImportItemResult { status: ImportStatus::Failed, credential_id: Some(id),
+                email: None, balance: None, error: None, rolled_back: true }
+        }
+    }));
+    assert_eq!(starts.recv().await, Some(1));
+    assert_eq!(starts.recv().await, Some(2));
+    drop(rx);
+    gate.add_permits(4);
+    task.await.unwrap();
+    assert_eq!(starts.recv().await, None);
+    let mut finished = vec![finishes.recv().await.unwrap(), finishes.recv().await.unwrap()];
+    finished.sort();
+    assert_eq!(finished, vec![1, 2]);
 }
 
 /// DELETE /api/admin/credentials/:id
@@ -730,6 +819,26 @@ pub async fn set_account_rpm_limit_config(
     }
 }
 
+/// GET /api/admin/config/account-concurrency-limit
+/// 获取单账号并发上限配置
+pub async fn get_account_concurrency_limit_config(
+    State(state): State<AdminState>,
+) -> impl IntoResponse {
+    Json(state.service.get_account_concurrency_limit_config())
+}
+
+/// PUT /api/admin/config/account-concurrency-limit
+/// 更新单账号并发上限配置
+pub async fn set_account_concurrency_limit_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetAccountConcurrencyLimitConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_account_concurrency_limit_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
 /// GET /api/admin/config/quota-reset-recovery
 pub async fn get_quota_reset_recovery_config(State(state): State<AdminState>) -> impl IntoResponse {
     Json(state.service.get_quota_reset_recovery_config())
@@ -877,13 +986,7 @@ pub async fn complete_social_login(
 ) -> impl IntoResponse {
     match state
         .service
-        .complete_social_login(
-            &session_id,
-            payload.code,
-            payload.state,
-            payload.login_option,
-            payload.path,
-        )
+        .complete_social_login(&session_id, payload)
         .await
     {
         Ok(response) => Json(response).into_response(),
@@ -1067,13 +1170,7 @@ pub async fn complete_social_relogin(
 ) -> impl IntoResponse {
     match state
         .service
-        .complete_social_login(
-            &session_id,
-            payload.code,
-            payload.state,
-            payload.login_option,
-            payload.path,
-        )
+        .complete_social_login(&session_id, payload)
         .await
     {
         Ok(response) => Json(response).into_response(),
@@ -1138,6 +1235,7 @@ pub async fn update_admin_key(
 
 fn key_to_item(k: &super::client_keys::ClientKey) -> ClientKeyItem {
     ClientKeyItem {
+        today_credits: None, last30_days_credits: None, recorded_days: 0,
         id: k.id,
         masked_key: mask_client_key(&k.key),
         name: k.name.clone(),
@@ -1249,7 +1347,7 @@ pub async fn list_client_keys(
 
     // 3. 分页
     let page_size = query.effective_page_size();
-    let (page, page_size_opt, paged_keys) = if page_size > 0 {
+    let (page, page_size_opt, mut paged_keys) = if page_size > 0 {
         let page = query.effective_page();
         let start = page.saturating_sub(1).saturating_mul(page_size);
         let items = filtered.into_iter().skip(start).take(page_size).collect();
@@ -1258,6 +1356,14 @@ pub async fn list_client_keys(
         (None, None, filtered)
     };
 
+    let (windows, days) = state.usage_aggregator.key_windows(Local::now().date_naive());
+    for key in &mut paged_keys {
+        key.recorded_days = days;
+        if let Some(&(today, month)) = windows.get(&key.id) {
+            key.today_credits = today;
+            key.last30_days_credits = Some(month);
+        }
+    }
     Json(ClientKeysResponse {
         total,
         filtered_total: if page_size > 0
@@ -1586,6 +1692,10 @@ fn parse_stats_window(params: &HashMap<String, String>) -> Result<StatsQueryWind
     let granularity = parse_granularity(params)?;
     match (params.get("startDate"), params.get("endDate")) {
         (Some(start), Some(end)) => custom_stats_window(start, end, granularity),
+        (None, None) if params.get("range").is_some_and(|v| v == "today") => {
+            let today = Local::now().date_naive().to_string();
+            custom_stats_window(&today, &today, granularity)
+        }
         (None, None) => Ok(StatsQueryWindow::preset(parse_range(params)?, granularity)),
         _ => Err("startDate 和 endDate 必须同时提供".to_string()),
     }
@@ -1661,7 +1771,32 @@ pub async fn stats_overview(State(state): State<AdminState>) -> impl IntoRespons
 }
 
 pub async fn stats_credential_activity(State(state): State<AdminState>) -> impl IntoResponse {
-    Json(state.usage_aggregator.query_credential_activity())
+    // 用量统计按请求完成记账；进行中请求数直接取调度器实时值，随这个 5 秒轮询一起返回，
+    // 卡片上的「并发 当前 / 上限」就不必等凭据列表 30 秒一次的刷新。
+    let mut activity: std::collections::HashMap<u64, super::types::CredentialActivityView> = state
+        .usage_aggregator
+        .query_credential_activity()
+        .into_iter()
+        .map(|(id, activity)| {
+            (
+                id,
+                super::types::CredentialActivityView {
+                    activity,
+                    in_flight: 0,
+                },
+            )
+        })
+        .collect();
+    for (id, in_flight) in state.service.credential_in_flight_counts() {
+        activity
+            .entry(id)
+            .or_insert_with(|| super::types::CredentialActivityView {
+                activity: Default::default(),
+                in_flight: 0,
+            })
+            .in_flight = in_flight;
+    }
+    Json(activity)
 }
 
 #[derive(serde::Deserialize)]
@@ -1989,6 +2124,7 @@ pub async fn list_traces(
                 "totalTokens": r.input_tokens + r.output_tokens + r.cache_creation_tokens + r.cache_read_tokens,
                 "credits": r.credits,
                 "firstTokenMs": r.first_token_ms,
+                "stages": r.stages,
                 "sessionId": r.session_id,
                 "stickyOutcome": r.sticky_outcome,
                 "previousCredentialId": r.previous_credential_id,

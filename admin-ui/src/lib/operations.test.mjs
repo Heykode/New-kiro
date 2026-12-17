@@ -1,3 +1,4 @@
+import { previewModelImport } from './model-import.ts'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { analyzeCatalog, catalogChanges } from './model-catalog.ts'
@@ -32,4 +33,15 @@ test('report dates cover calendar months including leap day and reject invalid d
   assert.equal(reportWindow('2026-02-29', false), null)
   assert.equal(reportWindow('2026-12-25', true).endDate, '2026-12-31')
   assert.equal(reportWindow('2026-12-25', false).startDate, '2026-12-25')
+})
+
+test('model imports keep saved IDs and only add the first valid alias, even with shared backend', () => {
+  const saved = [{id:'Alpha', backendId:'original'}]
+  const { models, issues } = previewModelImport(JSON.stringify({models:[
+    {id:' alpha ', backendId:'overwrite'}, {id:'beta', backendId:'original', contextWindow:-1},
+    {id:'Beta', backendId:'original'}, {id:'BETA', backendId:'other'}, null,
+  ]}), saved)
+  assert.deepEqual(models.map(m => m.id), ['Beta'])
+  assert.equal(issues.length, 4)
+  assert.equal(saved[0].backendId, 'original')
 })

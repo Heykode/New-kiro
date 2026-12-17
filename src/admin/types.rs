@@ -129,6 +129,14 @@ pub struct CredentialStatusItem {
     pub priority: u32,
     /// 负载因子（均衡模式下的调度权重，数值越大调度频次越高，默认为 10）
     pub load_factor: u32,
+    /// 凭据自己的并发上限设置：缺省 = 跟随全局，`0` = 不限制
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
+    /// 当前生效的并发上限；缺省 = 不限制
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_max_concurrency: Option<u32>,
+    /// 当前进行中的请求数
+    pub in_flight: u32,
     /// 是否被禁用
     pub disabled: bool,
     /// 连续失败次数
@@ -201,6 +209,14 @@ pub struct CredentialStatusItem {
     /// 凭据添加（创建）时间（RFC3339 格式）；旧凭据缺失时为 None
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_quota: Option<crate::kiro::model::credentials::InitialQuota>,
+    /// SSO / Auth Region。重新登录时回填 AWS Region。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// SSO Start URL。重新登录时回填。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_url: Option<String>,
 }
 
 /// 单个凭据 metadata 字段的可展示信息。
@@ -245,6 +261,35 @@ pub struct SetLoadFactorRequest {
     /// 新负载因子值（>= 1）
     #[serde(alias = "weight")]
     pub load_factor: u32,
+}
+
+/// 凭据活跃度视图：用量统计（按完成记账）+ 调度器的实时进行中请求数
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialActivityView {
+    #[serde(flatten)]
+    pub activity: super::usage_stats::CredentialActivity,
+    /// 当前进行中的请求数（实时）
+    pub in_flight: u32,
+}
+
+/// 修改单凭据并发上限响应
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMaxConcurrencyResponse {
+    pub success: bool,
+    pub message: String,
+    /// 是否已写回凭据文件；单凭据格式或无文件路径时为 false（只在当前进程生效，重启后失效）
+    pub persisted: bool,
+}
+
+/// 修改单凭据并发上限请求
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMaxConcurrencyRequest {
+    /// `null` / 缺省 = 跟随全局；`0` = 不限制；其他值 = 该凭据自己的上限
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
 }
 
 /// 添加凭据请求
@@ -304,6 +349,10 @@ pub struct AddCredentialRequest {
     #[serde(default = "default_load_factor")]
     #[serde(alias = "weight")]
     pub load_factor: u32,
+
+    /// 并发上限覆盖（可选）：缺省 = 跟随全局，`0` = 不限制
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
 
     /// 凭据级 Region 配置（用于 OIDC token 刷新）
     /// 未配置时回退到 config.json 的全局 region
@@ -398,12 +447,27 @@ pub struct UpdateCredentialRequest {
     #[serde(default)]
     #[serde(alias = "weight")]
     pub load_factor: Option<u32>,
+    /// 并发上限覆盖：字段缺省 = 不修改；`null` = 跟随全局；`0` = 不限制；其他值 = 该凭据自己的上限
+    #[serde(default, deserialize_with = "present_or_null")]
+    pub max_concurrency: Option<Option<u32>>,
+}
+
+/// 区分「字段缺省」与「显式 null」：缺省走 `#[serde(default)]` 得到 `None`，
+/// 出现（含 null）时包一层 `Some`。
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// 添加凭据成功响应
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddCredentialResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance_verified: Option<bool>,
     pub success: bool,
     pub message: String,
     /// 新添加的凭据 ID
@@ -475,6 +539,8 @@ pub struct BatchImportSummary {
     pub duplicate: usize,
     pub failed: usize,
     pub rolled_back: usize,
+    pub cleanup_unconfirmed: usize,
+    pub not_created: usize,
 }
 
 // ============ 余额查询 ============
@@ -549,6 +615,15 @@ pub struct AvailableModelItem {
     /// 最大输出 Token 数
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<i64>,
+    /// 计费倍率（上游 `rateMultiplier`）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_multiplier: Option<f64>,
+    /// 计费单位（上游 `rateUnit`，如 "Credit"）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_unit: Option<String>,
+    /// 上游声明可用的 effort 档位；未声明时省略
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<String>,
 }
 
 /// 真实模型请求测试参数。
@@ -740,6 +815,28 @@ pub struct SetAccountRpmLimitConfigRequest {
     #[serde(default)]
     pub enabled: Option<bool>,
     /// 每分钟上限；缺省表示不修改，1..=100000
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// 单账号并发上限配置响应
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountConcurrencyLimitConfigResponse {
+    /// 是否启用单账号并发上限
+    pub enabled: bool,
+    /// 未单独设置的凭据使用的默认并发上限
+    pub limit: u32,
+}
+
+/// 更新单账号并发上限配置
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAccountConcurrencyLimitConfigRequest {
+    /// 是否启用；缺省表示不修改
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// 默认并发上限；缺省表示不修改，1..=10000
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -1217,6 +1314,11 @@ pub struct UpdateAdminKeyRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientKeyItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub today_credits: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last30_days_credits: Option<f64>,
+    pub recorded_days: usize,
     pub id: u64,
     /// 脱敏后的 Key 展示（如 sk-abcde...mnop）
     pub masked_key: String,
@@ -1402,7 +1504,7 @@ pub struct StartIdcLoginResponse {
     pub poll_interval: i64,
 }
 
-/// 轮询 IdC 登录状态响应
+/// 轮询 IdC / Portal 登录状态响应
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase", tag = "status")]
 pub enum PollIdcLoginResponse {
@@ -1412,6 +1514,12 @@ pub enum PollIdcLoginResponse {
     Success { credential_id: u64 },
     #[serde(rename = "expired")]
     Expired,
+    /// 远程手动完成场景：Organization 第一段回调解析完成后，需要用户继续打开 IdP 授权页
+    #[serde(rename = "redirect")]
+    Redirect {
+        #[serde(rename = "authorizeUrl")]
+        authorize_url: String,
+    },
 }
 
 // ============ Social 登录（Portal PKCE OAuth） ============
@@ -1448,15 +1556,20 @@ pub struct StartSocialLoginResponse {
     pub expires_at: String,
 }
 
-/// 手动完成 Social 登录请求（远程访问场景：从浏览器地址栏复制回调 URL）
+/// 手动完成 Social / Organization 登录请求（远程访问场景：从浏览器地址栏复制回调 URL）
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompleteSocialLoginRequest {
-    /// OAuth 授权码（从回调 URL 的 code 参数提取）
+    /// 原始回调 URL（推荐，同时支持 Social 与 Organization 两段式回调）
+    #[serde(default)]
+    pub callback_url: Option<String>,
+    /// OAuth 授权码（旧客户端兼容字段，从回调 URL 的 code 参数提取）
+    #[serde(default)]
     pub code: String,
-    /// OAuth state（从回调 URL 的 state 参数提取，用于 CSRF 校验）
+    /// OAuth state（旧客户端兼容字段，从回调 URL 的 state 参数提取，用于 CSRF 校验）
+    #[serde(default)]
     pub state: String,
-    /// 登录选项（从回调 URL 的 login_option 参数提取，可为空）
+    /// 登录选项（旧客户端兼容字段，从回调 URL 的 login_option 参数提取，可为空）
     #[serde(default)]
     pub login_option: String,
     /// 回调 URL 的路径（如 /oauth/callback）

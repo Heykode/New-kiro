@@ -168,6 +168,23 @@ export async function setCredentialLoadFactor(
   return data
 }
 
+export interface SetMaxConcurrencyResponse extends SuccessResponse {
+  /** 是否已写回凭据文件；false 表示只在当前进程生效，重启后失效 */
+  persisted: boolean
+}
+
+// 设置凭据并发上限：null = 跟随全局，0 = 不限制
+export async function setCredentialMaxConcurrency(
+  id: number,
+  maxConcurrency: number | null
+): Promise<SetMaxConcurrencyResponse> {
+  const { data } = await api.post<SetMaxConcurrencyResponse>(
+    `/credentials/${id}/max-concurrency`,
+    { maxConcurrency }
+  )
+  return data
+}
+
 // 重置失败计数
 export async function resetCredentialFailure(
   id: number
@@ -193,6 +210,7 @@ export async function clearThrottle(id: number): Promise<SuccessResponse> {
 // 获取凭据余额
 export async function getCredentialBalance(id: number): Promise<BalanceResponse> {
   const { data } = await api.get<BalanceResponse>(`/credentials/${id}/balance`)
+  if (data?.id !== id) throw new Error('余额所属账号与请求不符')
   return data
 }
 
@@ -257,6 +275,8 @@ export interface BatchImportSummary {
   duplicate: number
   failed: number
   rolledBack: number
+  cleanupUnconfirmed?: number
+  notCreated?: number
 }
 
 export interface BatchImportCredentialsRequest {
@@ -313,33 +333,54 @@ export async function batchImportCredentials(
   const decoder = new TextDecoder()
   let buffer = ''
 
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-
-    // SSE 事件以空行（\n\n）分隔
-    let sep: number
-    while ((sep = buffer.indexOf('\n\n')) !== -1) {
-      const raw = buffer.slice(0, sep)
-      buffer = buffer.slice(sep + 2)
-      const dataLine = raw.split('\n').find((l) => l.startsWith('data:'))
-      if (!dataLine) continue
-      const jsonStr = dataLine.slice(5).trim()
-      if (!jsonStr) continue
-      let ev: Record<string, unknown>
-      try {
-        ev = JSON.parse(jsonStr)
-      } catch {
-        continue
+  const seen = new Set<number>()
+  const counts = { imported: 0, verified: 0, duplicate: 0, failed: 0, rolledBack: 0, cleanupUnconfirmed: 0, notCreated: 0 }
+  let summary: BatchImportSummary | undefined
+  let invalid = false
+  const total = req.credentials.length
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      buffer += decoder.decode(value, { stream: !done })
+      const frames = buffer.split(/\r?\n\r?\n/)
+      buffer = frames.pop()!
+      for (const frame of frames) {
+        const payload = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n')
+        if (!payload) continue // SSE 心跳
+        let event
+        try { event = JSON.parse(payload) } catch { invalid = true; continue }
+        if (!event || summary) { invalid = true; continue }
+        if (event.status === 'summary') {
+          summary = event.summary
+          if (!summary || seen.size !== total) invalid = true
+          continue
+        }
+        const item: BatchImportItemEvent = event
+        const { index, status, credentialId, rolledBack } = item
+        if (!Number.isSafeInteger(index) || index < 0 || index >= total || seen.has(index) ||
+            !['failed', 'duplicate', req.verify === false ? 'imported' : 'verified'].includes(status) ||
+            (credentialId != null && (!Number.isSafeInteger(credentialId) || credentialId < 1)) ||
+            (credentialId == null && (status === 'verified' || status === 'imported' || rolledBack === true)) ||
+            (rolledBack != null && (typeof rolledBack !== 'boolean' || status !== 'failed'))) {
+          invalid = true
+          continue
+        }
+        seen.add(index)
+        counts[status]++
+        if (status === 'failed') counts[rolledBack ? 'rolledBack' : credentialId != null ? 'cleanupUnconfirmed' : 'notCreated']++
+        onEvent(item)
       }
-      if (ev.status === 'summary') {
-        onSummary(ev.summary as BatchImportSummary)
-      } else {
-        onEvent(ev as unknown as BatchImportItemEvent)
-      }
+      if (done) break
     }
+  } finally {
+    reader.releaseLock()
   }
+  if (invalid || buffer.trim() || !summary || summary.total !== total || seen.size !== total) throw new Error('导入回执不完整')
+  for (const key of Object.keys(counts) as (keyof typeof counts)[]) {
+    if (summary[key] === undefined && (key === 'cleanupUnconfirmed' || key === 'notCreated')) continue // 旧版
+    if (summary[key] !== counts[key]) throw new Error('导入汇总与逐条结果不符')
+  }
+  onSummary({ total, ...counts })
 }
 
 // 删除凭据
@@ -624,6 +665,29 @@ export async function setAccountRpmLimitConfig(
   patch: Partial<AccountRpmLimitConfig>,
 ): Promise<AccountRpmLimitConfig> {
   const { data } = await api.put<AccountRpmLimitConfig>('/config/account-rpm-limit', patch)
+  return data
+}
+
+export interface AccountConcurrencyLimitConfig {
+  enabled: boolean
+  /** 未单独设置的凭据使用的默认并发上限 */
+  limit: number
+}
+
+// 获取单账号并发上限配置
+export async function getAccountConcurrencyLimitConfig(): Promise<AccountConcurrencyLimitConfig> {
+  const { data } = await api.get<AccountConcurrencyLimitConfig>('/config/account-concurrency-limit')
+  return data
+}
+
+// 更新单账号并发上限配置
+export async function setAccountConcurrencyLimitConfig(
+  patch: Partial<AccountConcurrencyLimitConfig>,
+): Promise<AccountConcurrencyLimitConfig> {
+  const { data } = await api.put<AccountConcurrencyLimitConfig>(
+    '/config/account-concurrency-limit',
+    patch,
+  )
   return data
 }
 

@@ -35,6 +35,7 @@ import {
 } from '@/components/ui/select'
 
 const RANGES: { label: string; value: StatsRange }[] = [
+  { label: '今天', value: 'today' },
   { label: '24 小时', value: '24h' },
   { label: '7 天', value: '7d' },
   { label: '30 天', value: '30d' },
@@ -61,7 +62,7 @@ function customTimeFilter(
 }
 
 function presetStartDate(range: StatsRange, endDate: string): string {
-  const days = range === '24h' ? 1 : range === '7d' ? 6 : 29
+  const days = range === 'today' ? 0 : range === '24h' ? 1 : range === '7d' ? 6 : 29
   const d = new Date(`${endDate}T00:00:00`)
   d.setDate(d.getDate() - days)
   return toDateInputValue(d)
@@ -73,6 +74,7 @@ function formatDateText(value: string): string {
 
 function timeLabel(filter: StatsTimeFilter): string {
   const suffix = filter.granularity === 'day' ? '按天' : '按小时'
+  if (filter.range === 'today') return `今天（服务器时间） · ${suffix}`
   if (filter.range) {
     const range = RANGES.find((r) => r.value === filter.range)?.label ?? filter.range
     return `近 ${range} · ${suffix}`
@@ -206,7 +208,7 @@ function useOverviewFilters() {
     return f
   }, [keyFilter, groupFilter])
   const applyCustomRange = () => {
-    setTimeFilter(customTimeFilter(customStartDate, customEndDate, draftGranularity))
+    setTimeFilter(draftRange === 'today' ? { range: 'today', granularity: draftGranularity } : customTimeFilter(customStartDate, customEndDate, draftGranularity))
   }
   const updateCustomStartDate = (value: string) => {
     setCustomStartDate(value)
@@ -221,6 +223,7 @@ function useOverviewFilters() {
     setCustomStartDate(presetStartDate(range, endDate))
     setCustomEndDate(endDate)
     setDraftRange(range)
+    if (range === 'today') setTimeFilter({ range, granularity: draftGranularity })
   }
   return {
     applyCustomRange,
@@ -258,7 +261,7 @@ function aggregateSeries(data: TimeSeriesPoint[]): RangeStats {
   return data.reduce(
     (acc, p) => ({
       calls: acc.calls + p.calls,
-      credits: acc.credits + (p.credits ?? 0),
+      credits: acc.credits + (p.credits ?? NaN),
       errors: acc.errors + p.errors,
       inputTokens: acc.inputTokens + p.inputTokens,
       outputTokens: acc.outputTokens + p.outputTokens,
@@ -292,7 +295,7 @@ function StatsCards({
     {
       icon: <Coins className="h-4 w-4" />,
       label: 'Credit',
-      value: formatCredits(stats.credits),
+      value: Number.isFinite(stats.credits) ? formatCredits(stats.credits) : '—',
       extra: <span className="text-[11px] text-muted-foreground">上游计费量</span>,
     },
     {

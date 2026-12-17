@@ -71,6 +71,7 @@ import { ReloginDialog } from "@/components/relogin-dialog";
 import { CredentialFailuresDialog } from "@/components/credential-failures-dialog";
 import { AvailableModelsDialog } from "@/components/available-models-dialog";
 import { BalanceDialog } from "@/components/balance-dialog";
+import { CredentialConcurrency } from "@/components/credential-concurrency";
 import { getDisposition } from "@/components/console/credential-state";
 import { railBorderClass } from "@/components/console/rail";
 import { PriorityPreview } from "@/components/console/priority-preview";
@@ -86,6 +87,7 @@ interface CredentialCardProps {
   balanceUpdatedAt?: number;
   /** 余额缓存是否已超过 5 分钟新鲜 TTL（true 表示展示“上次”历史缓存余额） */
   balanceStale?: boolean;
+  balanceFailed?: boolean;
   loadingBalance: boolean;
   onRefreshBalance: (id: number) => void | Promise<void>;
   /** 该凭据的失败分类计数（来自 trace 聚合）；无数据时回退 totalFailureCount */
@@ -269,6 +271,8 @@ function getDisabledReasonStyle(reason?: string | null): {
 } | null {
   if (!reason) return null;
   switch (reason) {
+    case "PendingVerification":
+      return { label: "待验证 · 暂停调度", variant: "warning" };
     case "QuotaExceeded":
       return { label: "已超额", variant: "warning" };
     case "TooManyFailures":
@@ -297,15 +301,17 @@ function MetadataSummary({
   wrap?: boolean;
   privacyMode?: boolean;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const entries = metadataEntries(credential);
   if (entries.length === 0) return null;
   if (privacyMode) return <Badge variant="outline" className="self-start">备注已隐藏</Badge>;
 
   return (
     <div
-      className={cn("flex min-w-0 items-center gap-1", wrap ? "flex-wrap" : "mt-1 overflow-hidden")}
+      className={cn("flex min-w-0 items-center gap-1", wrap || expanded ? "flex-wrap" : "mt-1 overflow-hidden")}
       aria-label="凭据 Metadata"
     >
+      {entries.some(e => e.value.length > 18) && <button type="button" className="shrink-0 text-xs text-primary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : '展开备注'}</button>}
       {entries.map((entry) => (
         <span
           key={entry.key}
@@ -320,7 +326,7 @@ function MetadataSummary({
         >
           <span className={cn("shrink-0 text-muted-foreground", wrap && "max-w-32 truncate")}>{entry.label}</span>
           <span className="mx-1 text-border">·</span>
-          <span className="min-w-0 max-w-40 truncate font-medium">{entry.value}</span>
+          <span className={expanded ? "min-w-0 break-all whitespace-normal" : "min-w-0 max-w-40 truncate font-medium"}>{entry.value}</span>
         </span>
       ))}
     </div>
@@ -334,6 +340,7 @@ function CredentialCardImpl({
   balance,
   balanceUpdatedAt,
   balanceStale = false,
+  balanceFailed = false,
   loadingBalance,
   onRefreshBalance,
   failureStats,
@@ -639,7 +646,7 @@ function CredentialCardImpl({
   })();
 
   const effectiveBalanceUpdatedAt = balanceUpdatedAt ?? credential.balanceUpdatedAt;
-  const balanceFreshnessBadge = balance ? (
+  const balanceFreshnessBadge = balanceFailed ? <span className="text-amber-600">刷新失败 · 上次余额</span> : balance ? (
     <span
       className={cn(
         "inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none",
@@ -789,7 +796,7 @@ function CredentialCardImpl({
           <MoreHorizontal className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-48">
+      <DropdownMenuContent align="end" className="w-48 max-h-[70dvh] overflow-y-auto">
         <DropdownMenuItem asChild>
           <a href={`#/costs?credential=${credential.id}`}>查看账号成本</a>
         </DropdownMenuItem>
@@ -953,8 +960,8 @@ function CredentialCardImpl({
           ))}
           {credential.sourceChannel && (
             <span
-              title="账号来源渠道"
-              className="text-[11px] text-muted-foreground/80"
+              title={displaySourceChannel}
+              className="max-w-36 truncate text-[11px] text-muted-foreground/80"
             >
               {displaySourceChannel}
             </span>
@@ -1052,6 +1059,22 @@ function CredentialCardImpl({
                 <Pencil className="h-3 w-3 opacity-60" />
               </button>
             )}
+          </div>
+        </div>
+
+        <div className="w-16 text-center">
+          <div
+            className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/80"
+            title="当前进行中请求数 / 并发上限"
+          >
+            并发
+          </div>
+          <div className="mt-0.5 flex h-[26px] items-center justify-center">
+            <CredentialConcurrency
+              credential={credential}
+              liveInFlight={displayedActivity?.inFlight}
+              className="px-1.5 py-0.5 font-mono text-xs font-semibold"
+            />
           </div>
         </div>
 
@@ -1194,7 +1217,7 @@ function CredentialCardImpl({
         <Switch
           checked={!credential.disabled}
           onCheckedChange={handleToggleDisabled}
-          disabled={setDisabled.isPending}
+          disabled={setDisabled.isPending || credential.disabledReason === "PendingVerification"}
           title={credential.disabled ? "启用" : "禁用"}
           className="scale-90"
         />
@@ -1262,7 +1285,7 @@ function CredentialCardImpl({
               <Switch
                 checked={!credential.disabled}
                 onCheckedChange={handleToggleDisabled}
-                disabled={preview || setDisabled.isPending}
+                disabled={preview || setDisabled.isPending || credential.disabledReason === "PendingVerification"}
                 title={credential.disabled ? "点击启用" : "点击禁用"}
                 aria-label={credential.disabled ? "启用凭据" : "禁用凭据"}
                 className="mt-0.5 shrink-0"
@@ -1293,6 +1316,21 @@ function CredentialCardImpl({
                 添加 {formatCreatedAt(credential.createdAt, false)}
               </span>
             </div>
+            {(groups.length > 0 || metadataEntries(credential).length > 0) && (
+              <div className="flex min-w-0 flex-col gap-1">
+                {groups.length > 0 && (
+                  <div className="flex min-w-0 flex-wrap items-center gap-1">
+                    {privacyMode ? <Badge variant="secondary">分组已隐藏</Badge> : groups.map((group) => (
+                      <Badge key={group} variant="secondary" title={`分组：${group}`} className="min-w-0 max-w-full">
+                        <span className="truncate">{group}</span>
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+                <MetadataSummary credential={credential} wrap privacyMode={privacyMode} />
+              </div>
+            )}
+
             {hasStatusBadges && (
               <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                 {statusBadges}
@@ -1301,7 +1339,7 @@ function CredentialCardImpl({
           </CardHeader>
 
           <CardContent className="flex flex-1 flex-col gap-2 px-4 pb-3 pt-0">
-            <div className="grid min-w-0 grid-cols-[0.85fr_1.3fr_1fr_1fr] gap-1 py-1">
+            <div className="grid min-w-0 grid-cols-[minmax(2.5rem,0.8fr)_minmax(3.75rem,0.9fr)_minmax(3.5rem,1.3fr)_minmax(2.5rem,1fr)_minmax(2.5rem,1fr)] gap-1 py-1">
               <div className="flex min-w-0 flex-col items-start gap-1">
                 <span className="text-[11px] text-muted-foreground">
                   {balanced ? "权重" : "优先级"}
@@ -1328,6 +1366,17 @@ function CredentialCardImpl({
                     <Pencil className="size-2.5 text-muted-foreground" />
                   </button>
                 )}
+              </div>
+              <div className="flex min-w-0 flex-col items-start gap-1">
+                <span className="text-[11px] text-muted-foreground">
+                  并发
+                </span>
+                <CredentialConcurrency
+                  credential={credential}
+                  liveInFlight={displayedActivity?.inFlight}
+                  disabled={preview}
+                  className="h-5 text-xs font-medium"
+                />
               </div>
               <div className="flex min-w-0 flex-col items-start gap-1">
                 <span className="text-[11px] text-muted-foreground">
@@ -1457,21 +1506,6 @@ function CredentialCardImpl({
                 )}
               </div>
             </div>
-
-            {(groups.length > 0 || metadataEntries(credential).length > 0) && (
-              <div className="flex min-w-0 flex-col gap-1">
-                {groups.length > 0 && (
-                  <div className="flex min-w-0 flex-wrap items-center gap-1">
-                    {privacyMode ? <Badge variant="secondary">分组已隐藏</Badge> : groups.map((group) => (
-                      <Badge key={group} variant="secondary" title={`分组：${group}`} className="min-w-0 max-w-full">
-                        <span className="truncate">{group}</span>
-                      </Badge>
-                    ))}
-                  </div>
-                )}
-                <MetadataSummary credential={credential} wrap privacyMode={privacyMode} />
-              </div>
-            )}
 
             <div className="mt-auto flex flex-col gap-2 border-t border-border/40 pt-2.5">
 
@@ -1686,6 +1720,7 @@ function CredentialCardImpl({
       )}
       {showBalanceDialog && (
         <BalanceDialog
+          initialQuota={credential.initialQuota}
           open={showBalanceDialog}
           onOpenChange={setShowBalanceDialog}
           credentialId={showBalanceDialog ? credential.id : null}

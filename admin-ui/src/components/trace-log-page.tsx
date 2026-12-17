@@ -1140,6 +1140,7 @@ function TraceExpandedDetail({
         </div>
       )}
 
+      {!!rec.stages?.length && <StageTimeline stages={rec.stages} total={rec.durationMs} />}
       {/* 尝试链路时间线 */}
       <div className="space-y-2">
         <div className="text-[12px] font-medium text-muted-foreground">
@@ -1728,4 +1729,23 @@ export function TraceLogPage() {
       )}
     </div>
   )
+}
+
+const stageLabels: Record<string, string> = {
+  convert: '请求转换', serialize: '序列化', token_count: 'Token 估算', cache_meter: '缓存计量',
+  acquire: '调度与凭据准备', prepare: '构造上游请求', headers: '等待响应头', send_failed: '发送失败', first_content: '首个可发送内容',
+}
+
+function StageTimeline({ stages, total }: { stages: NonNullable<TraceRecord['stages']>; total: number }) {
+  const percent = (value: number) => `${Math.min(100, 100 * value / Math.max(1, total))}%`
+  return <section className="space-y-2 rounded-lg border p-3 text-xs" aria-label="请求阶段耗时">
+    <p className="font-medium">请求阶段耗时 · 起点相对请求开始，包含每次重试</p>
+    {stages.map(({ name, offsetMs, durationMs }, i) => <div key={i} className="grid grid-cols-[7rem_1fr_auto] items-center gap-2 tabular-nums">
+      <span>{stageLabels[name] ?? name}</span>
+      <span className="h-1.5 rounded bg-secondary overflow-hidden">
+        <span className="block min-w-px h-full bg-primary" style={{ marginLeft: percent(offsetMs), width: percent(durationMs) }} />
+      </span>
+      <span>+{offsetMs} ms{name !== 'first_content' && ` · 耗时 ${durationMs} ms`}</span>
+    </div>)}
+  </section>
 }

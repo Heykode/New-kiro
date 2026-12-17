@@ -561,6 +561,30 @@ impl UsageAggregator {
         }
     }
 
+    /// 一次读取两个自然日窗口；缺少日志桶时不把未知用量填成零。
+    pub fn key_windows(&self, today: NaiveDate) -> (HashMap<u64, (Option<f64>, f64)>, usize) {
+        let mut windows = HashMap::new();
+        let mut days = 0;
+        let inner = self.inner.read();
+        for bucket in &inner.day_buckets {
+            let Some(start) = DateTime::from_timestamp(bucket.ts, 0) else {continue};
+            let age = (today - start.with_timezone(&Local).date_naive()).num_days();
+            if !(0..30).contains(&age) {continue;}
+            days += 1;
+            for (id, stats) in &bucket.by_key {
+                let (day, month) = windows.entry(*id).or_insert((None, 0.0));
+                if age == 0 { *day = Some(stats.credits); }
+                *month += stats.credits;
+            }
+        }
+        (windows, days)
+    }
+
+    pub fn recorded_credits(&self, id: u64) -> Option<f64> {
+        let stats = self.inner.read();
+        stats.day_buckets.iter().filter_map(|b| b.by_credential.get(&id).map(|s| s.credits)).reduce(|a,b| a+b)
+    }
+
     pub fn query_credential_activity(&self) -> HashMap<u64, CredentialActivity> {
         self.query_credential_activity_at(Utc::now())
     }
@@ -1014,6 +1038,21 @@ mod tests {
             duration_ms: 100,
             status: status.to_string(),
         }
+    }
+
+    #[test]
+    fn key_windows_use_calendar_days_and_preserve_missing_data() {
+        let now = activity_test_time();
+        let today = now.with_timezone(&Local).date_naive();
+        let stats = UsageAggregator::new();
+        for (age, credits, key_id) in [(0, 0.0, 1), (29, 2.0, 1), (30, 7.0, 1), (1, 1.5, 2)] {
+            let at = (today - Duration::days(age)).and_hms_opt(12, 0, 0).unwrap().and_local_timezone(Local).unwrap().with_timezone(&Utc);
+            stats.ingest_at(&UsageRecord { credits, key_id, ..activity_record(2, at, "success") }, now);
+        }
+        let (data, days) = stats.key_windows(today);
+        assert_eq!(data[&1], (Some(0.0), 2.0));
+        assert_eq!(data[&2], (None, 1.5));
+        assert_eq!(days, 3);
     }
 
     #[test]

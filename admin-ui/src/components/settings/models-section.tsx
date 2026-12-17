@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
+import { previewModelImport } from '@/lib/model-import'
 import { Cpu, Bot, Sparkles, Wrench, Plus, Trash2, Save, Loader2, AlertCircle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -77,8 +78,15 @@ function UpstreamModelRow({ model }: { model: AvailableModelItem }) {
             </div>
           )}
         </div>
-        {(model.maxInputTokens != null || model.maxOutputTokens != null) && (
+        {(model.rateMultiplier != null ||
+          model.maxInputTokens != null ||
+          model.maxOutputTokens != null) && (
           <div className="flex shrink-0 flex-wrap gap-1 self-start text-[11px] tabular-nums text-muted-foreground">
+            {model.rateMultiplier != null && (
+              <span className="font-medium text-foreground">
+                {Number(model.rateMultiplier.toFixed(2))}x {model.rateUnit || 'Credit'}
+              </span>
+            )}
             {model.maxInputTokens != null && <span>输入 {model.maxInputTokens.toLocaleString()}</span>}
             {model.maxOutputTokens != null && <span>输出 {model.maxOutputTokens.toLocaleString()}</span>}
           </div>
@@ -119,12 +127,15 @@ export function ModelsSection() {
   const [drafts, setDrafts] = useState<CustomModelItem[]>([])
   const [dirty, setDirty] = useState(false)
 
+  const [modelInput, setModelInput] = useState('')
+  const preview = useMemo(() => previewModelImport(modelInput, drafts), [modelInput, drafts])
+
   // 同步自定义模型草稿
   useEffect(() => {
-    if (!customData?.models) return
+    if (dirty || !customData?.models) return
     setDrafts(customData.models.map((m) => ({ ...m })))
     setDirty(false)
-  }, [customData?.models])
+  }, [customData?.models, dirty])
 
   // 按厂商分组上游模型
   const vendorGroups = useMemo(() => {
@@ -171,6 +182,10 @@ export function ModelsSection() {
   }
 
   const apply = () => {
+    if (new Set(drafts.map(m => m.id.trim().toLowerCase())).size !== drafts.length) {
+      toast.error('展示 ID 重复，请修改后再应用')
+      return
+    }
     for (let i = 0; i < drafts.length; i++) {
       const m = drafts[i]
       if (!m.id.trim()) {
@@ -353,6 +368,20 @@ export function ModelsSection() {
               </div>
             </div>
 
+            <details className="mb-3 rounded-lg border p-3 text-xs">
+              <summary className="cursor-pointer">从 JSON 导入模型别名</summary>
+              <textarea aria-label="模型别名 JSON" rows={3} className="my-2 w-full rounded border bg-background p-2 font-mono"
+                placeholder={'[{"id":"展示 ID","backendId":"上游模型 ID"}]'} value={modelInput} onChange={e => setModelInput(e.target.value)} />
+              {modelInput.trim() && <>
+                <div className="mb-2 max-h-36 overflow-y-auto break-all">
+                  {preview.models.map(m => <p key={m.id}>{m.id} → {m.backendId}</p>)}
+                  {preview.issues.map(issue => <p key={issue} className="text-amber-600">{issue}</p>)}
+                </div>
+                <Button size="sm" disabled={customLoading || !customData || customSaving || !preview.models.length} onClick={() => {
+                  setDrafts([...drafts, ...preview.models]); setModelInput(''); markDirty()
+                }}>追加 {preview.models.length} 条到草稿</Button> 点击「应用」后生效
+              </>}
+            </details>
             {customCount === 0 && !customLoading && (
               <p className="py-6 text-center text-[13px] text-muted-foreground">
                 点击「添加模型」创建第一条映射

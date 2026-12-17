@@ -1,583 +1,192 @@
-import { AccountGroupField } from '@/components/account-group-field'
-import { useRef, useState } from 'react'
-import { toast } from 'sonner'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { CheckCircle2, XCircle, AlertCircle, Loader2 } from 'lucide-react'
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-} from '@/components/ui/dialog'
+import { toast } from 'sonner'
+import { AccountGroupField } from '@/components/account-group-field'
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { useCredentials } from '@/hooks/use-credentials'
-import {
-  batchImportCredentials,
-  getProxyPool,
-  type BatchImportItemEvent,
-  type BatchImportSummary,
-} from '@/api/credentials'
-import type {
-  AddCredentialRequest,
-  CredentialMetadata,
-  CredentialSaleStatus,
-  CredentialType,
-} from '@/types/api'
-import { extractErrorMessage, sha256Hex, normalizeImportAuthMethod } from '@/lib/utils'
-import {
-  metadataFieldDefault,
-  metadataFieldValues,
-} from '@/components/credential-metadata-field'
+import { batchImportCredentials, getProxyPool, type BatchImportItemEvent } from '@/api/credentials'
+import { previewImport, type ImportFormat, type PreviewRow } from '@/lib/import-preview'
 
-interface BatchImportDialogProps {
+export interface BatchImportDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
+  initialFormat?: ImportFormat
+  privacyMode?: boolean
+  trigger?: React.RefObject<HTMLButtonElement | null>
 }
 
-interface CredentialInput {
-  groups?: string[]
-  refreshToken?: string
-  clientId?: string
-  clientSecret?: string
-  region?: string
-  authRegion?: string
-  apiRegion?: string
-  priority?: number
-  machineId?: string
-  kiroApiKey?: string
-  authMethod?: string
-  endpoint?: string
-  email?: string
-  proxyUrl?: string
-  proxyUsername?: string
-  proxyPassword?: string
-  // 企业 SSO (external_idp)
-  tokenEndpoint?: string
-  issuerUrl?: string
-  scopes?: string
-  metadata?: Partial<CredentialMetadata>
+const PAGE = 30
+const labels = { ready: '可导入', skipped: '已跳过', duplicate: '重复', invalid: '无效' }
+function describe(e: BatchImportItemEvent) {
+  if (e.status === 'verified') return `余额验活通过${e.usage ? ` · ${e.usage}` : ''}`
+  if (e.status === 'imported') return '已导入（未验活）'
+  if (e.status === 'duplicate') return '服务端查重：已存在'
+  const safe = ['凭据或配置无效', '上游请求失败', '余额数据无效', '请求受限', '账号已移除', '服务端处理失败']
+  const reason = e.error && safe.includes(e.error) ? `${e.error} · ` : ''
+  if (e.rolledBack) return `${reason}验活失败，已清理`
+  if (e.credentialId != null) return `${reason}失败，清理未确认`
+  return `${reason}失败，未创建`
 }
 
-interface VerificationResult {
-  index: number
-  status: 'pending' | 'checking' | 'verifying' | 'verified' | 'imported' | 'duplicate' | 'failed'
-  error?: string
-  usage?: string
-  email?: string
-  credentialId?: number
-  rollbackStatus?: 'success' | 'failed' | 'skipped'
-  rollbackError?: string
+export function BatchImportDialog(props: BatchImportDialogProps) {
+  return props.open ? <ImportForm {...props} /> : null
 }
 
-
-
-export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps) {
+function ImportForm({ onOpenChange, privacyMode, trigger, initialFormat = 'auto' }: BatchImportDialogProps) {
+  const [format, setFormat] = useState(initialFormat)
   const [groups, setGroups] = useState<string[]>([])
-  const [jsonInput, setJsonInput] = useState('')
-  const [importing, setImporting] = useState(false)
-  const [progress, setProgress] = useState({ current: 0, total: 0 })
-  const [currentProcessing, setCurrentProcessing] = useState<string>('')
-  const [results, setResults] = useState<VerificationResult[]>([])
-  // 进行中的 AbortController，用于"停止导入"：abort 会让 fetch 流中断，
-  // 服务端在下次写回事件时检测到接收端关闭即停止处理剩余凭据。
-  const abortRef = useRef<AbortController | null>(null)
+  const [source, setSource] = useState('')
+  const [tags, setTags] = useState('')
+  const [skip, setSkip] = useState(true)
+  const [input, setInput] = useState('')
+  const [files, setFiles] = useState<File[]>([])
+  const [rows, setRows] = useState<PreviewRow[]>([])
+  const [phase, setPhase] = useState<'preview' | 'running' | 'done' | 'incomplete' | 'stopped'>('preview')
+  const [verify, setVerify] = useState(false)
+  const [page, setPage] = useState(0)
+  const [concurrency, setConcurrency] = useState('8')
+  const [preparing, setPreparing] = useState(false)
+  const results = useRef(new Map<number, BatchImportItemEvent>())
+  const [counts, setCounts] = useState({ received: 0, success: 0, failed: 0, duplicate: 0, cleanup: 0 })
+  const abort = useRef<AbortController | null>(null)
+  const { data: existing, isError } = useCredentials()
+  const client = useQueryClient()
+  const { data: pool } = useQuery({ queryKey: ['proxy-pool'], queryFn: getProxyPool })
+  const preview = phase === 'preview'
+  const running = phase === 'running'
+  const hasInput = !!(input.trim() || files.length)
+  useEffect(() => () => abort.current?.abort(), [])
+  useEffect(() => {
+    if (!preview) return
+    setPage(0)
+    setRows([])
+    setPreparing(hasInput)
+    if (!hasInput || !existing) return
+    let active = true
+    const timer = setTimeout(async () => {
+      try {
+        const sources = await Promise.all(files.map(async file => ({ name: file.name, text: await file.text().catch(() => undefined) })))
+        if (input.trim()) sources.unshift({ name: '粘贴', text: input })
+        const next = await previewImport(sources, format, skip, existing)
+        if (active) setRows(next)
+      } catch { if (active) toast.error('无法生成预览，请检查文件和字段类型') }
+      finally { if (active) setPreparing(false) }
+    }, 80)
+    return () => { active = false; clearTimeout(timer) }
+  }, [existing, files, format, input, skip, preview, hasInput])
 
-  const { data: existingCredentials } = useCredentials()
-  const queryClient = useQueryClient()
-  const { data: proxyPool } = useQuery({
-    queryKey: ['proxy-pool'],
-    queryFn: getProxyPool,
-    enabled: open,
-  })
-
-  const resetForm = () => {
-    setGroups([])
-    setJsonInput('')
-    setProgress({ current: 0, total: 0 })
-    setCurrentProcessing('')
-    setResults([])
-  }
-
-  // 按原始下标局部更新单行结果（避免每条全量拷贝之外的额外复杂度）
-  const updateResult = (i: number, patch: Partial<VerificationResult>) => {
-    setResults(prev => {
-      const next = [...prev]
-      next[i] = { ...next[i], ...patch }
-      return next
-    })
-  }
-
-  const handleBatchImport = async (verify: boolean) => {
-    // 先单独解析 JSON，给出精准的错误提示
-    let credentials: CredentialInput[]
+  const stats = useMemo(() => {
+    const totals = { ready: 0, invalid: 0, skipped: 0, duplicate: 0 }
+    for (const row of rows) totals[row.status]++
+    return totals
+  }, [rows])
+  const start = async (check: boolean) => {
+    if (!preview || abort.current || !stats.ready || preparing) return
+    const proxies = pool?.proxies.filter(p => p.enabled) ?? []
+    const selected = rows.flatMap((row, index) => row.request ? [{ index, request: row.request }] : [])
+    const credentials = selected.map(({ request: r }) => ({
+      ...r, groups: groups.length ? groups : r.groups, sourceChannel: source.trim() || r.sourceChannel,
+      metadata: r.metadata && tags.trim() ? { ...r.metadata, tags: tags.trim() } : r.metadata,
+      proxyUrl: r.proxyUrl ?? proxies[Math.floor(Math.random() * proxies.length)]?.url,
+    }))
+    const controller = new AbortController()
+    abort.current = controller
+    setVerify(check)
+    setPhase('running')
+    setPage(0)
+    setRows(rows.map(row => ({ ...row, request: undefined })))
+    setInput('')
+    setFiles([])
+    const totals = { ...counts }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const publish = () => { setCounts({ ...totals }); timer = undefined }
     try {
-      const parsed = JSON.parse(jsonInput)
-      credentials = Array.isArray(parsed) ? parsed : [parsed]
-    } catch (error) {
-      toast.error('JSON 格式错误: ' + extractErrorMessage(error))
-      return
-    }
-
-    if (credentials.length === 0) {
-      toast.error('没有可导入的凭据')
-      return
-    }
-
-    try {
-      setImporting(true)
-      setProgress({ current: 0, total: credentials.length })
-
-      // 初始化结果
-      const initialResults: VerificationResult[] = credentials.map((_, i) => ({
-        index: i + 1,
-        status: 'pending'
-      }))
-      setResults(initialResults)
-
-      // 客户端去重：OAuth 与 API Key 分别使用对应的 hash 集合
-      const existingOauthHashes = new Set(
-        existingCredentials?.credentials
-          .map(c => c.refreshTokenHash)
-          .filter((hash): hash is string => Boolean(hash)) || []
-      )
-      const existingApiKeyHashes = new Set(
-        existingCredentials?.credentials
-          .map(c => c.apiKeyHash)
-          .filter((hash): hash is string => Boolean(hash)) || []
-      )
-
-      // 可用的代理池条目（用于无代理凭据的随机分配）
-      const enabledProxies = proxyPool?.proxies.filter(p => p.enabled) ?? []
-
-      // 本地预处理：代理分配 + 去重 + 校验 + 构造请求。
-      // 不通过的行直接标终态；通过的收集进 toImport，记录其原始下标，
-      // 以便把服务端 SSE 事件（按 toImport 内位置返回 index）映射回对应行。
-      const toImport: { index: number; req: AddCredentialRequest }[] = []
-
-      for (let i = 0; i < credentials.length; i++) {
-        const cred = credentials[i]
-
-        const metadataSchema = existingCredentials?.metadataSchema
-        const metadataType = cred.metadata?.type
-          ?? metadataFieldDefault(metadataSchema, 'type', 'normal')
-        const typeValues = metadataFieldValues(metadataSchema, 'type')
-        if (typeValues.length > 0 && !typeValues.includes(metadataType)) {
-          updateResult(i, { status: 'failed', error: 'metadata.type 不符合当前 schema' })
-          continue
-        }
-        const saleStatus = cred.metadata?.saleStatus
-          ?? metadataFieldDefault(metadataSchema, 'saleStatus', 'not_for_sale')
-        const saleStatusValues = metadataFieldValues(metadataSchema, 'saleStatus')
-        if (saleStatusValues.length > 0 && !saleStatusValues.includes(saleStatus)) {
-          updateResult(i, { status: 'failed', error: 'metadata.saleStatus 不符合当前 schema' })
-          continue
-        }
-        const metadata: CredentialMetadata = {
-          ...cred.metadata,
-          type: metadataType as CredentialType,
-          saleStatus: saleStatus as CredentialSaleStatus,
-        }
-
-        // 若凭据未指定代理且代理池有可用代理，随机分配一个
-        if (!cred.proxyUrl?.trim() && enabledProxies.length > 0) {
-          const picked = enabledProxies[Math.floor(Math.random() * enabledProxies.length)]
-          cred.proxyUrl = picked.url
-        }
-        const isApiKeyCred = !!(cred.kiroApiKey?.trim()) || cred.authMethod === 'api_key'
-
-        updateResult(i, { status: 'checking' })
-
-        if (isApiKeyCred) {
-          const apiKey = cred.kiroApiKey?.trim() || ''
-          if (!apiKey) {
-            updateResult(i, { status: 'failed', error: '缺少 kiroApiKey' })
-            continue
-          }
-          const credHash = await sha256Hex(apiKey)
-          if (existingApiKeyHashes.has(credHash)) {
-            const existingCred = existingCredentials?.credentials.find(c => c.apiKeyHash === credHash)
-            updateResult(i, {
-              status: 'duplicate',
-              error: '该凭据已存在',
-              email: existingCred?.email || undefined
-            })
-            continue
-          }
-          existingApiKeyHashes.add(credHash)
-          toImport.push({
-            index: i,
-            req: {
-              authMethod: 'api_key',
-              kiroApiKey: apiKey,
-              priority: cred.priority || 0,
-              groups: groups.length ? groups : cred.groups,
-              authRegion: cred.authRegion?.trim() || cred.region?.trim() || undefined,
-              apiRegion: cred.apiRegion?.trim() || undefined,
-              machineId: cred.machineId?.trim() || undefined,
-              endpoint: cred.endpoint?.trim() || undefined,
-              email: cred.email?.trim() || undefined,
-              proxyUrl: cred.proxyUrl?.trim() || undefined,
-              proxyUsername: cred.proxyUsername?.trim() || undefined,
-              proxyPassword: cred.proxyPassword?.trim() || undefined,
-              metadata,
-            },
-          })
-        } else {
-          const token = cred.refreshToken?.trim() || ''
-          if (!token) {
-            updateResult(i, { status: 'failed', error: '缺少 refreshToken' })
-            continue
-          }
-          const credHash = await sha256Hex(token)
-          if (existingOauthHashes.has(credHash)) {
-            const existingCred = existingCredentials?.credentials.find(c => c.refreshTokenHash === credHash)
-            updateResult(i, {
-              status: 'duplicate',
-              error: '该凭据已存在',
-              email: existingCred?.email || undefined
-            })
-            continue
-          }
-          existingOauthHashes.add(credHash)
-
-          const clientId = cred.clientId?.trim() || undefined
-          const clientSecret = cred.clientSecret?.trim() || undefined
-          const tokenEndpoint = cred.tokenEndpoint?.trim() || undefined
-          const { authMethod, error: authError } = normalizeImportAuthMethod(cred.authMethod, {
-            tokenEndpoint,
-            clientId,
-            clientSecret,
-          })
-          if (authError) {
-            updateResult(i, { status: 'failed', error: authError })
-            continue
-          }
-          const isExternalIdp = authMethod === 'external_idp'
-
-          toImport.push({
-            index: i,
-            req: {
-              refreshToken: token,
-              authMethod,
-              provider: isExternalIdp ? 'AzureAD' : undefined,
-              authRegion: cred.authRegion?.trim() || cred.region?.trim() || undefined,
-              apiRegion: cred.apiRegion?.trim() || undefined,
-              clientId,
-              // external_idp 为公共客户端，不携带 clientSecret
-              clientSecret: isExternalIdp ? undefined : clientSecret,
-              tokenEndpoint,
-              issuerUrl: cred.issuerUrl?.trim() || undefined,
-              scopes: cred.scopes?.trim() || undefined,
-              priority: cred.priority || 0,
-              groups: groups.length ? groups : cred.groups,
-              machineId: cred.machineId?.trim() || undefined,
-              endpoint: cred.endpoint?.trim() || undefined,
-              email: cred.email?.trim() || undefined,
-              proxyUrl: cred.proxyUrl?.trim() || undefined,
-              proxyUsername: cred.proxyUsername?.trim() || undefined,
-              proxyPassword: cred.proxyPassword?.trim() || undefined,
-              metadata,
-            },
-          })
-        }
-      }
-
-      // 待上传的行标记为验活中
-      for (const item of toImport) {
-        updateResult(item.index, { status: 'verifying' })
-      }
-
-      if (toImport.length === 0) {
-        setCurrentProcessing('没有需要上传的凭据（全部重复或校验失败）')
-      } else {
-        setCurrentProcessing(
-          `${verify ? '批量验活' : '直接导入'}中（${toImport.length} 个）…`,
-        )
-        // 一次性 POST，服务端有界并发处理，逐条通过 SSE 回传结果。
-        // 事件 ev.index 是 toImport 内的位置，需映射回原始凭据下标。
-        const controller = new AbortController()
-        abortRef.current = controller
-        await batchImportCredentials(
-          { credentials: toImport.map(t => t.req), concurrency: 8, verify },
-          (ev: BatchImportItemEvent) => {
-            const orig = toImport[ev.index]?.index ?? -1
-            if (orig < 0) return
-            if (ev.status === 'verified') {
-              updateResult(orig, {
-                status: 'verified',
-                usage: ev.usage,
-                email: ev.email,
-                credentialId: ev.credentialId,
-              })
-              setCurrentProcessing(ev.email ? `验活成功: ${ev.email}` : '验活成功')
-            } else if (ev.status === 'imported') {
-              updateResult(orig, {
-                status: 'imported',
-                email: ev.email,
-                credentialId: ev.credentialId,
-              })
-              setCurrentProcessing(ev.email ? `已导入: ${ev.email}` : '已导入')
-            } else if (ev.status === 'duplicate') {
-              updateResult(orig, { status: 'duplicate', error: ev.error || '该凭据已存在' })
-            } else {
-              updateResult(orig, {
-                status: 'failed',
-                error: ev.error,
-                rollbackStatus: ev.rolledBack ? 'success' : undefined,
-              })
-            }
-          },
-          (s: BatchImportSummary) => {
-            const importedTotal = s.imported + s.verified
-            if (verify) {
-              if (s.failed === 0 && s.duplicate === 0) {
-                toast.success(`成功导入并验活 ${s.verified} 个凭据`)
-              } else {
-                toast.info(
-                  `验活完成：成功 ${s.verified} 个，重复 ${s.duplicate} 个，失败 ${s.failed} 个（已排除 ${s.rolledBack}）`
-                )
-                if (s.rolledBack < s.failed) {
-                  toast.warning(`有 ${s.failed - s.rolledBack} 个失败凭据回滚未完成，请手动处理`)
-                }
-              }
-            } else {
-              if (s.failed === 0 && s.duplicate === 0) {
-                toast.success(`直接导入 ${importedTotal} 个凭据（未验活）`)
-              } else {
-                toast.info(
-                  `导入完成：成功 ${importedTotal} 个，重复 ${s.duplicate} 个，失败 ${s.failed} 个`
-                )
-              }
-            }
-          },
-          controller.signal,
-        )
-      }
-
-      // 刷新凭据列表，让新导入的立即可见
-      await queryClient.invalidateQueries({ queryKey: ['credentials'] })
-    } catch (error) {
-      // 用户点击"停止"→ AbortError，服务端会停止处理剩余凭据；已完成的保留。
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        toast.info('已停止导入（已完成的凭据保留）')
-        await queryClient.invalidateQueries({ queryKey: ['credentials'] })
-      } else {
-        toast.error('导入失败: ' + extractErrorMessage(error))
-      }
+      await batchImportCredentials({ credentials, verify: check, concurrency: Number(concurrency) }, e => {
+        results.current.set(selected[e.index].index, e)
+        totals.received++
+        if (e.status === 'failed') {
+          totals.failed++
+          if (!e.rolledBack && e.credentialId != null) totals.cleanup++
+        } else if (e.status === 'duplicate') totals.duplicate++
+        else totals.success++
+        timer ??= setTimeout(publish, 75)
+      }, () => setPhase('done'), controller.signal)
+    } catch {
+      setPhase(controller.signal.aborted ? 'stopped' : 'incomplete')
+      toast.warning('导入结果不完整，请刷新账号列表核对，勿重复提交。')
     } finally {
-      abortRef.current = null
-      setImporting(false)
+      clearTimeout(timer)
+      publish()
+      abort.current = null
+      void client.invalidateQueries({ queryKey: ['credentials'] })
     }
   }
-
-  const getStatusIcon = (status: VerificationResult['status']) => {
-    switch (status) {
-      case 'pending':
-        return <div className="w-5 h-5 rounded-full border-2 border-gray-300" />
-      case 'checking':
-      case 'verifying':
-        return <Loader2 className="w-5 h-5 animate-spin text-blue-500" />
-      case 'verified':
-        return <CheckCircle2 className="w-5 h-5 text-green-500" />
-      case 'imported':
-        return <CheckCircle2 className="w-5 h-5 text-sky-500" />
-      case 'duplicate':
-        return <AlertCircle className="w-5 h-5 text-yellow-500" />
-      case 'failed':
-        return <XCircle className="w-5 h-5 text-red-500" />
-    }
-  }
-
-  const getStatusText = (result: VerificationResult) => {
-    switch (result.status) {
-      case 'pending':
-        return '等待中'
-      case 'checking':
-        return '检查重复...'
-      case 'verifying':
-        return '处理中...'
-      case 'verified':
-        return '验活成功'
-      case 'imported':
-        return '已导入（未验活）'
-      case 'duplicate':
-        return '重复凭据'
-      case 'failed':
-        if (result.rollbackStatus === 'success') return '验活失败（已排除）'
-        if (result.rollbackStatus === 'failed') return '验活失败（未排除）'
-        return '处理失败（未创建）'
-    }
-  }
-
-  // 已终结（verified/imported/duplicate/failed）的行数，驱动进度条；客户端去重/校验在
-  // 上传前即完成，故这些行在 SSE 流开始前就已计入。
-  const finalizedCount = results.filter(
-    r =>
-      r.status === 'verified' ||
-      r.status === 'imported' ||
-      r.status === 'duplicate' ||
-      r.status === 'failed'
-  ).length
-
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(newOpen) => {
-        if (!newOpen) {
-          if (importing) {
-            // 导入过程中关闭 = 停止导入（abort 服务端流）
-            abortRef.current?.abort()
-          } else {
-            resetForm()
-          }
-        }
-        onOpenChange(newOpen)
-      }}
-    >
-      <DialogContent className="sm:max-w-2xl max-h-[80vh] flex flex-col">
-        <DialogHeader>
-          <DialogTitle>批量导入凭据</DialogTitle>
-        </DialogHeader>
-        <AccountGroupField value={groups} onChange={setGroups} disabled={importing} importing />
-
-        <div className="flex-1 overflow-y-auto space-y-4 py-4">
-          <div className="space-y-2">
-            <label className="text-sm font-medium">
-              JSON 格式凭据
-            </label>
-            <textarea
-              placeholder={'粘贴 JSON 格式的凭据（支持单个对象或数组）\n\nOAuth: [{"refreshToken":"...","clientId":"...","clientSecret":"..."}]\nAPI Key: [{"kiroApiKey":"ksk_xxx"}]\n企业 SSO: [{"authMethod":"external_idp","refreshToken":"...","clientId":"...","tokenEndpoint":"https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token","scopes":"...","region":"eu-central-1"}]\n\n支持 region 字段自动映射为 authRegion'}
-              value={jsonInput}
-              onChange={(e) => setJsonInput(e.target.value)}
-              disabled={importing}
-              className="flex min-h-[200px] w-full rounded-xl border border-input bg-background/60 px-3.5 py-2.5 text-sm transition-[border-color,background-color,box-shadow] duration-150 ease-apple placeholder:text-muted-foreground/70 hover:border-border focus-visible:outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30 focus-visible:bg-background disabled:cursor-not-allowed disabled:opacity-50 font-mono"
-            />
-            <p className="text-xs text-muted-foreground">
-              💡 "开始导入并验活"会校验余额、失败自动排除；"直接导入"只落库不验活（更快）。两种模式均支持中途"停止"。
-            </p>
+  const validConcurrency = Number.isInteger(+concurrency) && +concurrency >= 1 && +concurrency <= 16
+  const blocked = !stats.ready || preparing || !validConcurrency || isError
+  const pages = Math.ceil(rows.length / PAGE)
+  const title = running ? '导入中' : phase === 'done' ? (verify ? '验活完成' : '导入完成') : phase === 'stopped' ? '已停止，结果待核对' : '结果不完整'
+  return <Dialog open onOpenChange={open => { if (!open && running) abort.current?.abort(); else onOpenChange(open) }}>
+    <DialogContent onCloseAutoFocus={event => {
+      if (trigger?.current) { event.preventDefault(); trigger.current.focus() }
+    }} className="sm:max-w-2xl max-h-[90dvh] flex flex-col overflow-hidden">
+      <DialogHeader><DialogTitle>{initialFormat === 'kam' ? 'Kiro Account Manager 导入' : '批量导入凭据'}</DialogTitle></DialogHeader>
+      <div className="min-h-0 overflow-y-auto space-y-3 text-sm px-1">
+        {preview && <>
+          <div className="flex flex-wrap gap-2 items-center">
+            <select aria-label="文件格式" className="rounded border bg-background p-2" value={format} onChange={e => setFormat(e.target.value as ImportFormat)}>
+              <option value="auto">自动识别</option><option value="json">普通 JSON</option><option value="kam">KAM</option>
+            </select>
+            <label>并发（1–16） <input className="w-16 rounded border bg-background p-2" type="number" min="1" max="16" value={concurrency} onChange={e => setConcurrency(e.target.value)} /></label>
+            <label><input type="checkbox" checked={skip} onChange={e => setSkip(e.target.checked)} /> 跳过异常或停用账号</label>
           </div>
-
-          {(importing || results.length > 0) && (
-            <>
-              {/* 进度条 */}
-              <div className="space-y-2">
-                <div className="flex justify-between text-sm">
-                  <span>{importing ? '验活进度' : '验活完成'}</span>
-                  <span>{finalizedCount} / {progress.total}</span>
-                </div>
-                <div className="w-full bg-secondary rounded-full h-2">
-                  <div
-                    className="bg-primary h-2 rounded-full transition-all"
-                    style={{ width: `${progress.total > 0 ? (finalizedCount / progress.total) * 100 : 0}%` }}
-                  />
-                </div>
-                {importing && currentProcessing && (
-                  <div className="text-xs text-muted-foreground">
-                    {currentProcessing}
-                  </div>
-                )}
-              </div>
-
-              {/* 统计 */}
-              <div className="flex gap-4 text-sm">
-                <span className="text-green-600 dark:text-green-400">
-                  ✓ 验活成功: {results.filter(r => r.status === 'verified').length}
-                </span>
-                <span className="text-sky-600 dark:text-sky-400">
-                  ✓ 已导入: {results.filter(r => r.status === 'imported').length}
-                </span>
-                <span className="text-yellow-600 dark:text-yellow-400">
-                  ⚠ 重复: {results.filter(r => r.status === 'duplicate').length}
-                </span>
-                <span className="text-red-600 dark:text-red-400">
-                  ✗ 失败: {results.filter(r => r.status === 'failed').length}
-                </span>
-              </div>
-
-              {/* 结果列表 */}
-              <div className="border rounded-md divide-y max-h-[300px] overflow-y-auto">
-                {results.map((result) => (
-                  <div key={result.index} className="p-3">
-                    <div className="flex items-start gap-3">
-                      {getStatusIcon(result.status)}
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm font-medium">
-                            {result.email || `凭据 #${result.index}`}
-                          </span>
-                          <span className="text-xs text-muted-foreground">
-                            {getStatusText(result)}
-                          </span>
-                        </div>
-                        {result.usage && (
-                          <div className="text-xs text-muted-foreground mt-1">
-                            用量: {result.usage}
-                          </div>
-                        )}
-                        {result.error && (
-                          <div className="text-xs text-red-600 dark:text-red-400 mt-1">
-                            {result.error}
-                          </div>
-                        )}
-                        {result.rollbackError && (
-                          <div className="text-xs text-red-600 dark:text-red-400 mt-1">
-                            回滚失败: {result.rollbackError}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
-
-        <DialogFooter>
-          {importing ? (
-            <Button
-              type="button"
-              variant="destructive"
-              onClick={() => abortRef.current?.abort()}
-            >
-              停止导入
-            </Button>
-          ) : (
-            <>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  onOpenChange(false)
-                  resetForm()
-                }}
-              >
-                {results.length > 0 ? '关闭' : '取消'}
-              </Button>
-              {results.length === 0 && (
-                <>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => handleBatchImport(false)}
-                    disabled={!jsonInput.trim()}
-                  >
-                    直接导入（不验活）
-                  </Button>
-                  <Button
-                    type="button"
-                    onClick={() => handleBatchImport(true)}
-                    disabled={!jsonInput.trim()}
-                  >
-                    开始导入并验活
-                  </Button>
-                </>
-              )}
-            </>
-          )}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
+          <div className="rounded-lg border border-dashed p-2 space-y-2" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); setFiles(Array.from(e.dataTransfer.files)) }}>
+            <input aria-label="选择 JSON 文件" type="file" multiple accept=".json,application/json" className="max-w-full text-xs" onChange={e => setFiles(Array.from(e.target.files ?? []))} />
+            {files.length > 0 && <Button size="sm" variant="ghost" onClick={() => setFiles([])}>移除 {files.length} 个文件</Button>}
+            <textarea spellCheck={false} autoComplete="off" aria-label="JSON 格式凭据" className="block w-full rounded-md bg-secondary/40 p-2 text-xs font-mono" rows={4}
+              placeholder="粘贴 JSON 对象、数组或 KAM 导出内容，也可拖入多个 JSON 文件。" value={input} onChange={e => setInput(e.target.value)} />
+          </div>
+          <AccountGroupField value={groups} onChange={setGroups} importing />
+          <div className="grid grid-cols-2 gap-2">
+            <Input type={privacyMode ? 'password' : 'text'} placeholder="批次来源（留空保留原值）" value={source} onChange={e => setSource(e.target.value)} />
+            <Input type={privacyMode ? 'password' : 'text'} placeholder="标签（仅筛选，不影响路由）" value={tags} onChange={e => setTags(e.target.value)} />
+          </div>
+          <p className="text-xs text-muted-foreground">直接导入只保存；验活会查询余额，失败自动清理。两者均不测试模型和对话。</p>
+          {isError ? <p>读取账号列表失败，请刷新后重试。</p> : preparing && <p>正在检查…</p>}
+          {!!rows.length && <p>共 {rows.length} 条 · 可导入 {stats.ready} · 无效 {stats.invalid} · 重复 {stats.duplicate} · 跳过 {stats.skipped}</p>}
+        </>}
+        {!preview && <div className="space-y-1" role="status">
+          <strong>{title}</strong>
+          <progress className="block w-full" value={counts.received} max={stats.ready} />
+          <p>已确认 {counts.received}，{running ? '处理中' : '待核对'} {stats.ready - counts.received} · 成功 {counts.success} · 失败 {counts.failed} · 服务端重复 {counts.duplicate} · 本地未提交 {rows.length - stats.ready}</p>
+          {!!counts.cleanup && <p className="text-destructive">清理未确认 {counts.cleanup} 条，请按账号编号核对。</p>}
+          {!running && phase !== 'done' && <p className="text-destructive">回执缺失或不一致，在途操作可能仍会完成。请刷新列表核对，不要重复提交。</p>}
+        </div>}
+        {pages > 1 && <div className="flex gap-3 items-center">
+          <Button variant="outline" size="sm" disabled={!page} onClick={() => setPage(page - 1)}>上一页</Button>
+          {page + 1} / {pages}
+          <Button variant="outline" size="sm" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>下一页</Button>
+        </div>}
+        <ol className="divide-y text-xs" start={page * PAGE + 1}>
+          {rows.slice(page * PAGE, (page + 1) * PAGE).map((row, i) => {
+            const number = page * PAGE + i
+            const e = results.current.get(number)
+            const state = e ? describe(e) : row.status !== 'ready' || preview ? labels[row.status] : running ? '处理中' : '待核对'
+            return <li key={number} className="flex flex-wrap gap-2 py-2 break-all">
+              <span className="text-muted-foreground">{number + 1}. {privacyMode ? '来源' : row.file} #{row.row} · {row.format} {row.identity}</span>
+              <span className={row.status === 'invalid' || e?.status === 'failed' ? 'text-destructive' : ''}>{state} {row.note} {e?.credentialId != null && `账号 #${e.credentialId}`}</span>
+            </li>
+          })}
+        </ol>
+      </div>
+      <DialogFooter>
+        {running ? <Button variant="destructive" onClick={() => abort.current?.abort()}>停止导入</Button> : <Button variant="outline" onClick={() => onOpenChange(false)}>{preview ? '取消' : '关闭'}</Button>}
+        {preview && <>
+          <Button variant="outline" disabled={blocked} onClick={() => start(false)}>直接导入（不验活）</Button>
+          <Button disabled={blocked} onClick={() => start(true)}>开始导入并验活</Button>
+        </>}
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>
 }

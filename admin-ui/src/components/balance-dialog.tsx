@@ -11,12 +11,13 @@ import { useCredentialBalance } from '@/hooks/use-credentials'
 import { parseError } from '@/lib/utils'
 
 interface BalanceDialogProps {
+  initialQuota?: import('@/types/api').CredentialStatusItem['initialQuota']
   credentialId: number | null
   open: boolean
   onOpenChange: (open: boolean) => void
 }
 
-export function BalanceDialog({ credentialId, open, onOpenChange }: BalanceDialogProps) {
+export function BalanceDialog({ initialQuota, credentialId, open, onOpenChange }: BalanceDialogProps) {
   const catalog = useQuery({ queryKey: ['model-catalog', credentialId], queryFn: () => getModelCatalog(credentialId!), enabled: open && credentialId !== null, retry: false })
   const row = catalog.data?.find(item => item.id === credentialId)
   const details = new Map(row?.details?.map(m => [m.modelId, m]))
@@ -77,6 +78,7 @@ export function BalanceDialog({ credentialId, open, onOpenChange }: BalanceDialo
 
         {balance && (
           <div className="space-y-4">
+            <p className="text-xs text-muted-foreground">{error ? '上次余额' : '余额采集时间'}：{formatDate(balance.observedAt ?? null)}</p>
             {/* 订阅类型 */}
             <div className="text-center">
               <span className="text-lg font-semibold">
@@ -124,6 +126,10 @@ export function BalanceDialog({ credentialId, open, onOpenChange }: BalanceDialo
           </div>
         )}
         <div className="border-t pt-3 space-y-2 text-sm">
+          {initialQuota && <p className="text-xs text-muted-foreground">
+            首次观测 · {new Date(initialQuota.observedAt).toLocaleString('zh-CN')} · 剩余 {formatNumber(initialQuota.remaining)} / {formatNumber(initialQuota.limit)} Credit
+            <br />观测前本地记录（保留窗口内）：{initialQuota.localCredits == null ? '—' : `${formatNumber(initialQuota.localCredits)} Credit`}
+          </p>}
           <strong>模型目录 · {row?.stale ? '已过期' : '本地缓存'}</strong>
           {row?.refreshFailed && <p className="text-xs text-amber-600">上次刷新失败，显示最近一次成功结果。</p>}
           <div className="max-h-48 space-y-1.5 overflow-y-auto text-xs text-muted-foreground">
@@ -134,6 +140,8 @@ export function BalanceDialog({ credentialId, open, onOpenChange }: BalanceDialo
                 {model?.modelName && model.modelName !== id && <p>{id}</p>}
                 {model?.maxInputTokens != null && <span>输入上限 {model.maxInputTokens.toLocaleString()} Token　</span>}
                 {model?.maxOutputTokens != null && <span>输出上限 {model.maxOutputTokens.toLocaleString()} Token</span>}
+                {(model?.rateMultiplier != null || model?.rateUnit) && <p>费率 {model.rateMultiplier != null && `${model.rateMultiplier}×`} {model.rateUnit}</p>}
+                {!!model?.supportedEfforts?.length && <p>推理档位 {model.supportedEfforts.join(' / ')}</p>}
                 {model?.description && <p>{model.description}</p>}
               </div>
             })}

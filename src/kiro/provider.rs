@@ -926,6 +926,8 @@ impl KiroProvider {
                 Some(id) => self.token_manager.acquire_diagnostic_context(id, model.as_deref(), group).await,
                 None => self.token_manager.acquire_context_routed(model.as_deref(), group, session_id.as_deref()).await,
             };
+            let selected_at = Instant::now();
+            if let Some(sink) = sink { sink.on_stage("acquire", attempt_start, selected_at); }
             let mut ctx = match selection {
                 Ok((c, route)) => {
                     // 只在首次选号时计入命中率并上报 trace；重试轮次的判定受本请求内
@@ -1027,11 +1029,11 @@ impl KiroProvider {
                 .header("content-type", endpoint.content_type());
             let request = endpoint.decorate_api(base, &rctx);
 
-            // 打印实际发送的请求头（RUST_LOG=debug 时输出，便于排查问题）
+            // 仅记录头名称，避免认证信息进入调试日志
             let request = request.build().map_err(|e| anyhow::anyhow!("构建请求失败: {}", e))?;
             if tracing::enabled!(tracing::Level::DEBUG) {
-                for (k, v) in request.headers() {
-                    tracing::debug!("  header {}: {}", k, v.to_str().unwrap_or("<binary>"));
+                for k in request.headers().keys() {
+                    tracing::debug!("  header {}", k);
                 }
             }
             let cost_meter = if let Some(store) = &self.cost_store {
@@ -1041,10 +1043,16 @@ impl KiroProvider {
             } else {
                 None
             };
+            let send_start = Instant::now();
+            if let Some(sink) = sink { sink.on_stage("prepare", selected_at, send_start); }
             // The client guards idle body reads. Bound the header wait separately.
             let send = tokio::time::timeout(
                 std::time::Duration::from_secs(config.upstream_read_timeout_secs.max(1)), client.execute(request),
             ).await;
+            if let Some(sink) = sink {
+                let name = if matches!(&send, Ok(Ok(_))) { "headers" } else { "send_failed" };
+                sink.on_stage(name, send_start, Instant::now());
+            }
             let response = match send {
                 Err(_) => {
                     if let Some(meter) = cost_meter { meter.finish("header_timeout").await; }

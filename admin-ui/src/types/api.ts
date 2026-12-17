@@ -102,6 +102,12 @@ export interface CredentialStatusItem {
   priority: number
   /** 负载因子（均衡模式下的调度权重，数值越大调度频次越高，默认为 10） */
   loadFactor: number
+  /** 凭据自己的并发上限设置：缺省 = 跟随全局，0 = 不限制 */
+  maxConcurrency?: number
+  /** 当前生效的并发上限；缺省 = 不限制 */
+  effectiveMaxConcurrency?: number
+  /** 当前进行中的请求数 */
+  inFlight?: number
   disabled: boolean
   failureCount: number
   /** 累计失败次数（所有失败类型，只增不减，仅手动重置归零） */
@@ -135,6 +141,7 @@ export interface CredentialStatusItem {
   /** 账号来源渠道（纯备注） */
   sourceChannel?: string
   /** 已关联描述与当前值的凭据 metadata。 */
+  initialQuota?: { observedAt: string; remaining: number; limit: number; localCredits?: number }
   metadata: CredentialStatusMetadata
   /** 后端缓存的最近一次余额（可能为新鲜缓存或上次历史缓存） */
   balance?: BalanceResponse
@@ -144,10 +151,13 @@ export interface CredentialStatusItem {
   balanceStale?: boolean
   /** 凭据添加（创建）时间（RFC3339 格式）；旧凭据缺失时为 undefined */
   createdAt?: string
+  region?: string | null
+  startUrl?: string | null
 }
 
 // 余额响应
 export interface BalanceResponse {
+  observedAt?: number | null
   id: number
   subscriptionTitle: string | null
   currentUsage: number
@@ -177,6 +187,12 @@ export interface AvailableModelItem {
   description?: string
   maxInputTokens?: number
   maxOutputTokens?: number
+  /** 计费倍率（上游 rateMultiplier） */
+  rateMultiplier?: number
+  /** 计费单位（上游 rateUnit，如 "Credit"） */
+  rateUnit?: string
+  /** 上游声明可用的 effort 档位 */
+  supportedEfforts?: string[]
 }
 
 // 真实模型请求测试结果
@@ -236,6 +252,8 @@ export interface AddCredentialRequest {
   priority?: number
   /** 负载因子（均衡模式下的调度权重，数值越大调度频次越高，默认为 10） */
   loadFactor?: number
+  /** 并发上限覆盖：缺省 = 跟随全局，0 = 不限制 */
+  maxConcurrency?: number
   authRegion?: string
   apiRegion?: string
   machineId?: string
@@ -252,6 +270,7 @@ export interface AddCredentialRequest {
 
 // 添加凭据响应
 export interface AddCredentialResponse {
+  balanceVerified?: boolean
   success: boolean
   message: string
   credentialId: number
@@ -270,6 +289,8 @@ export interface UpdateCredentialRequest {
   sourceChannel?: string
   /** 负载因子（均衡模式下的调度权重，>= 1，undefined 表示不修改） */
   loadFactor?: number
+  /** 并发上限覆盖：undefined = 不修改，null = 跟随全局，0 = 不限制 */
+  maxConcurrency?: number | null
   /** 整体更新 metadata；调用方应保留不认识的扩展字段 */
   metadata?: CredentialMetadata
 }
@@ -495,6 +516,7 @@ export type PollIdcLoginResponse =
   | { status: 'pending' }
   | { status: 'success'; credentialId: number }
   | { status: 'expired' }
+  | { status: 'redirect'; authorizeUrl: string }
 
 // Social 登录（Portal PKCE OAuth）
 export interface StartSocialLoginRequest {
@@ -507,8 +529,9 @@ export interface StartSocialLoginRequest {
 
 /** 远程访问时手动完成 Social 登录：从浏览器地址栏粘贴的回调 URL 中提取参数 */
 export interface CompleteSocialLoginRequest {
-  code: string
-  state: string
+  callbackUrl?: string
+  code?: string
+  state?: string
   loginOption?: string
   path?: string
 }
@@ -526,6 +549,9 @@ export type PollSocialLoginResponse = PollIdcLoginResponse
 export type ClientKeyBillingMode = 'credits' | 'calls'
 
 export interface ClientKeyItem {
+  todayCredits?: number
+  last30DaysCredits?: number
+  recordedDays?: number
   id: number
   /** 脱敏后的 Key（仅展示） */
   maskedKey: string
@@ -598,7 +624,7 @@ export interface UpdateClientKeyRequest {
 
 // ============ 用量统计 ============
 
-export type StatsRange = '24h' | '7d' | '30d'
+export type StatsRange = 'today' | '24h' | '7d' | '30d'
 export type StatsGranularity = 'hour' | 'day'
 
 export interface StatsTimeFilter {
@@ -653,6 +679,7 @@ export interface CredentialActivity {
   rpmErrors?: number
   recentCredits?: number
   todayCalls: number
+  inFlight?: number
   rpm: number
 }
 
@@ -702,6 +729,7 @@ export interface TraceAttempt {
 
 /** 一个外部请求的完整链路 */
 export interface TraceRecord {
+  stages?: { name: string; offsetMs: number; durationMs: number }[]
   traceId: string
   ts: string
   keyId: number

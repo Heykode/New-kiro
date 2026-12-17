@@ -7,7 +7,7 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { cn, formatNumber, maskEmail } from '@/lib/utils'
+import { cn, formatCredits, formatNumber, maskEmail } from '@/lib/utils'
 import {
   cacheHitRate,
   formatCacheHitRate,
@@ -17,6 +17,7 @@ import {
 import type { CredentialDistribution, StatsRange } from '@/types/api'
 
 export const CACHE_RANGE_LABELS: Record<StatsRange, string> = {
+  today: '今天（服务器时间）',
   '24h': '近24小时',
   '7d': '近7天',
   '30d': '近30天',
@@ -87,6 +88,7 @@ export function CredentialCacheMetric({
         >
           {formatCacheHitRate(rate)}
         </strong>
+        <span className="tabular-nums">Credit {!failed && !loading && stats?.credits != null ? formatCredits(stats.credits) : '—'}</span>
         {stale && (
           <span
             className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400"
@@ -185,6 +187,7 @@ export function AccountCacheSummary({
   const panelId = useId()
   const usage = sumCacheUsage(rows)
   const rate = !loading && !failed ? cacheHitRate(usage) : null
+  const credits = !failed && !loading && rows.length ? rows.reduce((sum, row) => sum + (row.credits ?? NaN), 0) : NaN
   const calls = rows.reduce((sum, row) => sum + row.calls, 0)
   const errors = rows.reduce((sum, row) => sum + row.errors, 0)
   const incomplete = !loading && !failed && rows.length > 0 && !usage
@@ -225,6 +228,7 @@ export function AccountCacheSummary({
           className="flex items-baseline gap-2 sm:ml-2"
           title={CACHE_COUNTING_NOTE}
         >
+          <span className="text-xs tabular-nums">Credit {Number.isFinite(credits) ? formatCredits(credits) : '—'}</span>
           <span className="text-[11px] text-muted-foreground">加权命中率（估算）</span>
           <strong className="font-mono text-xl font-semibold tabular-nums tracking-tight text-primary">
             {formatCacheHitRate(rate)}
@@ -236,7 +240,7 @@ export function AccountCacheSummary({
             className="inline-flex rounded-lg bg-secondary/65 p-0.5"
             aria-label="缓存统计时间范围"
           >
-            {(['24h', '7d', '30d'] as const).map((value) => (
+            {(['today', '24h', '7d', '30d'] as const).map((value) => (
               <Button
                 key={value}
                 type="button"
@@ -250,7 +254,7 @@ export function AccountCacheSummary({
                 aria-pressed={range === value}
                 onClick={() => onRangeChange(value)}
               >
-                {value === '24h' ? '24小时' : value === '7d' ? '7天' : '30天'}
+                {value === 'today' ? '今天' : value === '24h' ? '24小时' : value === '7d' ? '7天' : '30天'}
               </Button>
             ))}
           </div>
@@ -304,7 +308,7 @@ export function AccountCacheSummary({
           ) : (
             <>
               <div
-                className="hidden grid-cols-[minmax(0,1.5fr)_repeat(5,minmax(0,1fr))] gap-3 bg-secondary/20 px-4 py-2.5 text-right text-[11px] text-muted-foreground lg:grid"
+                className="hidden grid-cols-[minmax(0,1.5fr)_repeat(6,minmax(0,1fr))] gap-3 bg-secondary/20 px-4 py-2.5 text-right text-[11px] text-muted-foreground lg:grid"
                 aria-hidden="true"
               >
                 <span className="text-left">账号</span>
@@ -312,6 +316,7 @@ export function AccountCacheSummary({
                 <span>普通输入</span>
                 <span>缓存写入</span>
                 <span>缓存读取</span>
+                <span>Credit</span>
                 <span>命中率</span>
               </div>
               <ul className="divide-y divide-border/60">
@@ -321,7 +326,7 @@ export function AccountCacheSummary({
                   return (
                     <li
                       key={row.credentialId}
-                      className="grid grid-cols-2 items-center gap-3 px-4 py-3 text-xs sm:grid-cols-3 lg:grid-cols-[minmax(0,1.5fr)_repeat(5,minmax(0,1fr))]"
+                      className="grid grid-cols-2 items-center gap-3 px-4 py-3 text-xs sm:grid-cols-3 lg:grid-cols-[minmax(0,1.5fr)_repeat(6,minmax(0,1fr))]"
                     >
                       <div className="col-span-2 min-w-0 sm:col-span-3 lg:col-span-1">
                         <p
@@ -364,6 +369,7 @@ export function AccountCacheSummary({
                           available ? formatNumber(row.cacheReadTokens!) : '—'
                         }
                       />
+                      <SummaryCell label="Credit" value={row.credits == null ? '—' : formatCredits(row.credits)} />
                       <SummaryCell
                         label="命中率"
                         value={formatCacheHitRate(rowRate)}

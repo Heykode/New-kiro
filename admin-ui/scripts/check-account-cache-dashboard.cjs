@@ -71,11 +71,31 @@ async function main() {
           state.modelTests.push(request.postDataJSON())
           return send({credentialId: state.modelTests.length === 1 ? 102 : 101, modelId: 'model-one', responseText: 'OK', latencyMs: 7})
         }
+        if (request.method() === 'POST' && url.pathname === '/api/admin/credentials/batch-import') {
+          const batch = request.postDataJSON()
+          const n = batch.credentials.length
+          state.requests = (state.requests || 0) + 1
+          state.batch = batch
+          if (state.mode === 'network') return route.abort()
+          if (state.wait) await state.wait
+          const fail = state.mode === 'mixed'
+          const events = fail ? [
+            {status:'failed', index:2, credentialId:205, rolledBack:true},
+            {status:'failed', index:0},
+            {status:'failed', index:1, credentialId:204}, // 旧后端不发送 false
+          ] : Array.from({length: state.mode === 'cut' ? 1 : n}, (_, i) => ({status:'imported', credentialId:i+300, index:i}))
+          if (state.mode === 'duplicate') events.push(events[0])
+          if (state.mode === 'invalid') events.push({status:'failed', index:n})
+          if (state.mode !== 'cut') events.push({status:'summary', summary:{total:n, verified:0, duplicate:0,
+            imported:fail ? 0 : n, failed:fail ? 3 : 0, rolledBack:fail ? 1 : 0}})
+          return route.fulfill({contentType:'text/event-stream', body:events.map(e => `data: ${JSON.stringify(e)}\r\n\r\n`).join('')})
+        }
         if (request.method() !== 'GET') {
           unexpectedRequests.push(`${request.method()} ${url.pathname}`); return route.abort()
         }
         switch (url.pathname) {
-          case '/api/admin/credentials/101/balance': return send(credentials[0].balance)
+          case '/api/admin/proxy-pool': return send({proxies: []})
+          case '/api/admin/credentials/101/balance': return send({...credentials[0].balance, currentUsage: 175, remaining: 325, usagePercentage: 35})
           case '/api/admin/credentials/101/models':
             state.modelQueries++
             if (state.modelQueries > 1) return send({error: {message:'模拟查询失败'}}, 503)
@@ -132,7 +152,7 @@ async function main() {
           case '/api/admin/stats/model-catalog':
             if (url.searchParams.get('credentialId') === '101') return send([{
               id:101, models:['model-one','name-only'], details:[
-                {modelId:'model-one', modelName:'Model One', maxInputTokens:128000, maxOutputTokens:4096},
+                {modelId:'model-one', modelName:'Model One', maxInputTokens:128000, maxOutputTokens:4096, rateMultiplier:1.5, rateUnit:'Credit', supportedEfforts:['high','low']},
                 {modelId:'name-only'}
               ]
             }])
@@ -156,6 +176,68 @@ async function main() {
       const summary = page.getByRole('region', { name: '账号缓存统计', exact: true })
       return { page, context, state, summary }
     }
+
+    const samples = {100: [], 500: []}
+    const sizes = [1, ...Array.from({length: process.env.BENCH_IMPORT ? 5 : 1}, () => [100,500]).flat()]
+    for (const mode of ['mixed', 'cut', 'duplicate', 'invalid', 'network', 'stopped', 'kam', ...sizes]) {
+      const { page, context, state } = await scenario({ mode })
+      page.setDefaultTimeout(8000)
+      const trigger = page.getByRole('button', { name: '登录 / 导入 / 导出' })
+      await trigger.click()
+      await page.getByRole('menuitem', {name:mode === 'kam' ? 'Kiro Account Manager 导入' : '批量导入', exact:true}).click()
+      const dlg = page.getByRole('dialog')
+      const n = typeof mode === 'number' ? mode : 3
+      let release
+      if (mode === 'stopped') state.wait = new Promise(resolve => {release = resolve})
+      if (mode === 'kam') {
+        const rows = [{ credentials:{refreshToken:'synthetic-a'} }, {}, {refreshToken:'synthetic-a'}, {refreshToken:'synthetic-b',status:'error'}]
+        const file = (name, text) => ({name, mimeType:'application/json', buffer:Buffer.from(text)})
+        await dlg.locator('input[type=file]').setInputFiles([file('test.json', JSON.stringify({accounts:rows})), file('bad.json', '{')])
+        await dlg.getByText('共 5 条 · 可导入 1 · 无效 2 · 重复 1 · 跳过 1').waitFor()
+        assert.match(await dlg.innerText(), /test.json #2/)
+        assert.match(await dlg.innerText(), /与本批第 1 条重复/)
+        await dlg.getByPlaceholder(/批次来源/).fill('synthetic')
+        await dlg.getByPlaceholder(/标签/).fill('local')
+      } else {
+        await dlg.locator('textarea').fill(JSON.stringify(Array.from({length:n}, (_,i) => ({kiroApiKey:`synthetic-${i}`}))))
+      }
+      const start = await page.evaluate(() => performance.now())
+      await dlg.getByRole('button', {name:mode === 'mixed' ? '开始导入并验活' : '直接导入（不验活）',exact:true}).click()
+      if (mode === 'stopped') {
+        await dlg.getByRole('button',{name:'停止导入'}).click()
+        release()
+      }
+      const heading = mode === 'mixed' ? '验活完成' : mode === 'stopped' ? '已停止，结果待核对' : typeof mode === 'number' || mode === 'kam' ? '导入完成' : '结果不完整'
+      await dlg.getByText(heading,{exact:true}).waitFor()
+      const ms = Math.round(await page.evaluate(() => performance.now()) - start)
+      const text = await dlg.innerText()
+      assert.equal(state.requests, 1)
+      if (mode === 'mixed') {
+        assert.match(text, /清理未确认 1 条/)
+        assert.match(text, /清理未确认\s+账号 #204/)
+        assert.match(text, /已清理\s+账号 #205/)
+        assert.equal(text.match(/未创建/g).length, 1)
+      }
+      if (mode === 'cut') assert.match(text, /已确认 1，待核对 2/)
+      if (mode === 'kam') {
+        assert.equal(state.batch.credentials.length, 1)
+        assert.equal(state.batch.credentials[0].sourceChannel, 'synthetic')
+        assert.equal(state.batch.credentials[0].metadata.tags, 'local')
+      }
+      if (n >= 100) {
+        const nodes = await dlg.locator('*').count()
+        samples[n].push({ms,nodes})
+        assert.equal(state.batch.credentials.length, n)
+        assert.equal(await dlg.locator('li').count(),30)
+        await dlg.getByRole('button',{name:'下一页'}).click()
+        await dlg.getByText(/账号 #330/).waitFor()
+      }
+      await dlg.getByRole('button',{name:'关闭', exact:true}).first().click()
+      await page.waitForFunction(() => document.activeElement?.textContent.includes('登录 / 导入 / 导出'))
+      await context.close()
+    }
+    console.log('Import benchmark', JSON.stringify(samples))
+    checks.push('batch preview, out-of-order cleanup, interrupted/invalid/duplicate streams, cancellation, paging and focus')
 
     const { page, context, state, summary } = await scenario()
     const assertText = async (locator, expected) => {
@@ -211,11 +293,14 @@ async function main() {
     await assertText(balanceDialog, /输入上限 128,000 Token/)
     await assertText(balanceDialog, /输出上限 4,096 Token/)
     await assertText(balanceDialog, /name-only/)
+    await assertText(balanceDialog, /1.5× Credit/)
+    await assertText(balanceDialog, /high \/ low/)
     assert.equal(await balanceDialog.getByText(/输入上限/).count(), 1)
     assert.equal(queriesBeforeBalance, state.modelQueries)
     await page.screenshot({path:path.join(output,'balance-models.png')})
     await page.keyboard.press('Escape')
     await balanceDialog.waitFor({state:'hidden'})
+    await page.locator('[data-credential-id="101"]').filter({hasText:/35(?:\.0)?%/}).first().waitFor()
     checks.push('balance details show only the requested cached metadata without a model query or invented limits')
     const search = page.getByPlaceholder('搜索来源渠道 / 备注 / 邮箱')
     await search.fill('no-such-account')
@@ -274,6 +359,9 @@ async function main() {
     assert.ok(state.cacheRequests.every(query => !/[?&](group|keyId|search)=/.test(query)))
     checks.push('30-day range uses daily buckets; all cache queries are unfiltered')
 
+    await summary.getByRole('button', { name: '今天', exact: true }).click()
+    await assertText(summary, /46\.7%/)
+    assert.ok(state.cacheRequests.some(query => new URLSearchParams(query).get('range') === 'today'))
     state.mode = 'missing'
     await summary.getByRole('button', { name: '刷新缓存统计' }).click()
     await assertText(summary, /缓存用量缺失或无效/)
