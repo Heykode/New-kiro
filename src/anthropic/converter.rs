@@ -317,6 +317,44 @@ pub fn map_model(model: &str) -> Option<String> {
     normalize_claude_model(model).or_else(|| Some(model.to_string()))
 }
 
+/// 只引用映射后的路由 ID。自动路由和未识别的透传 ID 不代表某个具体模型。
+/// 不把任意客户端字符串放进系统上下文。
+fn model_identity(model_id: &str) -> Option<String> {
+    if normalize_claude_model(model_id).as_deref() != Some(model_id)
+        && !model_uses_reasoning_wire_field(model_id)
+    {
+        return None;
+    }
+    Some(format!(
+        "<gateway_context>The model ID routed by the gateway for this request is {model_id}. \
+         When asked about your model, distinguish this route from the client application or agent role.</gateway_context>"
+    ))
+}
+
+/// 无系统提示的普通对话不额外插入历史轮次。只查看用户直接输入的文本，不检查附件或工具结果。
+fn asks_about_model(content: &serde_json::Value) -> bool {
+    fn asks(text: &str) -> bool {
+        let text = text.trim();
+        if text.len() > 1024 {
+            return false;
+        }
+        let text = text.to_ascii_lowercase();
+        [
+            "你是谁", "你是什么模型", "你是哪个模型", "你的模型", "你用的什么模型",
+            "what model are you", "which model are you", "your model id", "who are you",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+    }
+    match content {
+        serde_json::Value::String(text) => asks(text),
+        serde_json::Value::Array(blocks) => blocks.iter().any(|block| {
+            block["type"] == "text" && block["text"].as_str().is_some_and(asks)
+        }),
+        _ => false,
+    }
+}
+
 /// 根据模型名称返回对应的上下文窗口大小
 ///
 /// 复用 `map_model` 的映射逻辑，确保窗口大小判断与模型映射一致。
@@ -1137,7 +1175,7 @@ pub(crate) fn convert_request_with_purpose(
     // 7. 构建历史消息（需要先构建，以便收集历史中使用的工具）。
     // 图片去重集合由历史和当前消息共用：同一张图只在第一次出现时发原图，
     // 每条消息第一次出现时就是最终形态，进了历史以后不再变（上游按内容前缀缓存）。
-    let mut image_dedup = ImageDedup::new();
+    let mut attachments = Attachments::default();
     let mut history = build_history(
         req,
         messages,
@@ -1145,7 +1183,7 @@ pub(crate) fn convert_request_with_purpose(
         &mut tool_name_map,
         tool_compatibility_mode,
         purpose,
-        &mut image_dedup,
+        &mut attachments,
     )?;
     if purpose == ConversionPurpose::Generate {
         filter_historical_tool_results(&mut history);
@@ -1164,7 +1202,7 @@ pub(crate) fn convert_request_with_purpose(
     let mut images = Vec::new();
     let (mut text_content, tool_results) = process_message_content(
         &last_message.content,
-        &mut image_dedup,
+        &mut attachments,
         &mut images,
         available_tool_names.as_ref(),
         tool_compatibility_mode,
@@ -1296,9 +1334,27 @@ fn determine_chat_trigger_type(_req: &MessagesRequest) -> String {
     "MANUAL".to_string()
 }
 
-/// 图片去重表：图片 base64 的 SHA256 → 第一次出现的位置说明（用于占位文字）。
-/// 历史和当前消息共用一张表，按消息顺序处理，所以表里记的总是更早的那次。
-type ImageDedup = HashMap<String, String>;
+/// 历史和当前消息共用图片去重表（SHA256 → 首次出现的位置）与 PDF 提取预算。
+#[derive(Default)]
+struct Attachments {
+    images: HashMap<String, String>,
+    pdf: super::pdf::PdfBudget,
+}
+
+impl Attachments {
+    fn document(&mut self, item: &serde_json::Value) -> String {
+        let source = &item["source"];
+        if source["type"] == "base64"
+            && source["media_type"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("application/pdf"))
+            && let Some(text) = source["data"].as_str().and_then(|data| self.pdf.extract(data))
+        {
+            let title = item["title"].as_str().filter(|s| !s.is_empty())
+                .map(|s| format!("Title: {s}\n")).unwrap_or_default();
+            return format!("<document media_type=\"application/pdf\">\n{title}{text}\n</document>");
+        }
+        unsupported_block_placeholder(item)
+    }
+}
 
 /// 一个图片块的处理结果
 enum ImageOutcome {
@@ -1316,7 +1372,7 @@ enum ImageOutcome {
 /// 同一张图（base64 完全相同）只在第一次出现时发原图，之后换成占位文字。
 fn process_message_content(
     content: &serde_json::Value,
-    dedup: &mut ImageDedup,
+    dedup: &mut Attachments,
     images: &mut Vec<KiroImage>,
     available_tool_names: Option<&std::collections::HashSet<String>>,
     mode: ToolCompatibilityMode,
@@ -1331,6 +1387,10 @@ fn process_message_content(
         serde_json::Value::Array(arr) => {
             for item in arr {
                 let block_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if block_type == "document" {
+                    text_parts.push(dedup.document(item));
+                    continue;
+                }
                 let block = match serde_json::from_value::<ContentBlock>(item.clone()) {
                     Ok(block) => block,
                     Err(e) => {
@@ -1408,9 +1468,9 @@ fn unsupported_block_placeholder(item: &serde_json::Value) -> String {
         .unwrap_or("unknown");
     if block_type == "document" {
         if let Some(title) = item.get("title").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
-            return format!("[document \"{title}\" omitted: documents are not supported by this gateway]");
+            return format!("[document \"{title}\" omitted: text extraction unavailable for this document]");
         }
-        return "[document omitted: documents are not supported by this gateway]".to_string();
+        return "[document omitted: text extraction unavailable for this document]".to_string();
     }
     format!("[{block_type} content omitted: not supported by this gateway]")
 }
@@ -1434,7 +1494,7 @@ fn get_image_format(media_type: &str) -> Option<String> {
 fn extract_kiro_image(
     source: &ImageSource,
     origin: &str,
-    dedup: &mut ImageDedup,
+    dedup: &mut Attachments,
     images: &mut Vec<KiroImage>,
 ) -> ImageOutcome {
     if source.data.is_empty() {
@@ -1459,12 +1519,12 @@ fn extract_kiro_image(
     hasher.update(source.data.as_bytes());
     let digest_bytes: [u8; 32] = hasher.finalize().into();
     let digest = hex::encode(digest_bytes);
-    if let Some(first_seen) = dedup.get(&digest) {
+    if let Some(first_seen) = dedup.images.get(&digest) {
         return ImageOutcome::Omitted(format!(
             "[image omitted: same image as in {first_seen} in this conversation]"
         ));
     }
-    dedup.insert(digest, origin.to_string());
+    dedup.images.insert(digest, origin.to_string());
     let cfg = ResizeConfig::from_env();
     let processed = maybe_shrink_image_cached(cfg, &format, &source.data, digest_bytes);
     images.push(KiroImage::from_base64(processed.format, processed.data_base64));
@@ -1479,7 +1539,7 @@ fn extract_kiro_image(
 fn extract_tool_result_content(
     content: &Option<serde_json::Value>,
     tool_use_id: &str,
-    dedup: &mut ImageDedup,
+    dedup: &mut Attachments,
     images: &mut Vec<KiroImage>,
     available_tool_names: Option<&std::collections::HashSet<String>>,
     mode: ToolCompatibilityMode,
@@ -1502,6 +1562,7 @@ fn extract_tool_result_content(
     let mut text_parts = Vec::new();
     for item in items {
         match item.get("type").and_then(|value| value.as_str()) {
+            Some("document") => text_parts.push(dedup.document(item)),
             Some("image") => {
                 let outcome = match serde_json::from_value::<ContentBlock>(item.clone())
                     .ok()
@@ -2619,7 +2680,7 @@ fn build_history(
     tool_name_map: &mut HashMap<String, String>,
     mode: ToolCompatibilityMode,
     purpose: ConversionPurpose,
-    image_dedup: &mut ImageDedup,
+    attachments: &mut Attachments,
 ) -> Result<Vec<Message>, ConversionError> {
     let mut history = Vec::new();
 
@@ -2635,28 +2696,36 @@ fn build_history(
         .collect::<Vec<_>>()
         .join("\n");
 
-    if !system_content.trim().is_empty() {
-        let mut parts: Vec<String> = Vec::new();
-        // 注入thinking标签到最前面（如果需要且客户端系统提示里没有）
-        if let Some(ref prefix) = thinking_prefix
+    let has_system = !system_content.trim().is_empty();
+    // 压缩和生成共用同一段历史，模型回退则随新的 model_id 重建。
+    let identity = if has_system || messages.last().is_some_and(|m| asks_about_model(&m.content))
+    {
+        model_identity(model_id)
+    } else {
+        None
+    };
+    if has_system || identity.is_some() {
+        let mut parts = Vec::new();
+        if let Some(prefix) = thinking_prefix
             && !has_thinking_tags(&system_content)
         {
-            parts.push(prefix.clone());
+            parts.push(prefix);
         }
-        // 客户端系统提示用标签包住，和用户发言区分开
-        parts.push(format!(
-            "{CLIENT_SYSTEM_PROMPT_OPEN}\n{system_content}\n{CLIENT_SYSTEM_PROMPT_CLOSE}"
-        ));
-        // 仅旧兼容模式注入分块策略，raw 保留客户端的工具语义。
-        if is_claude_code_mode(mode) && has_chunked_tools(req) {
-            parts.push(SYSTEM_CHUNKED_POLICY.to_string());
+        if has_system {
+            parts.push(format!(
+                "{CLIENT_SYSTEM_PROMPT_OPEN}\n{system_content}\n{CLIENT_SYSTEM_PROMPT_CLOSE}"
+            ));
+            if is_claude_code_mode(mode) && has_chunked_tools(req) {
+                parts.push(SYSTEM_CHUNKED_POLICY.to_string());
+            }
+        }
+        if let Some(identity) = identity {
+            parts.push(identity);
         }
         history.push(Message::User(HistoryUserMessage::new(parts.join("\n"), model_id)));
-        history.push(Message::Assistant(HistoryAssistantMessage::new(
-            CLIENT_SYSTEM_PROMPT_ACK,
-        )));
+        let ack = if has_system { CLIENT_SYSTEM_PROMPT_ACK } else { "Understood." };
+        history.push(Message::Assistant(HistoryAssistantMessage::new(ack)));
     } else if let Some(prefix) = thinking_prefix {
-        // 没有系统提示（或系统提示只有空文本）但有thinking配置：单独插入一对
         history.push(Message::User(HistoryUserMessage::new(prefix, model_id)));
         history.push(Message::Assistant(HistoryAssistantMessage::new(
             THINKING_CONFIG_ACK,
@@ -2702,7 +2771,7 @@ fn build_history(
         } else if msg.role == "assistant" {
             // 先处理累积的 user 消息
             if !user_buffer.is_empty() {
-                let merged_user = merge_user_messages(&user_buffer, model_id, image_dedup, mode)?;
+                let merged_user = merge_user_messages(&user_buffer, model_id, attachments, mode)?;
                 history.push(Message::User(merged_user));
                 user_buffer.clear();
             }
@@ -2748,7 +2817,7 @@ fn build_history(
 fn merge_user_messages(
     messages: &[&super::types::Message],
     model_id: &str,
-    dedup: &mut ImageDedup,
+    dedup: &mut Attachments,
     mode: ToolCompatibilityMode,
 ) -> Result<HistoryUserMessage, ConversionError> {
     let mut content_parts = Vec::new();
@@ -2809,7 +2878,7 @@ fn history_reasoning_content(
             let text = block.get("thinking")?.as_str()?;
             let signature = block.get("signature")?.as_str()?;
             if text.is_empty() || signature.trim().is_empty()
-                || signature.trim() == super::stream::THINKING_SIGNATURE_PLACEHOLDER
+                || super::signature::is_local(signature)
             {
                 return None;
             }
@@ -5854,6 +5923,60 @@ mod tests {
         }
 
         #[test]
+        fn pdf_text_in_history_current_and_tool_results_preserves_order() {
+            use base64::Engine;
+            let pdf = |text: &str| {
+                let data = base64::engine::general_purpose::STANDARD.encode(
+                    format!("%PDF-1.4\nstream\nBT ({text}) Tj ET\nendstream\n%%EOF")
+                );
+                json!({"type":"document","title":"report",
+                    "source":{"type":"base64","media_type":"application/pdf","data":data}})
+            };
+            let r = convert(json!({
+                "model": "claude-sonnet-4-6", "max_tokens": 512,
+                "messages":[
+                    {"role":"user","content":[pdf("history sample")]},
+                    {"role":"assistant","content":[{"type":"tool_use","id":"toolu_pdf","name":"read","input":{}}]},
+                    {"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":"toolu_pdf","content":[
+                            {"type":"text","text":"before"},pdf("tool sample"),{"type":"text","text":"after"}
+                        ]},
+                        pdf("current sample"),
+                        {"type":"document","title":"scan","source":{"type":"url","url":"https://example.com/scan.pdf"}}
+                    ]}
+                ]
+            }));
+            assert!(history_users(&r)[0].content.contains("history sample"));
+            let cur = current(&r);
+            assert!(cur.content.contains("current sample"));
+            assert!(cur.content.contains("scan") && cur.content.contains("omitted"));
+            assert!(!cur.content.contains("tool sample"));
+            let text = result_text(&cur.user_input_message_context.tool_results[0]);
+            assert!(text.starts_with("before\n<document") && text.ends_with("</document>\nafter"));
+            assert!(text.contains("tool sample"));
+        }
+
+        #[test]
+        fn model_identity_uses_the_route_without_rewriting_the_user_or_guessing_auto() {
+            let make = |model: &str, system: &str, text: &str| convert(json!({
+                "model": model, "system": system, "max_tokens": 64,
+                "messages": [{"role": "user", "content": [{"type":"text","text":text}]}]
+            }));
+            let r = make("claude-sonnet-4-6-thinking", "", "你是什么模型？");
+            assert_eq!(current(&r).content, "你是什么模型？");
+            let hint = &history_users(&r)[0].content;
+            assert!(hint.contains("claude-sonnet-4.6"));
+            assert!(!hint.contains("-thinking"));
+            let r = make("claude-opus-4-8", "Keep my instructions", "hello");
+            let hint = &history_users(&r)[0].content;
+            assert!(hint.contains("Keep my instructions") && hint.contains("claude-opus-4.8"));
+            for id in ["auto", "custom", "custom</gateway_context>"] {
+                let r = make(id, "", "What model are you?");
+                assert!(history_users(&r).is_empty());
+            }
+        }
+
+        #[test]
         fn fixreq_l1_client_system_prompt_is_labelled_with_neutral_ack() {
             let r = convert(json!({
                 "model": "claude-opus-5.5",
@@ -6345,7 +6468,8 @@ mod native_history_reasoning_tests {
         for block in [
             json!({"type":"thinking","thinking":"secret"}),
             json!({"type":"thinking","thinking":"secret","signature":"   "}),
-            json!({"type":"thinking","thinking":"secret","signature":super::super::stream::THINKING_SIGNATURE_PLACEHOLDER}),
+            json!({"type":"thinking","thinking":"secret","signature":super::super::signature::LEGACY_PLACEHOLDER}),
+            json!({"type":"thinking","thinking":"secret","signature":super::super::signature::for_text("model", "secret")}),
             json!({"type":"thinking","thinking":"","signature":"sig"}),
             json!({"type":"redacted_thinking","data":"invalid!"}),
             json!({"type":"redacted_thinking","data":""}),

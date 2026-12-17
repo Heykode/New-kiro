@@ -47,6 +47,8 @@ pub struct CredentialStateCounts {
     pub healthy: usize,
     pub throttled: usize,
     pub quota: usize,
+    /// 全池可批量禁用的凭据数，独立于状态分组（含冷却中，不含已禁用）。
+    pub quota_disable_candidates: usize,
     pub dead: usize,
     pub suspended: usize,
     pub total: usize,
@@ -575,6 +577,12 @@ pub struct BalanceResponse {
 }
 
 impl BalanceResponse {
+    /// 仅用于新鲜余额的管理端判定。已启用超额时，基础额度用完不代表上游拒绝请求。
+    pub(crate) fn is_quota_exceeded(&self) -> bool {
+        self.overage_enabled != Some(true)
+            && (self.remaining <= 0.0 || self.usage_percentage >= 100.0)
+    }
+
     /// 只有可计算的额度明细才是有效余额；仅有重置时间不代表用量为零。
     pub(crate) fn from_usage(
         id: u64,

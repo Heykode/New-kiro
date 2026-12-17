@@ -495,6 +495,11 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const queryClient = useQueryClient();
   const { data, dataUpdatedAt: listUpdatedAt, isLoading, error, refetch } = useCredentials(credentialQueryParams);
   const importTrigger = useRef<HTMLButtonElement>(null);
+  // 状态筛选和全池批量禁用数量都来自列表。整批刷新完成后只更新一次。
+  const refreshPoolSummary = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["credentials"] });
+    queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
+  }, [queryClient]);
   const fetchBalance = useCallback((id: number) => {
     const queryKey = ["credential-balance", id];
     // 同一账号的手动操作共享刷新任务，只取消刷新之前的普通详情查询。
@@ -869,13 +874,8 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const disabledCredentialCount =
     data?.credentials.filter((c) => c.disabled).length || 0;
 
-  // 已超额且尚未禁用的数量（用于一键超额按钮，与后端一致仅统计新鲜余额）
-  const quotaExceededCount = (data?.credentials || []).filter((c) => {
-    if (c.disabled) return false;
-    const b = balanceMap.get(c.id)?.data ?? (!c.balanceStale ? c.balance : undefined);
-    if (!b) return false;
-    return b.remaining <= 0 || b.usagePercentage >= 100;
-  }).length;
+  // 批量操作作用于全池，不能用当前页的条数确认。旧后端没有排除已开启超额的保护。
+  const quotaExceededCount = data?.stateCounts?.quotaDisableCandidates ?? 0;
 
   // 超额统计：分别计算"已开 / 未开 / 待确定"三类，便于按钮文案与决策
   const overageStats = (() => {
@@ -1227,9 +1227,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       Array.from({ length: Math.min(CONCURRENCY, ids.length) }, () => worker()),
     );
     setQueryingInfo(false);
-    if (s > 0) {
-      queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
-    }
+    if (s > 0) refreshPoolSummary();
     if (f === 0) toast.success(`查询完成：成功 ${s}/${ids.length}`);
     else toast.warning(`查询完成：成功 ${s} 个，失败 ${f} 个`);
   };
@@ -1242,7 +1240,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     });
     try {
       await fetchBalance(id);
-      queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
+      refreshPoolSummary();
       toast.success("余额已刷新");
     } catch (err) {
       toast.error("刷新余额失败: " + (err as Error).message);
@@ -1253,7 +1251,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
         return n;
       });
     }
-  }, [queryClient, fetchBalance]);
+  }, [refreshPoolSummary, fetchBalance]);
 
   const handleBatchVerify = async () => {
     if (selectedIds.size === 0) {
@@ -1325,6 +1323,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       Array.from({ length: Math.min(CONCURRENCY, ids.length) }, () => worker()),
     );
     setVerifying(false);
+    if (successCount > 0) refreshPoolSummary();
     if (!cancelVerifyRef.current)
       toast.success(`验活完成：成功 ${successCount}/${ids.length}`);
   };
@@ -1381,7 +1380,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     });
   };
 
-  // 一键超额：把所有已超额（未禁用）凭据标记为 QuotaExceeded 并禁用
+  // 批量停用时后端会重新核对余额有效期和超额状态。
   const [disablingQuota, setDisablingQuota] = useState(false);
   const handleDisableQuotaExceeded = async () => {
     if (quotaExceededCount === 0) {
@@ -1390,8 +1389,8 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     }
     if (
       !(await confirm({
-        title: "禁用已超额凭据",
-        description: `确定要把 ${quotaExceededCount} 个已超额的凭据全部禁用吗？`,
+        title: "禁用全池额度已用尽的凭据",
+        description: `确认禁用全池 ${quotaExceededCount} 个额度已用尽的凭据吗？包含超额状态未知的凭据，跳过余额已过期或已开启超额的凭据。`,
         confirmText: "禁用",
         destructive: true,
       }))
@@ -1407,8 +1406,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
           `已禁用 ${ok} 个已超额凭据${skip > 0 ? `，跳过 ${skip} 个` : ""}`,
         );
       else toast.warning("未找到已超额凭据（缓存可能已失效）");
-      queryClient.invalidateQueries({ queryKey: ["credentials"] });
-      queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
+      refreshPoolSummary();
     } catch (err) {
       toast.error("一键超额失败: " + extractErrorMessage(err));
     } finally {
@@ -1455,8 +1453,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
           `全部失败：${overageFailureMessage(res.failureMessages?.[0])}`,
         );
       else toast.info("没有需要操作的凭据");
-      queryClient.invalidateQueries({ queryKey: ["credentials"] });
-      queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
+      refreshPoolSummary();
     } catch (err) {
       toast.error("一键开启超额失败: " + extractErrorMessage(err));
     } finally {
@@ -1510,9 +1507,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       setRefreshingOverageProgress({ current: i + 1, total: targets.length });
     }
     setRefreshingOverage(false);
-    if (s > 0) {
-      queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
-    }
+    if (s > 0) refreshPoolSummary();
     if (f === 0) toast.success(`刷新完成：成功 ${s}/${targets.length}`);
     else toast.warning(`刷新完成：成功 ${s} 个，失败 ${f} 个`);
   };
@@ -2275,7 +2270,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                     }}
                   >
                     <AlertTriangle />
-                    一键超额禁用 ({quotaExceededCount})
+                    全池禁用额度已用尽的凭据 ({quotaExceededCount})
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     onSelect={(e) => {

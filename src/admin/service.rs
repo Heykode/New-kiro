@@ -796,10 +796,8 @@ impl AdminService {
             }
 
 
-            let is_fresh_quota_exceeded = is_fresh
-                && cached.is_some_and(|c| {
-                    c.data.remaining <= 0.0 || c.data.usage_percentage >= 100.0
-                });
+            let is_fresh_quota_exceeded =
+                is_fresh && cached.is_some_and(|c| c.data.is_quota_exceeded());
             if !is_throttled && !is_fresh_quota_exceeded {
                 available_ids.insert(id);
             }
@@ -1160,7 +1158,7 @@ impl AdminService {
                 && credential
                     .balance
                     .as_ref()
-                    .is_some_and(|balance| balance.remaining <= 0.0 || balance.usage_percentage >= 100.0)
+                    .is_some_and(BalanceResponse::is_quota_exceeded)
             {
                 "quota"
             } else {
@@ -1170,9 +1168,16 @@ impl AdminService {
         let mut healthy_count = 0;
         let mut throttled_count = 0;
         let mut quota_count = 0;
+        let mut quota_disable_candidates = 0;
         let mut dead_count = 0;
         let mut suspended_count = 0;
         for c in &credentials {
+            if !c.disabled
+                && !c.balance_stale
+                && c.balance.as_ref().is_some_and(BalanceResponse::is_quota_exceeded)
+            {
+                quota_disable_candidates += 1;
+            }
             match credential_state(c) {
                 "healthy" => healthy_count += 1,
                 "throttled" => throttled_count += 1,
@@ -1185,6 +1190,7 @@ impl AdminService {
             healthy: healthy_count,
             throttled: throttled_count,
             quota: quota_count,
+            quota_disable_candidates,
             dead: dead_count,
             suspended: suspended_count,
             total: credentials.len(),
@@ -1451,7 +1457,7 @@ impl AdminService {
         }
     }
 
-    /// 一键禁用所有"已超额"的凭据（remaining ≤ 0 或 usage_percentage ≥ 100）
+    /// 一键禁用基础额度已用完的凭据，跳过明确已开启超额的账号。
     ///
     /// 数据来源是 `balance_cache`，所以前端在调用前最好先触发一次"查询信息"
     /// 或等待后台调度器完成首次刷新。返回 (禁用数量, 跳过数量, 已超额未禁用名单)。
@@ -1474,8 +1480,7 @@ impl AdminService {
                 Some(c) if c.is_fresh(now_ts) => c,
                 _ => continue,
             };
-            let exceeded = cached.data.remaining <= 0.0 || cached.data.usage_percentage >= 100.0;
-            if !exceeded {
+            if !cached.data.is_quota_exceeded() {
                 continue;
             }
             match self.token_manager.disable_quota_exceeded(entry.id) {

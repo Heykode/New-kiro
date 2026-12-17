@@ -2417,11 +2417,7 @@ async fn execute_non_stream_request_inner(
         let mut decoder = EventStreamDecoder::new().with_cost_meter(call_result.cost_meter);
         let mut received_data = false;
 
-        let mut text_content = String::new();
-        let mut native_thinking = String::new();
-        let mut native_thinking_signature: Option<String> = None;
-        let mut native_redacted_thinking: Vec<String> = Vec::new();
-        let mut tool_uses: Vec<serde_json::Value> = Vec::new();
+        let mut output = super::nonstream::Content::new(model, thinking_enabled);
         let mut has_tool_use = false;
         let mut stop_reason = "end_turn".to_string();
         let mut native_stop_reason: Option<String> = None;
@@ -2488,31 +2484,14 @@ async fn execute_non_stream_request_inner(
                             ));
                         }
                         match event {
-                            Event::AssistantResponse(resp) => {
-                                text_content.push_str(&resp.content);
-                            }
-                            Event::ReasoningContent(reasoning) => {
-                                if let Some(text) = reasoning.text
-                                    && !text.is_empty()
-                                {
-                                    native_thinking.push_str(&text);
-                                }
-                                if let Some(signature) = reasoning.signature
-                                    && !signature.is_empty()
-                                {
-                                    native_thinking_signature = Some(signature);
-                                }
-                                if let Some(redacted) = reasoning.redacted_content
-                                    && !redacted.is_empty()
-                                {
-                                    native_redacted_thinking.push(redacted);
-                                }
-                            }
+                            Event::AssistantResponse(resp) => output.text(&resp.content),
+                            Event::ReasoningContent(reasoning) => output.reasoning(reasoning),
                             Event::ToolUse(tool_use) => {
+                                output.tool_boundary();
                                 has_tool_use = true;
                                 match tool_accumulator.push(&tool_use, tool_name_map) {
                                     Ok(Some(completed)) => {
-                                        tool_uses.push(completed.to_anthropic_block());
+                                        output.tool(completed.to_anthropic_block());
                                     }
                                     Ok(None) => {}
                                     Err(e) => {
@@ -2615,7 +2594,7 @@ async fn execute_non_stream_request_inner(
 
         // 非流式路径尚未向客户端发送任何字节：若命中允许回退的 CONTENT_FILTERED 且未产出可见正文/工具，
         // 自动切换目标模型重跑一次。
-        if refused && text_content.trim().is_empty() && !has_tool_use {
+        if refused && !output.has_visible_text() && !has_tool_use {
             let category = refusal_info
                 .as_ref()
                 .and_then(|r| r.category.as_deref());
@@ -2667,7 +2646,7 @@ async fn execute_non_stream_request_inner(
             match tool_accumulator.finish(tool_name_map) {
                 Ok(recovered) => {
                     for completed in recovered {
-                        tool_uses.push(completed.to_anthropic_block());
+                        output.tool(completed.to_anthropic_block());
                     }
                 }
                 Err(e) => {
@@ -2748,56 +2727,7 @@ async fn execute_non_stream_request_inner(
             }
         }
 
-        // 剥离混入文本的字面 <tool_use> XML 泄漏（非流式：整段文本已就绪，一次性剥离）。
-        let text_content = crate::kiro::model::events::strip_tool_use_xml_leaks(&text_content);
-
-        let native_thinking_chars = native_thinking.chars().count() as u64;
-        let native_redacted_chars: u64 = native_redacted_thinking
-            .iter()
-            .map(|s| s.chars().count() as u64)
-            .sum();
-
-        // 构建响应内容
-        let mut content = build_non_stream_content(
-            thinking_enabled,
-            text_content,
-            native_thinking,
-            native_thinking_signature,
-            native_redacted_thinking,
-        );
-        let (returned_thinking_mode, returned_thinking_chars) = {
-            use crate::admin::trace_db::returned_thinking_mode as rtm;
-            if thinking_enabled {
-                if native_thinking_chars > 0 {
-                    (rtm::NATIVE, native_thinking_chars + native_redacted_chars)
-                } else if native_redacted_chars > 0 {
-                    let tag_chars: u64 = content
-                        .iter()
-                        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("thinking"))
-                        .filter_map(|b| b.get("thinking").and_then(|v| v.as_str()))
-                        .map(|s| s.chars().count() as u64)
-                        .sum();
-                    (rtm::REDACTED, native_redacted_chars + tag_chars)
-                } else {
-                    let tag_chars: u64 = content
-                        .iter()
-                        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("thinking"))
-                        .filter_map(|b| b.get("thinking").and_then(|v| v.as_str()))
-                        .map(|s| s.chars().count() as u64)
-                        .sum();
-                    if tag_chars > 0 {
-                        (rtm::TAG, tag_chars)
-                    } else {
-                        (rtm::NONE, 0)
-                    }
-                }
-            } else if native_thinking_chars > 0 || native_redacted_chars > 0 {
-                (rtm::SUPPRESSED, native_thinking_chars + native_redacted_chars)
-            } else {
-                (rtm::NONE, 0)
-            }
-        };
-        content.extend(tool_uses);
+        let (content, returned_thinking_mode, returned_thinking_chars) = output.finish();
 
         let fallback_output_tokens = token::estimate_output_tokens(&content);
         let (final_input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens) =
@@ -2878,70 +2808,6 @@ async fn execute_non_stream_request_inner(
             current_model,
         ));
     }
-}
-
-fn build_non_stream_content(
-    thinking_enabled: bool,
-    text_content: String,
-    native_thinking: String,
-    native_thinking_signature: Option<String>,
-    native_redacted_thinking: Vec<String>,
-) -> Vec<serde_json::Value> {
-    let mut content = Vec::new();
-    let has_native_thinking = !native_thinking.is_empty();
-
-    if thinking_enabled {
-        if has_native_thinking {
-            content.push(json!({
-                "type": "thinking",
-                "thinking": native_thinking.clone(),
-                "signature": native_thinking_signature
-                    .unwrap_or_else(|| super::stream::THINKING_SIGNATURE_PLACEHOLDER.to_string()),
-            }));
-        } else {
-            // 从完整文本中提取 thinking 块，兼容旧的 <thinking> 文本路径。
-            let (thinking, remaining_text) =
-                super::stream::extract_thinking_from_complete_text(&text_content);
-
-            if let Some(thinking_text) = thinking {
-                content.push(json!({
-                    "type": "thinking",
-                    "thinking": thinking_text,
-                    "signature": super::stream::THINKING_SIGNATURE_PLACEHOLDER,
-                }));
-            }
-
-            if !remaining_text.trim().is_empty() {
-                content.push(json!({
-                    "type": "text",
-                    "text": remaining_text
-                }));
-            }
-        }
-
-        for redacted in native_redacted_thinking {
-            content.push(json!({
-                "type": "redacted_thinking",
-                "data": redacted
-            }));
-        }
-
-        if has_native_thinking && !text_content.trim().is_empty() {
-            content.push(json!({
-                "type": "text",
-                "text": text_content
-            }));
-        }
-    } else if !text_content.trim().is_empty() {
-        content.push(json!({
-            "type": "text",
-            "text": text_content
-        }));
-    }
-    // Native reasoning must never be relabeled as ordinary text. When thinking
-    // is disabled and there is no visible output, preserve the empty content
-    // response (tool blocks are appended by the caller).
-    content
 }
 
 /// 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置
@@ -4187,6 +4053,49 @@ mod tests {
     }
 
     #[test]
+    fn fallback_identity_is_rebuilt_from_target_route() {
+        let mut plan = RefusalFallbackPlan {
+            manager: crate::model::refusal_fallback::RefusalFallbackManager::new(Default::default()),
+            original_model: "claude-opus-5.5".into(),
+            target_model: "claude-sonnet-4-6".into(),
+            conversation_id: "sample".into(),
+            payload: serde_json::from_value(json!({
+                "model":"claude-opus-5.5", "max_tokens":64, "system":"Reply briefly.",
+                "messages":[{"role":"user","content":"hello"}]
+            })).unwrap(),
+            tool_compatibility_mode: crate::model::config::ToolCompatibilityMode::Raw,
+        };
+        let body: serde_json::Value = serde_json::from_str(&plan.prepare().unwrap().request_body).unwrap();
+        let state = &body["conversationState"];
+        assert_eq!(state["currentMessage"]["userInputMessage"]["modelId"], "claude-sonnet-4.6");
+        let context = state["history"][0]["userInputMessage"]["content"].as_str().unwrap();
+        assert!(context.contains("claude-sonnet-4.6") && !context.contains("claude-opus"));
+    }
+
+    fn build_non_stream_content(
+        enabled: bool,
+        text: String,
+        thinking: String,
+        signature: Option<String>,
+        redacted: Vec<String>,
+    ) -> Vec<serde_json::Value> {
+        let mut output = crate::anthropic::nonstream::Content::new("test", enabled);
+        output.reasoning(crate::kiro::model::events::ReasoningContentEvent {
+            text: Some(thinking),
+            signature,
+            ..Default::default()
+        });
+        for data in redacted {
+            output.reasoning(crate::kiro::model::events::ReasoningContentEvent {
+                redacted_content: Some(data),
+                ..Default::default()
+            });
+        }
+        output.text(&text);
+        output.finish().0
+    }
+
+    #[test]
     fn non_stream_native_thinking_precedes_redacted_and_text() {
         let content = build_non_stream_content(
             true,
@@ -4221,7 +4130,7 @@ mod tests {
         assert_eq!(content[0]["thinking"], "legacy thinking");
         assert_eq!(
             content[0]["signature"],
-            crate::anthropic::stream::THINKING_SIGNATURE_PLACEHOLDER
+            crate::anthropic::signature::for_text("test", "legacy thinking")
         );
         assert_eq!(content[1]["type"], "text");
         assert_eq!(content[1]["text"], "final answer");
