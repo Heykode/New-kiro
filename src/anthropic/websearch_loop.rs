@@ -39,7 +39,7 @@ use crate::kiro::provider::KiroProvider;
 use crate::token;
 
 use super::cache_metering::{CacheUsage, SharedCacheMeter};
-use super::converter::{ConversionError, convert_request_with_mode, get_context_window_size};
+use super::converter::{ConversionError, ConversionPurpose, convert_with_choice, get_context_window_size};
 use super::handlers::{
     RequestTracer, ThinkingOutput, TraceUsage, UsageRecordHook, UsageSource, last_attempt_outcome,
     map_provider_error,
@@ -358,7 +358,6 @@ async fn decode_round(
     cost_meter: Option<crate::admin::costs::CallMeter>,
     model: &str,
     tool_name_map: &std::collections::HashMap<String, String>,
-    tracer: &RequestTracer,
     mut progress: Option<(&mut WebSearchSseEmitter, ThinkingOutput)>,
 ) -> RoundOutcome {
     let mut prefix = TextPrefix::default();
@@ -385,10 +384,7 @@ async fn decode_round(
 
     'read: while let Some(chunk) = body_stream.next().await {
         let chunk = match chunk {
-            Ok(c) => {
-                tracer.mark_first_token();
-                c
-            }
+            Ok(c) => c,
             Err(e) => {
                 tracing::error!("web_search loop failed to read the response stream: {}", e);
                 stream_error = Some(e.to_string());
@@ -601,9 +597,10 @@ async fn run_round(
     tracer: &RequestTracer,
     group: Option<&str>,
     tool_compatibility_mode: ToolCompatibilityMode,
+    choice: &super::tool_choice::ToolChoice,
     progress: Option<(&mut WebSearchSseEmitter, ThinkingOutput)>,
 ) -> Result<(RoundOutcome, u64), RoundFailure> {
-    let conversion = match convert_request_with_mode(payload, tool_compatibility_mode) {
+    let conversion = match convert_with_choice(payload, tool_compatibility_mode, ConversionPurpose::Generate, choice) {
         Ok(c) => c,
         Err(e) => {
             let (et, msg) = match &e {
@@ -701,7 +698,6 @@ async fn run_round(
         call_result.cost_meter,
         &payload.model,
         &conversion.tool_name_map,
-        tracer,
         progress,
     )
     .await;
@@ -1103,6 +1099,7 @@ struct PendingWebSearch {
 /// sees a single ordered stream instead of several synthetic messages.
 struct WebSearchSseEmitter {
     sender: mpsc::Sender<Bytes>,
+    tracer: Option<Arc<RequestTracer>>,
     next_block_index: i32,
     active_blocks: BTreeSet<i32>,
     text_block: Option<i32>,
@@ -1110,9 +1107,10 @@ struct WebSearchSseEmitter {
 }
 
 impl WebSearchSseEmitter {
-    fn new(sender: mpsc::Sender<Bytes>) -> Self {
+    fn new(sender: mpsc::Sender<Bytes>, tracer: Option<Arc<RequestTracer>>) -> Self {
         Self {
             sender,
+            tracer,
             next_block_index: 0,
             active_blocks: BTreeSet::new(),
             text_block: None,
@@ -1128,6 +1126,9 @@ impl WebSearchSseEmitter {
             .is_err()
         {
             tracing::debug!("web_search SSE receiver disconnected");
+        } else if let Some(tracer) = &self.tracer {
+            // 与普通 Messages 一致，仅记录下游收到的可用内容，跳过上游元数据和空帧。
+            tracer.mark_first_content(std::slice::from_ref(&event));
         }
     }
 
@@ -1562,8 +1563,9 @@ pub(super) struct WebSearchRefusalFallback {
 }
 
 pub(super) struct SearchOptions {
+    pub choice: super::tool_choice::ToolChoice,
     pub policy: super::search_policy::SearchPolicy,
-    pub structured_schema: Option<Value>,
+    pub structured_schema: Option<super::structured_output::Schema>,
     pub messages: bool,
 }
 
@@ -1621,7 +1623,7 @@ pub(super) async fn run_web_search_loop(
     let group_inner = group.clone();
     tokio::spawn(async move {
         let receiver_guard = sender.clone();
-        let mut emitter = WebSearchSseEmitter::new(sender);
+        let mut emitter = WebSearchSseEmitter::new(sender, Some(tracer_inner.clone()));
         // Guard against a panic anywhere in the agentic loop (upstream decode bug,
         // MCP response parsing, etc.): without this, unwinding drops `emitter`
         // (and its `sender`) with no terminal frame, so the client's SSE stream
@@ -1694,6 +1696,7 @@ async fn run_web_search_loop_inner(
     mut refusal_fallback: Option<WebSearchRefusalFallback>,
     options: SearchOptions,
 ) -> Response {
+    let mut choice = options.choice;
     let mut remaining = websearch::search_limit(&payload);
     let mut presentation: Vec<Value> = Vec::new();
     let mut settlement = WebSearchUsageSettlement::new(hook, tracer.clone());
@@ -1724,6 +1727,7 @@ async fn run_web_search_loop_inner(
                 tracer.as_ref(),
                 group.as_deref(),
                 tool_compatibility_mode,
+                &choice,
                 // Once text has left the gateway a fallback cannot retract it.
                 if options.messages && options.structured_schema.is_none() && refusal_fallback.is_none() {
                     emitter.as_deref_mut().map(|out| (out, thinking_output))
@@ -1865,6 +1869,16 @@ async fn run_web_search_loop_inner(
             break round;
         };
 
+        // 先筛选后执行，不能让多余的搜索进入 MCP。
+        let had_tool = !round.tool_uses.is_empty();
+        let mut admitted = false;
+        round.tool_uses.retain(|call| {
+            if !choice.accepts(&call.name, admitted) {
+                return false;
+            }
+            admitted = true;
+            true
+        });
         let cite_answer = options.messages && options.structured_schema.is_none()
             && round.stop_reason_override.is_none() && round.tool_uses.is_empty();
         if let Some(out) = emitter.as_deref_mut() {
@@ -1932,6 +1946,8 @@ async fn run_web_search_loop_inner(
                 }
             }
             append_search_round(&mut payload, &round, &searched, &mut presentation);
+            // 已完成指定的搜索，不得在续轮强制模型重复调用。
+            choice.search_completed();
             continue;
         }
 
@@ -1989,6 +2005,7 @@ async fn run_web_search_loop_inner(
             &round.invoke_tool_schemas,
             &round.tool_name_map,
         );
+        let called = choice.filter_blocks(&mut content);
         // stop_reason must be computed from the FINAL flushed content, not just
         // round.tool_uses: the <invoke> fault tolerance can reclaim a structured tool_use
         // out of the assistant text (the common leak case where the model emits the call as
@@ -1999,9 +2016,21 @@ async fn run_web_search_loop_inner(
             &content,
         );
 
+        if choice.missing(admitted || called, &stop_reason)
+            || (had_tool && !admitted && !called && matches!(stop_reason.as_str(), "end_turn" | "tool_use"))
+        {
+            let message = super::tool_choice::VIOLATION;
+            settlement.finish("error", "error", Some(outcome::BAD_REQUEST), Some(message));
+            return (StatusCode::BAD_GATEWAY, Json(ErrorResponse::new("api_error", message))).into_response();
+        }
+
         // Never turn an incomplete answer, refusal, or a pending client tool call into JSON.
-        if stop_reason == "end_turn" && let Some(schema) = &options.structured_schema {
-            super::structured_rewrite::rewrite_content(&mut content, schema, &payload.model);
+        if stop_reason == "end_turn" && let Some(schema) = &options.structured_schema
+            && super::structured_rewrite::invalid_final_json(&mut content, schema, &payload.model)
+        {
+            let message = super::structured_rewrite::MISMATCH;
+            settlement.finish("error", "error", Some(outcome::BAD_REQUEST), Some(message));
+            return (StatusCode::BAD_GATEWAY, Json(ErrorResponse::new("api_error", message))).into_response();
         }
 
         if round.streamed_bytes > 0 {
@@ -2028,9 +2057,7 @@ async fn run_web_search_loop_inner(
         };
         tracer.set_returned_thinking(mode, native_thinking_chars);
         tracer.set_stop_reason(&stop_reason);
-        settlement.finish("success", "success", None, None);
-
-        return if let Some(emitter) = emitter.as_deref_mut() {
+        let response = if let Some(emitter) = emitter.as_deref_mut() {
             emitter
                 .finish(
                     content,
@@ -2051,6 +2078,9 @@ async fn run_web_search_loop_inner(
                 final_metering.as_ref(),
             )
         };
+        // 结构化输出可能直到 finish 才首次发送正文，必须在这之后落首字时间。
+        settlement.finish("success", "success", None, None);
+        return response;
     }
 
     // Theoretically unreachable (the loop always returns)
@@ -2408,7 +2438,7 @@ mod tests {
     #[tokio::test]
     async fn streaming_emitter_orders_progress_and_deduplicates_final_search() {
         let (sender, mut receiver) = mpsc::channel(WEB_SEARCH_PROGRESS_CAPACITY);
-        let mut emitter = WebSearchSseEmitter::new(sender);
+        let mut emitter = WebSearchSseEmitter::new(sender, None);
 
         let pending = emitter.begin_search("Rust 2026").await;
         let started = drain_sse(&mut receiver);
@@ -2625,7 +2655,7 @@ mod tests {
     #[tokio::test]
     async fn streaming_emitter_reports_background_failure_as_anthropic_error() {
         let (sender, mut receiver) = mpsc::channel(WEB_SEARCH_PROGRESS_CAPACITY);
-        let mut emitter = WebSearchSseEmitter::new(sender);
+        let mut emitter = WebSearchSseEmitter::new(sender, None);
         emitter
             .fail("upstream_error", "MCP connection failed")
             .await;
@@ -2653,7 +2683,7 @@ mod tests {
         // paired, exactly like stream.rs::generate_final_events closes open
         // blocks ahead of a mid-stream tool error.
         let (sender, mut receiver) = mpsc::channel(WEB_SEARCH_PROGRESS_CAPACITY);
-        let mut emitter = WebSearchSseEmitter::new(sender);
+        let mut emitter = WebSearchSseEmitter::new(sender, None);
 
         let pending = emitter.begin_search("Rust 2026").await;
         let started = drain_sse(&mut receiver);
@@ -2687,7 +2717,7 @@ mod tests {
         // standing in for a buggy loop body.
         let (sender, mut receiver) = mpsc::channel(WEB_SEARCH_PROGRESS_CAPACITY);
         tokio::spawn(async move {
-            let mut emitter = WebSearchSseEmitter::new(sender);
+            let mut emitter = WebSearchSseEmitter::new(sender, None);
             let outcome = std::panic::AssertUnwindSafe(async {
                 let _pending = emitter.begin_search("Rust 2026").await;
                 panic!("boom: simulated agentic loop bug");

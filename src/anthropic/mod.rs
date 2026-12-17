@@ -35,6 +35,8 @@ mod signature;
 pub(crate) mod router;
 mod structured_output;
 mod structured_rewrite;
+mod tool_choice;
+mod tool_integers;
 pub mod stream;
 pub mod types;
 mod websearch;

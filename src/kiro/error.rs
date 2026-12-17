@@ -115,6 +115,14 @@ impl UpstreamRateLimitError {
         self.retry_after.as_deref()
     }
 
+    pub(crate) fn retry_delay(&self, now: std::time::SystemTime) -> Option<std::time::Duration> {
+        let value = self.retry_after()?;
+        if let Ok(seconds) = value.parse::<u64>() {
+            return Some(std::time::Duration::from_secs(seconds));
+        }
+        Some(httpdate::parse_http_date(value).ok()?.duration_since(now).unwrap_or_default())
+    }
+
     /// Without an explicit upstream delay, a short local retry is still useful.
     pub(crate) fn should_retry_locally(&self) -> bool {
         self.retry_after.is_none()
@@ -127,7 +135,9 @@ fn normalize_retry_after(value: String) -> Option<String> {
         return None;
     }
 
-    if value.parse::<u64>().is_ok() || httpdate::parse_http_date(value).is_ok() {
+    if (value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok())
+        || httpdate::parse_http_date(value).is_ok()
+    {
         Some(value.to_string())
     } else {
         None
@@ -145,7 +155,12 @@ mod tests {
         assert!(!seconds.should_retry_locally());
 
         let date = "Sun, 12 Jul 2026 02:30:00 GMT";
+        let deadline = httpdate::parse_http_date(date).unwrap();
+        let delay = std::time::Duration::from_secs(1800);
+        assert_eq!(seconds.retry_delay(deadline), Some(delay));
         let http_date = UpstreamRateLimitError::new(Some(date.to_string()));
+        assert_eq!(http_date.retry_delay(deadline - delay), Some(delay));
+        assert_eq!(http_date.retry_delay(deadline + delay), Some(std::time::Duration::ZERO));
         assert_eq!(http_date.retry_after(), Some(date));
         assert!(!http_date.should_retry_locally());
     }

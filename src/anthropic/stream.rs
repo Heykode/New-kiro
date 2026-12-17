@@ -1081,6 +1081,9 @@ impl CompletedToolUse {
 /// 决定回 502（非流式 / 缓冲流）或在 SSE 里补一个 `error` 事件（实时流）。
 #[derive(Debug, Clone)]
 pub enum ToolJsonAccumulatorError {
+    ConflictingCall {
+        tool_use_id: String,
+    },
     InvalidJson {
         tool_use_id: String,
         name: String,
@@ -1101,6 +1104,9 @@ impl ToolJsonAccumulatorError {
 
     pub fn message(&self) -> String {
         match self {
+            Self::ConflictingCall { tool_use_id } => format!(
+                "Upstream reused tool_use ID {tool_use_id} with a different tool or input"
+            ),
             Self::InvalidJson {
                 tool_use_id,
                 name,
@@ -1612,6 +1618,8 @@ pub struct StreamContext {
     pub output_tokens: i32,
     /// 工具块索引映射 (tool_id -> block_index)
     pub tool_block_indices: HashMap<String, i32>,
+    pub(super) choice: super::tool_choice::ToolChoice,
+    pub(super) choice_failed: bool,
     tool_input_character_counts: HashMap<i32, (i32, i32)>,
     /// 工具名称反向映射（短名称 → 原始名称），用于响应时还原
     pub tool_name_map: HashMap<String, String>,
@@ -1754,6 +1762,8 @@ impl StreamContext {
             tool_name_map,
             known_tool_names,
             invoke_tool_schemas: InvokeToolSchemas::new(),
+            choice: Default::default(),
+            choice_failed: false,
             thinking_enabled,
             omit_thinking_text: false,
             stream_native_reasoning: false,
@@ -2632,6 +2642,10 @@ impl StreamContext {
     /// 块索引按 `completed.id` 复用/分配（结构化按 tool_use_id 复用；invoke 合成用新 id 故新分配），
     /// 依次发 `content_block_start{name, input:{}}` → 单个完整 `input_json_delta` → `content_block_stop`。
     fn emit_completed_tool_use(&mut self, completed: CompletedToolUse) -> Vec<SseEvent> {
+        if !self.choice.accepts(&completed.name, !self.tool_block_indices.is_empty()) {
+            self.choice_failed |= self.tool_block_indices.is_empty();
+            return Vec::new();
+        }
         let (block_index, mut events) = self.start_tool_use(&completed.id, &completed.name);
         events.extend(self.emit_tool_input_fragment(block_index, &completed.input.to_string()));
         if let Some(stop_event) = self.state_manager.handle_content_block_stop(block_index) {
@@ -2744,6 +2758,12 @@ impl StreamContext {
 
         if stream_input && (!empty_input || completed.is_some()) {
             let client_name = self.tool_name_map.get(&kiro_name).unwrap_or(&kiro_name).clone();
+            if !self.tool_block_indices.contains_key(&tool_use.tool_use_id)
+                && !self.choice.accepts(&client_name, !self.tool_block_indices.is_empty())
+            {
+                self.choice_failed |= self.tool_block_indices.is_empty();
+                return events;
+            }
             let (index, start_events) = self.start_tool_use(&tool_use.tool_use_id, &client_name);
             events.extend(start_events);
             events.extend(self.emit_tool_input_fragment(index, &buffered_prefix));
@@ -2840,6 +2860,15 @@ impl StreamContext {
         // M2 / L2 / M5：终止原因以上游原生 stopReason 为准。没有原生截断信号时，只有 thinking 的
         // 一轮按 end_turn 正常结束，不再伪造 max_tokens，也不补空格正文。
         self.apply_native_stop_reason();
+
+        let called = !self.tool_block_indices.is_empty();
+        let stop = self.state_manager.get_stop_reason();
+        self.choice_failed = !called && (self.choice.missing(called, &stop)
+            || (self.choice_failed && matches!(stop.as_str(), "end_turn" | "tool_use")));
+        if self.choice_failed {
+            events.extend(self.generate_error_events("api_error", super::tool_choice::VIOLATION));
+            return events;
+        }
 
         // 精确 metadata 真值优先；缺失时才使用 contextUsage/估算回退。
         let (final_input_tokens, cache_creation, cache_read) = self.resolved_usage();
@@ -5548,7 +5577,7 @@ mod tests {
             body.reasoning(event);
         }
         events.extend(ctx.process_tool_use(&tool_evt("id", "tool", "{}", true)));
-        body.tool(json!({"type":"tool_use","id":"id","name":"tool","input":{}}));
+        body.tool(json!({"type":"tool_use","id":"id","name":"tool","input":{}})).unwrap();
         events.extend(ctx.generate_final_events());
         let (blocks, mode, chars) = body.finish();
         assert_eq!(mode, crate::admin::trace_db::returned_thinking_mode::NATIVE);

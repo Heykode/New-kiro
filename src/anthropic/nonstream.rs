@@ -2,6 +2,7 @@
 use crate::admin::trace_db::returned_thinking_mode as rtm;
 use crate::kiro::model::events::{ReasoningContentEvent, ToolUseXmlLeakFilter};
 use serde_json::{Value, json};
+use super::stream::ToolJsonAccumulatorError;
 
 /// 仅清空思考正文，原生签名、加密块和工具参数都必须原样返回。
 pub(super) fn omit_thinking_text(blocks: &mut [Value]) {
@@ -24,6 +25,7 @@ pub(super) struct Content<'a> {
     model: &'a str,
     enabled: bool,
     blocks: Vec<Value>,
+    tool_positions: std::collections::HashMap<String, usize>,
     text: String,
     filter: ToolUseXmlLeakFilter,
     visible: bool,
@@ -82,9 +84,22 @@ impl<'a> Content<'a> {
         self.flush_text();
     }
 
-    pub fn tool(&mut self, block: Value) {
+    pub fn tool(&mut self, block: Value) -> Result<(), ToolJsonAccumulatorError> {
         self.tool_boundary();
+        // 只比较本轮已拼完的工具块，不能按参数分片或工具名去重。
+        if let Some(id) = block["id"].as_str().filter(|id| !id.is_empty()) {
+            if let Some(&pos) = self.tool_positions.get(id) {
+                if self.blocks[pos] == block {
+                    return Ok(());
+                }
+                return Err(ToolJsonAccumulatorError::ConflictingCall {
+                    tool_use_id: id.to_owned(),
+                });
+            }
+            self.tool_positions.insert(id.to_owned(), self.blocks.len());
+        }
         self.blocks.push(block);
+        Ok(())
     }
 
     fn flush_thinking(&mut self) {

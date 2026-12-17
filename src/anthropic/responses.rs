@@ -49,6 +49,7 @@ use uuid::Uuid;
 
 use super::handlers::{MessageSource, MessagesJson, post_messages_with_native_reasoning};
 use super::middleware::{AppState, KeyContext};
+use super::tool_integers::IntegerFields;
 use super::openai::{
     ParsedResponse, collect_text_strings, now_ts, parse_anthropic_message, push_merged,
     resolve_session_metadata,
@@ -96,6 +97,7 @@ enum DeclaredToolKind {
 #[derive(Clone, Debug)]
 struct DeclaredTool {
     kind: DeclaredToolKind,
+    integer_fields: Option<IntegerFields>,
     /// 原始工具名（不含 namespace 前缀）
     name: String,
     /// 所属 namespace（codex 的 ToolName::new(namespace, name) 需要）
@@ -429,11 +431,12 @@ fn responses_to_anthropic(
         .iter()
         .any(|entry| entry.get("type").and_then(Value::as_str) == Some("web_search"));
 
-    let tool_choice = req
+    let mut tool_choice = req
         .tool_choice
         .as_ref()
         .map(convert_tool_choice)
         .transpose()?;
+    super::tool_choice::ToolChoice::restrict_parallel(&mut tool_choice, req.parallel_tool_calls);
     let tool_choice_none = tool_choice
         .as_ref()
         .is_some_and(|choice| choice.get("type").and_then(Value::as_str) == Some("none"));
@@ -599,6 +602,7 @@ fn convert_responses_tools(
                     flat.clone(),
                     DeclaredTool {
                         kind: DeclaredToolKind::Function,
+                        integer_fields: IntegerFields::from_schema(&func["parameters"]),
                         name,
                         namespace: namespace.map(str::to_string),
                     },
@@ -658,6 +662,7 @@ fn convert_responses_tools(
                     flat.clone(),
                     DeclaredTool {
                         kind: DeclaredToolKind::Custom,
+                        integer_fields: None,
                         name,
                         namespace: namespace.map(str::to_string),
                     },
@@ -1047,7 +1052,7 @@ fn build_view(p: &ParsedResponse, kinds: &ToolKindMap) -> ResponsesView {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let arguments = func
+        let mut arguments = func
             .and_then(|f| f.get("arguments"))
             .and_then(|v| v.as_str())
             .unwrap_or("{}")
@@ -1060,6 +1065,9 @@ fn build_view(p: &ParsedResponse, kinds: &ToolKindMap) -> ResponsesView {
             );
         }
         let decl = resolution.map(|(declared, _)| declared);
+        if let Some(fields) = decl.and_then(|d| d.integer_fields.as_ref()) {
+            fields.normalize_json(&mut arguments);
+        }
         // 展平名还原：namespace 工具应答时用原名 + namespace 字段
         let (name, namespace) = match decl {
             Some(d) => (d.name.clone(), d.namespace.clone()),
@@ -1741,6 +1749,9 @@ impl ResponsesStreamContext {
                 )
             }
             DeclaredToolKind::Function => {
+                if let Some(fields) = decl.and_then(|d| d.integer_fields.as_ref()) {
+                    fields.normalize_json(&mut arguments);
+                }
                 let mut item = json!({
                     "type": "function_call", "id": new_fc_id(),
                     "call_id": call_id, "name": name, "arguments": arguments,
@@ -2471,6 +2482,7 @@ mod tests {
                     n.to_string(),
                     DeclaredTool {
                         kind: *k,
+                        integer_fields: None,
                         name: n.to_string(),
                         namespace: None,
                     },
@@ -2489,6 +2501,7 @@ mod tests {
             flat_name.to_string(),
             DeclaredTool {
                 kind,
+                integer_fields: None,
                 name: name.to_string(),
                 namespace: Some(namespace.to_string()),
             },
@@ -3028,6 +3041,7 @@ mod tests {
             "exec".into(),
             DeclaredTool {
                 kind: DeclaredToolKind::Function,
+                integer_fields: None,
                 name: "exec".into(),
                 namespace: None,
             },
@@ -3242,6 +3256,7 @@ mod tests {
             "collaboration__apply_patch".into(),
             DeclaredTool {
                 kind: DeclaredToolKind::Custom,
+                integer_fields: None,
                 name: "apply_patch".into(),
                 namespace: Some("collaboration".into()),
             },

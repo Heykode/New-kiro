@@ -1061,6 +1061,7 @@ pub fn convert_request(req: &MessagesRequest) -> Result<ConversionResult, Conver
     convert_request_with_mode(req, ToolCompatibilityMode::ClaudeCode)
 }
 
+#[cfg(test)]
 pub fn convert_request_with_mode(
     req: &MessagesRequest,
     tool_compatibility_mode: ToolCompatibilityMode,
@@ -1076,6 +1077,21 @@ pub(crate) fn convert_request_with_purpose(
     req: &MessagesRequest,
     tool_compatibility_mode: ToolCompatibilityMode,
     purpose: ConversionPurpose,
+) -> Result<ConversionResult, ConversionError> {
+    let choice = if purpose == ConversionPurpose::Generate {
+        super::tool_choice::ToolChoice::parse(req)
+            .map_err(|e| ConversionError::UnsupportedToolMapping(e.to_owned()))?
+    } else {
+        Default::default()
+    };
+    convert_with_choice(req, tool_compatibility_mode, purpose, &choice)
+}
+
+pub(super) fn convert_with_choice(
+    req: &MessagesRequest,
+    tool_compatibility_mode: ToolCompatibilityMode,
+    purpose: ConversionPurpose,
+    choice: &super::tool_choice::ToolChoice,
 ) -> Result<ConversionResult, ConversionError> {
     // 1. 映射模型
     let model_id = map_model(&req.model).ok_or_else(|| {
@@ -1151,20 +1167,18 @@ pub(crate) fn convert_request_with_purpose(
     // 6. 转换工具定义（超长名称自动缩短并记录映射；ClaudeCode 模式做内置工具适配）
     let mut tool_name_map = HashMap::new();
     let fallback = purpose == ConversionPurpose::CompactFallback;
+    let selected = choice.selected(req.tools.as_deref());
     let mut tools = if fallback {
         Vec::new()
     } else {
-        convert_tools(&req.tools, &mut tool_name_map, tool_compatibility_mode)?
+        convert_selected_tools(selected, &mut tool_name_map, tool_compatibility_mode)?
     };
 
     // 收集本次请求声明的所有工具名（原始 client 名），供 `<invoke>` 容错的工具表校验。
     let mut known_tool_names: std::collections::HashSet<String> = if fallback {
         std::collections::HashSet::new()
     } else {
-        req.tools
-            .as_ref()
-            .map(|ts| ts.iter().map(|t| t.name.clone()).collect())
-            .unwrap_or_default()
+        selected.iter().map(|t| t.name.clone()).collect()
     };
     // 建议3 修复：超长工具名（>63）会被 shorten 成短名发给上游，模型回吐的也是短名。
     // tool_name_map 的 key 正是这些短名，一并加入，避免「超长名工具的合法 invoke 被漏捞」。
@@ -1193,10 +1207,26 @@ pub(crate) fn convert_request_with_purpose(
     // 仅在当前生成轮校验 tool_reference 对应的工具定义是否存在；已进入历史的轮次在后续
     // /compact（不带 tools）或中途卸载 MCP 工具时仍需原样回放，不能因历史引用把会话锁死为 400。
     let available_tool_names = (purpose == ConversionPurpose::Generate).then(|| {
-        tools
+        let mut available = tools
             .iter()
             .map(|tool| tool.tool_specification.name.clone())
-            .collect::<std::collections::HashSet<String>>()
+            .collect::<std::collections::HashSet<String>>();
+        // ToolSearch 的结果可以引用本轮被禁用、但在原始请求里确实声明的工具。
+        // 此处仅供引用校验，绝不将这些名字加入可恢复为调用的 known_tool_names。
+        if !choice.excluded.is_empty() {
+            let mut seen: std::collections::HashSet<_> =
+                available.iter().map(|name| name.to_lowercase()).collect();
+            for name in &choice.excluded {
+                if is_claude_code_mode(tool_compatibility_mode) && name == "fs_append" {
+                    continue;
+                }
+                let mapped = mapped_tool_name(name, tool_compatibility_mode);
+                if seen.insert(mapped.to_lowercase()) {
+                    available.insert(mapped);
+                }
+            }
+        }
+        available
     });
     let last_message = messages.last().unwrap();
     let mut images = Vec::new();
@@ -1236,8 +1266,17 @@ pub(crate) fn convert_request_with_purpose(
     // 10. 收集历史中使用的工具名称，为缺失的工具生成占位符定义
     // Kiro API 要求：历史消息中引用的工具必须在 tools 列表中有定义
     // 注意：Kiro 匹配工具名称时忽略大小写，所以这里也需要忽略大小写比较
-    let history_tool_names = collect_history_tool_names(&history);
-    let existing_tool_names: std::collections::HashSet<_> = tools
+    let mut history_tool_names = collect_history_tool_names(&history);
+    if !choice.excluded.is_empty() {
+        for block in validated_tool_results.iter().flat_map(|result| &result.content) {
+            if block.get("type").and_then(|v| v.as_str()) == Some("tool_reference")
+                && let Some(name) = block.get("tool_name").and_then(|v| v.as_str())
+            {
+                history_tool_names.push(name.to_owned());
+            }
+        }
+    }
+    let mut existing_tool_names: std::collections::HashSet<_> = tools
         .iter()
         .map(|t| t.tool_specification.name.to_lowercase())
         .collect();
@@ -1249,11 +1288,13 @@ pub(crate) fn convert_request_with_purpose(
         }
     } else {
         for tool_name in history_tool_names {
-            if !existing_tool_names.contains(&tool_name.to_lowercase()) {
+            if existing_tool_names.insert(tool_name.to_lowercase()) {
                 tools.push(create_placeholder_tool(&tool_name));
             }
         }
     }
+
+    choice.instruct(&mut text_content, !tools.is_empty());
 
     // 11. 构建 UserInputMessageContext
     let mut context = UserInputMessageContext::new();
@@ -1460,7 +1501,7 @@ fn process_message_content(
 }
 
 /// 丢弃的内容块留一句占位，让模型知道这里有过内容，不至于以为用户什么都没给。
-fn unsupported_block_placeholder(item: &serde_json::Value) -> String {
+pub(super) fn unsupported_block_placeholder(item: &serde_json::Value) -> String {
     let block_type = item
         .get("type")
         .and_then(|v| v.as_str())
@@ -2387,15 +2428,20 @@ fn kiro_builtin_tool_schema(kiro_name: &str) -> Option<serde_json::Value> {
     })
 }
 
+#[cfg(test)]
 fn convert_tools(
     tools: &Option<Vec<super::types::Tool>>,
     tool_name_map: &mut HashMap<String, String>,
     mode: ToolCompatibilityMode,
 ) -> Result<Vec<Tool>, ConversionError> {
-    let Some(tools) = tools else {
-        return Ok(Vec::new());
-    };
+    convert_selected_tools(tools.as_deref().unwrap_or_default(), tool_name_map, mode)
+}
 
+fn convert_selected_tools(
+    tools: &[super::types::Tool],
+    tool_name_map: &mut HashMap<String, String>,
+    mode: ToolCompatibilityMode,
+) -> Result<Vec<Tool>, ConversionError> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
 

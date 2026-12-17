@@ -29,6 +29,7 @@ use uuid::Uuid;
 use super::handlers::{MessageSource, MessagesJson, post_messages_with_native_reasoning};
 use super::middleware::{AppState, KeyContext};
 use super::stream::REFUSAL_STOP_REASON;
+use super::tool_integers::IntegerFields;
 use super::types::{
     CacheControl, Message, MessagesRequest, Metadata, OutputConfig, SystemMessage, Tool,
 };
@@ -60,6 +61,7 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<Value>>,
     #[serde(default)]
     pub tool_choice: Option<Value>,
+    pub parallel_tool_calls: Option<bool>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
@@ -135,6 +137,18 @@ pub async fn post_chat_completions(
     );
 
     // 1. OpenAI -> Anthropic 请求翻译
+    // Chat 流的 partial_json 必须实时透传，不为转换数字而缓冲完整调用。
+    let mut integer_fields = BTreeMap::new();
+    if !want_stream {
+        for entry in req.tools.iter().flatten() {
+            let function = entry.get("function").unwrap_or(entry);
+            if let Some(name) = function["name"].as_str()
+                && let Some(fields) = IntegerFields::from_schema(&function["parameters"])
+            {
+                integer_fields.insert(name.to_owned(), fields);
+            }
+        }
+    }
     let anthropic_req = match openai_to_anthropic(req, metadata) {
         Ok(r) => r,
         Err(msg) => {
@@ -211,7 +225,7 @@ pub async fn post_chat_completions(
         return response;
     }
 
-    let anthropic: Value = match serde_json::from_slice(&body_bytes) {
+    let mut anthropic: Value = match serde_json::from_slice(&body_bytes) {
         Ok(v) => v,
         Err(e) => {
             let mut resp = openai_error(
@@ -225,6 +239,16 @@ pub async fn post_chat_completions(
     };
 
     // 3. Anthropic -> OpenAI 响应翻译
+    if let Some(blocks) = anthropic.get_mut("content").and_then(Value::as_array_mut) {
+        for block in blocks {
+            if block["type"] == "tool_use"
+                && let Some(fields) = block["name"].as_str().and_then(|n| integer_fields.get(n))
+                && let Some(input) = block.get_mut("input")
+            {
+                fields.normalize(input);
+            }
+        }
+    }
     let parsed = parse_anthropic_message(&anthropic, &model);
 
     let body = build_completion_json(&parsed);
@@ -415,7 +439,8 @@ fn openai_to_anthropic(
     }
 
     let tools = req.tools.as_ref().map(|ts| convert_tools(ts));
-    let tool_choice = req.tool_choice.as_ref().and_then(convert_tool_choice);
+    let mut tool_choice = req.tool_choice.as_ref().and_then(convert_tool_choice);
+    super::tool_choice::ToolChoice::restrict_parallel(&mut tool_choice, req.parallel_tool_calls.unwrap_or(true));
     let output_config = req
         .reasoning_effort
         .filter(|e| !e.trim().is_empty())
@@ -597,7 +622,7 @@ fn convert_tool_choice(tc: &Value) -> Option<Value> {
         Value::String(s) => match s.as_str() {
             "auto" => Some(json!({"type": "auto"})),
             "required" => Some(json!({"type": "any"})),
-            "none" => None,
+            "none" => Some(json!({"type":"none"})),
             _ => Some(json!({"type": "auto"})),
         },
         Value::Object(_) => {
@@ -605,7 +630,7 @@ fn convert_tool_choice(tc: &Value) -> Option<Value> {
                 .get("function")
                 .and_then(|f| f.get("name"))
                 .and_then(|v| v.as_str());
-            name.map(|n| json!({"type": "tool", "name": n}))
+            Some(json!({"type": "tool", "name": name}))
         }
         _ => None,
     }

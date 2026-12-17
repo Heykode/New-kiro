@@ -747,6 +747,13 @@ impl KiroProvider {
                 let (hits, should_cool) = self
                     .token_manager
                     .record_account_throttle_hit(ctx.id, hit_window, min_hits);
+                if let Some(error) = self.account_retry_after(ctx.id, rate_limit_error.as_ref(), should_cool) {
+                    Self::emit_attempt(
+                        sink, attempt, ctx.id, endpoint_name, Some(429),
+                        outcome::ACCOUNT_THROTTLED, Some(&body), attempt_start,
+                    );
+                    return Err(error.into());
+                }
                 if !should_cool {
                     let delay_ms = self.token_manager.get_account_throttle_retry_delay_ms();
                     tracing::warn!(
@@ -1341,6 +1348,13 @@ impl KiroProvider {
                         let (hits, should_cool) = self
                             .token_manager
                             .record_account_throttle_hit(ctx.id, hit_window, min_hits);
+                        if let Some(error) = self.account_retry_after(ctx.id, rate_limit_error.as_ref(), should_cool) {
+                            Self::emit_attempt(
+                                sink, attempt, ctx.id, endpoint_name, Some(429),
+                                outcome::ACCOUNT_THROTTLED, Some(&body), attempt_start,
+                            );
+                            return Err(error.into());
+                        }
                         if !should_cool {
                             let delay_ms =
                                 self.token_manager.get_account_throttle_retry_delay_ms();
@@ -1402,9 +1416,7 @@ impl KiroProvider {
                             sink, attempt, ctx.id, endpoint_name, Some(429),
                             outcome::ACCOUNT_THROTTLED, Some(&body), attempt_start,
                         );
-                        // Retry-After 约束的是刚被限流的账号；故障转移开启时仍可立即
-                        // 尝试其它账号。若最终无账号可用，则把上游值或本地冷却时间
-                        // 返回客户端。
+                        // 无有效 Retry-After 时，保留原有本地冷却和故障转移策略。
                         let rate_limit_error =
                             account_rate_limit_with_fallback(rate_limit_error, cooldown_secs);
                         if remaining == 0 {
@@ -1640,6 +1652,19 @@ impl KiroProvider {
         let jitter_max = (backoff / 4).max(1);
         let jitter = fastrand::u64(0..=jitter_max);
         Duration::from_millis(backoff.saturating_add(jitter))
+    }
+
+    /// 明确要求等待时直接返回 429，即使尚未达到本地冷却阈值或还有其他候选。
+    fn account_retry_after(
+        &self,
+        id: u64,
+        error: Option<&UpstreamRateLimitError>,
+        should_cool: bool,
+    ) -> Option<UpstreamRateLimitError> {
+        let error = error?;
+        let delay = error.retry_delay(std::time::SystemTime::now())?;
+        self.token_manager.respect_account_retry_after(id, delay, should_cool);
+        Some(error.clone())
     }
 
     /// 429 限流专用退避：比通用退避更长。
