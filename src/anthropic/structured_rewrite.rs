@@ -2,15 +2,17 @@
 //!
 //! Kiro 上游没有原生 structured output 字段，因此：请求侧把 schema 以系统提示形式注入，
 //! 响应侧从模型回复里提取最后一个符合 schema 的 JSON，并用它替换 text 内容。
-//! 提取不到合规 JSON 时原样返回，只打一行不含内容的 warn。
+//! 只有一个完整但不合规的 JSON 时返回错误。纯文本仍按原兼容策略保留。
 
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
 use super::stream::SseEvent;
-use super::structured_output::{extract_conforming_json, system_instruction};
+use super::structured_output::{Schema, extract_conforming_json, strip_fence, system_instruction};
 use super::types::{MessagesRequest, OutputConfig, SystemMessage};
+
+pub(super) const MISMATCH: &str = "Upstream JSON did not match the requested schema";
 
 /// 请求带有 `output_config.format = json_schema` 时，把 schema 指令追加到 system 末尾
 /// （不动已有块，保持其上的 cache 断点有效），并返回 schema 供响应改写使用。
@@ -18,7 +20,12 @@ pub(super) fn inject_system_instruction(
     payload: &mut MessagesRequest,
     legacy_schema: Option<Value>,
 ) -> Option<Value> {
-    append_schema_instruction(payload.output_config.as_ref(), &mut payload.system, legacy_schema, payload.tools.as_deref())
+    append_schema_instruction(
+        payload.output_config.as_ref(),
+        &mut payload.system,
+        legacy_schema,
+        payload.tools.as_deref(),
+    )
 }
 
 /// `inject_system_instruction` 的底层实现；count_tokens 也用它，使估算包含注入的指令。
@@ -28,9 +35,12 @@ pub(super) fn append_schema_instruction(
     legacy_schema: Option<Value>,
     tools: Option<&[super::types::Tool]>,
 ) -> Option<Value> {
-    let schema = output_config.and_then(OutputConfig::json_schema).cloned().or(legacy_schema)?;
+    let schema = output_config
+        .and_then(OutputConfig::json_schema)
+        .cloned()
+        .or(legacy_schema)?;
     let mut text = system_instruction(&schema);
-    if tools.unwrap_or_default().iter().any(super::websearch::is_native_web_search_tool) {
+    if tools.is_some_and(|tools| !tools.is_empty()) {
         text.insert_str(0, "Tool calls are allowed before the final response. Only the final answer must match this format.\n");
     }
     system.get_or_insert_with(Vec::new).push(SystemMessage {
@@ -44,20 +54,16 @@ fn warn_no_conforming_json(model: &str, text_len: usize) {
     tracing::warn!(
         model = %model,
         text_len,
-        "structured output: no schema-conforming JSON found in reply, returning it unchanged"
+        "structured output: no schema-conforming JSON found in reply"
     );
 }
 
-/// 非流式：把 `content` 里的 text 块替换为单个只含 JSON 的 text 块
-/// （位置取第一个 text 块处；thinking / tool_use 等其它块原样保留）。
-pub(super) fn rewrite_message_json(body: &mut Value, schema: &Value, model: &str) -> bool {
-    let Some(content) = body.get_mut("content").and_then(Value::as_array_mut) else {
-        return false;
-    };
-    rewrite_content(content, schema, model)
+fn is_complete_json(text: &str) -> bool {
+    serde_json::from_str::<Value>(strip_fence(text.trim())).is_ok()
 }
 
-pub(super) fn rewrite_content(content: &mut Vec<Value>, schema: &Value, model: &str) -> bool {
+/// 非流式：只替换正文，保留思考和搜索块。返回 true 表示完整 JSON 校验失败。
+pub(super) fn invalid_final_json(content: &mut Vec<Value>, schema: &Schema, model: &str) -> bool {
     let is_text = |block: &Value| block.get("type").and_then(Value::as_str) == Some("text");
     let text: String = content
         .iter()
@@ -66,7 +72,7 @@ pub(super) fn rewrite_content(content: &mut Vec<Value>, schema: &Value, model: &
         .collect();
     let Some(json_text) = extract_conforming_json(&text, schema) else {
         warn_no_conforming_json(model, text.len());
-        return false;
+        return is_complete_json(&text);
     };
     let Some(first) = content.iter().position(is_text) else {
         return false;
@@ -80,7 +86,7 @@ pub(super) fn rewrite_content(content: &mut Vec<Value>, schema: &Value, model: &
         }
     }
     *content = rewritten;
-    true
+    false
 }
 
 fn block_index(event: &SseEvent) -> Option<u64> {
@@ -89,13 +95,19 @@ fn block_index(event: &SseEvent) -> Option<u64> {
 
 /// 流式：对缓冲的 `message_start` 之后的全部事件做改写——丢弃原 text 块的事件，
 /// 在第一个 text 块处发出 start / 单个 text_delta / stop，并把块下标重新顺序编号
-/// （thinking、tool_use 块原样保留）。提取失败、或流里已有 `error` 事件时原样返回。
+/// （thinking、tool_use 块原样保留）。已有错误或非正常终态时原样返回。
 pub(super) fn rewrite_sse_events(
     events: Vec<SseEvent>,
-    schema: &Value,
+    schema: &Schema,
     model: &str,
 ) -> Vec<SseEvent> {
-    if events.iter().any(|event| event.event == "error") {
+    if events.iter().any(|event| {
+        event.event == "error"
+            || (event.event == "message_delta"
+                && event.data["delta"]["stop_reason"]
+                    .as_str()
+                    .is_some_and(|s| s != "end_turn"))
+    }) {
         return events;
     }
 
@@ -119,6 +131,12 @@ pub(super) fn rewrite_sse_events(
         }
     }
     let Some(json_text) = extract_conforming_json(&text, schema) else {
+        if is_complete_json(&text) {
+            return vec![SseEvent::new(
+                "error",
+                json!({"type":"error","error":{"type":"api_error","message":MISMATCH}}),
+            )];
+        }
         warn_no_conforming_json(model, text.len());
         return events;
     };
@@ -174,13 +192,13 @@ pub(super) fn rewrite_sse_events(
 /// 流式结构化输出的缓冲：`message_start` 已先行发出，其余事件（含初始 text 块 start
 /// 和结尾事件）攒到流结束，再一次性改写发出。
 pub(super) struct StructuredCollector {
-    schema: Value,
+    schema: Schema,
     model: String,
     held: Vec<SseEvent>,
 }
 
 impl StructuredCollector {
-    pub(super) fn new(schema: Value, model: &str) -> Self {
+    pub(super) fn new(schema: Schema, model: &str) -> Self {
         Self {
             schema,
             model: model.to_string(),
@@ -271,7 +289,11 @@ mod tests {
                 {"type": "tool_use", "id": "t", "name": "n", "input": {}}
             ]
         });
-        assert!(rewrite_message_json(&mut body, &goal_schema(), "m"));
+        assert!(!invalid_final_json(
+            body["content"].as_array_mut().unwrap(),
+            &Schema::compile(goal_schema()).unwrap(),
+            "m"
+        ));
         assert_eq!(body["id"], "msg_1");
         assert_eq!(body["stop_reason"], "end_turn");
         assert_eq!(body["usage"]["output_tokens"], 5);
@@ -289,7 +311,11 @@ mod tests {
     fn non_stream_without_conforming_json_is_unchanged() {
         let original = json!({"content": [{"type": "text", "text": "I'm checking... no json"}]});
         let mut body = original.clone();
-        assert!(!rewrite_message_json(&mut body, &goal_schema(), "m"));
+        assert!(!invalid_final_json(
+            body["content"].as_array_mut().unwrap(),
+            &Schema::compile(goal_schema()).unwrap(),
+            "m"
+        ));
         assert_eq!(body, original);
     }
 
@@ -316,7 +342,7 @@ mod tests {
             stop(2),
         ];
         events.extend(tail());
-        let out = rewrite_sse_events(events, &goal_schema(), "m");
+        let out = rewrite_sse_events(events, &Schema::compile(goal_schema()).unwrap(), "m");
         let names: Vec<_> = out.iter().map(|e| e.event.as_str()).collect();
         assert_eq!(
             names,
@@ -350,7 +376,11 @@ mod tests {
             stop(0),
         ];
         events.extend(tail());
-        let out = rewrite_sse_events(events.clone(), &goal_schema(), "m");
+        let out = rewrite_sse_events(
+            events.clone(),
+            &Schema::compile(goal_schema()).unwrap(),
+            "m",
+        );
         assert_eq!(
             out.iter().map(SseEvent::to_sse_string).collect::<Vec<_>>(),
             events
@@ -368,7 +398,11 @@ mod tests {
             SseEvent::new("error", json!({"type": "error"})),
         ];
         with_error.extend(tail());
-        let out = rewrite_sse_events(with_error.clone(), &goal_schema(), "m");
+        let out = rewrite_sse_events(
+            with_error.clone(),
+            &Schema::compile(goal_schema()).unwrap(),
+            "m",
+        );
         assert_eq!(out.len(), with_error.len());
         assert_eq!(
             out[1].data["delta"]["text"],

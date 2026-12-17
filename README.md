@@ -728,13 +728,17 @@ Kiro 上游可能返回原生 `reasoningContentEvent`。`kiro-rs` 会把它转�
 
 请求有系统提示时，网关会在独立的 `gateway_context` 中注明映射后的模型 ID。没有系统提示时，仅对常见的中英文模型身份问句补充这段上下文。回退时按目标模型重新生成。该提示描述本次请求的路由，自动路由和无法识别的 ID 不补充具体身份。
 
-Messages 的用户消息、历史和 `tool_result` 支持 `source.type=base64`、`media_type=application/pdf` 的简单文字 PDF。网关会按内容流顺序提取文字，支持未压缩、Flate 和 ASCII85 加 Flate。每次请求的 PDF 共用 16 MiB 文件预算和 16 MiB 解码扩展预算。图片扫描件不进行 OCR，特殊字体、复杂版式或不支持的编码可能漏字。无法提取时保留省略提示。
+Messages 的用户消息、历史和 `tool_result` 支持 `source.type=base64`、`media_type=application/pdf` 的 PDF。网关逐页提取文字。没有文字层或提取失败的页面会尝试转成 JPEG，交给支持视觉的模型读取。已有文字的页面只发送文字，同页图表可能遗漏。识别效果取决于上游模型，网关不做本地 OCR。解析失败时会尝试旧文本扫描器，无法读取的内容保留省略提示。
+
+每次请求共用 16 MiB 原始 PDF 文件预算，最多处理 256 页、附加 10 张图片。提取文字和 JPEG 数据合计最多 8 MiB，图片长边最多 1536 像素。常见非图片 Flate 流预检与旧扫描器共用 16 MiB 解压预算，该预算不覆盖第三方解析器的全部内部内存。网关最多同时处理两个 PDF 请求，逐页处理预算为 30 秒，排队和等待处理结果合计最多 45 秒。`count_tokens` 也会对 PDF 做同样的预处理。
 
 ### 结构化输出（`output_config.format`）
 
-Kiro 上游没有原生的结构化输出字段，因此 `output_config.format = {"type":"json_schema","schema":{...}}` 通过「提示词注入 + 响应提取」实现（`/v1/messages`、`/cc/v1/messages`）：schema 以系统提示追加到请求末尾，响应中最后一个合法且符合 schema 的 JSON 会替换 text 内容（模型通常先说明理由再给结论）（校验支持 `type`、`required`、`properties`、`additionalProperties`、`enum`、`const`、`items`、`anyOf`/`oneOf`/`allOf`、本地 `$ref`，其它关键字忽略）。该模式下流式响应会缓冲到结束后再一次性输出；找不到合规 JSON 时原样返回并记录一条不含内容的 warn。`format` 不会转发给 Kiro；未带 `format` 的请求行为不变。支持与 WebSearch 一起使用，仅在模型正常结束时提取最终 JSON，保留搜索过程、思考块与客户端工具调用。Chat Completions / Responses 适配层不在该格式的支持范围内。`/v1/messages/count_tokens` 带同样的 `output_config.format` 时，估算会包含注入的 schema 指令。
+`/v1/messages` 和 `/cc/v1/messages` 接受 `output_config.format = {"type":"json_schema","schema":{...}}`。网关把 schema 指令追加到系统提示末尾，保留已有的缓存断点，不向 Kiro 转发 `format`。`/v1/messages/count_tokens` 的估算包含这段指令。Chat Completions 和 Responses 适配层不在该格式的支持范围内。
 
-结构化输出的校验最多执行 100,000 步；超限后停止提取，并返回此前已找到的合规值，若没有则保留原始回复并记录告警。
+正常结束时，网关用最后一个符合 schema 的 JSON 替换正文。可以与 WebSearch 和客户端工具合用，工具调用、思考块、拒答和截断终态均保留。流式响应会缓冲到结束后再改写。若整个回答是一个不合规的 JSON 值（包括外层有代码围栏的情况），非流式返回 HTTP 502，流式返回 `error` 事件。纯文本或带解释且没有合规候选的回复仍原样返回，客户端需要自行处理。
+
+每个请求编译一次 schema，支持数值范围、正则、数组、组合条件和本地 JSON Pointer 引用。schema 最大 64 KiB，不加载网络或文件引用。递归预检最多执行 100,000 步，候选值共享该预算。
 
 ### Tool Use
 
@@ -748,6 +752,8 @@ Kiro 上游没有原生的结构化输出字段，因此 `output_config.format =
 
 服务端会把 Anthropic tools 转成 Kiro 工具定义，并处理以下兼容逻辑：
 
+- `tool_choice` 支持 `auto`、`none`、`any` 和按名称指定 `tool`。`none` 禁止本轮工具和联网搜索。指定未声明的工具返回 HTTP 400。历史工具调用和结果保留配对，已禁用的工具只保留历史引用所需的占位定义。要求必选工具但正常结束时未调用，网关返回 HTTP 502 或流式错误。完成指定的 WebSearch 后，内部续轮可以直接作答。
+- `disable_parallel_tool_use=true` 或 OpenAI 兼容接口的 `parallel_tool_calls=false` 限制每轮最多发出一次工具调用。
 - 长工具名会被缩短，并在响应流中恢复原始名称。
 - 历史 `tool_use.id` 与配对的 `tool_result.tool_use_id` 采用同一映射：长度 1–64 且只含 `[A-Za-z0-9_-]` 的 ID 原样保留，其它 ID 映射为确定性的合法 ID，兼容 Kiro 不同模型路径的共同约束。发生映射时记录 INFO 日志，只包含原长度、映射后 ID 和 `empty` / `too_long` / `invalid_characters` 原因，不记录客户端原始 ID。
 - 孤立的 `tool_use` / `tool_result` 会被过滤或修复，避免上游因消息配对错误返回不可恢复错误；历史 user 消息中的 tool result 只保留能匹配紧邻前一条 assistant 工具调用的首个结果，孤立和重复结果会记录 WARN 后删除。

@@ -25,6 +25,8 @@ SOFTWARE.
 */
 
 use base64::Engine;
+mod pages;
+pub(super) use pages::prepare;
 
 const MAX_PDF_LITERAL_BYTES: usize = 64 * 1024;
 const MAX_PDF_SCAN_BYTES: usize = 16 * 1024 * 1024;
@@ -46,6 +48,11 @@ impl Default for PdfBudget {
 
 impl PdfBudget {
     pub fn extract(&mut self, data: &str) -> Option<String> {
+        let bytes = self.decode(data)?;
+        scan(&bytes, &mut self.expanded)
+    }
+
+    fn decode(&mut self, data: &str) -> Option<Vec<u8>> {
         let data = data.trim();
         let data = data
             .strip_prefix("data:application/pdf;base64,")
@@ -60,7 +67,7 @@ impl PdfBudget {
         if !bytes.trim_ascii_start().starts_with(b"%PDF-") {
             return None;
         }
-        scan(&bytes, &mut self.expanded)
+        Some(bytes)
     }
 }
 

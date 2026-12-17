@@ -33,12 +33,15 @@ use std::time::Duration;
 use tokio::time::interval;
 use uuid::Uuid;
 
-use super::converter::{ConversionError, convert_request_with_mode, get_context_window_size};
+use super::tool_choice::ToolChoice;
+use super::converter::{ConversionError, ConversionPurpose, convert_with_choice, get_context_window_size};
+#[cfg(test)]
+use super::converter::convert_request_with_mode;
 use super::middleware::{AppState, KeyContext};
 use super::stream::{SseEvent, StreamContext};
 use super::structured_rewrite::{
     StructuredCollector, append_schema_instruction, inject_system_instruction,
-    rewrite_message_json, split_initial_events,
+    split_initial_events,
 };
 use super::types::{
     CountTokensRequest, CountTokensResponse, ErrorResponse, MessagesRequest, Model, ModelsResponse,
@@ -351,11 +354,13 @@ impl RequestTracer {
         }
     }
 
-    fn mark_first_content(&self, events: &[SseEvent]) {
+    pub(super) fn mark_first_content(&self, events: &[SseEvent]) {
         if events.iter().any(|event| match event.event.as_str() {
             "content_block_start" => {
-                event.data.pointer("/content_block/type")
-                    .and_then(serde_json::Value::as_str) == Some("tool_use")
+                matches!(
+                    event.data.pointer("/content_block/type").and_then(serde_json::Value::as_str),
+                    Some("tool_use" | "server_tool_use")
+                )
             }
             "content_block_delta" => ["text", "thinking", "partial_json"].iter().any(|field| {
                 event.data.get("delta")
@@ -1099,9 +1104,9 @@ struct PreparedFallbackRequest {
 }
 
 impl RefusalFallbackPlan {
-    fn prepare(&mut self) -> Result<PreparedFallbackRequest, String> {
+    fn prepare(&mut self, choice: &ToolChoice) -> Result<PreparedFallbackRequest, String> {
         self.payload.model = self.target_model.clone();
-        let conversion = convert_request_with_mode(&self.payload, self.tool_compatibility_mode)
+        let conversion = convert_with_choice(&self.payload, self.tool_compatibility_mode, ConversionPurpose::Generate, choice)
             .map_err(|e| format!("回退模型转换请求失败: {e}"))?;
         let invoke_tool_schemas = super::stream::invoke_tool_schemas_from_state(
             &conversion.conversation_state,
@@ -1278,6 +1283,11 @@ pub(super) async fn post_messages_with_native_reasoning(
     let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
 
     // 检查是否有可用凭据（无可用账号直接返回 401，避免创建 tracer 和写入日志）
+    let choice = match ToolChoice::prepare(&mut payload) {
+        Ok(choice) => choice,
+        Err(message) => return (StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::new("invalid_request_error", message))).into_response(),
+    };
     let pure_search = websearch::has_web_search_tool(&payload);
     let direct_search = pure_search && !model_search && legacy_schema.is_none()
         && payload.output_config.as_ref().and_then(|c| c.json_schema()).is_none();
@@ -1299,11 +1309,19 @@ pub(super) async fn post_messages_with_native_reasoning(
         return resp;
     }
 
+    if !direct_search && let Err(message) = super::pdf::prepare(&mut payload.messages).await {
+        return (StatusCode::BAD_REQUEST, Json(ErrorResponse::new("invalid_request_error", message))).into_response();
+    }
     let policy = match prepare_search_policy(&state, &key_ctx, payload.tools.as_deref(), &mut payload.messages) {
         Ok(policy) => policy,
         Err(response) => return response,
     };
-    let structured_schema = inject_system_instruction(&mut payload, legacy_schema);
+    let structured_schema = match inject_system_instruction(&mut payload, legacy_schema)
+        .map(super::structured_output::Schema::compile).transpose() {
+        Ok(schema) => schema,
+        Err(message) => return (StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::new("invalid_request_error", message))).into_response(),
+    };
 
     // 检查是否为 WebSearch 请求
     if direct_search {
@@ -1390,7 +1408,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             state.custom_headers.clone(),
             ws_fallback,
             super::websearch_loop::SearchOptions {
-                policy, structured_schema, messages: source == MessageSource::Messages,
+                policy, choice, structured_schema, messages: source == MessageSource::Messages,
             },
         )
         .await;
@@ -1398,7 +1416,9 @@ pub(super) async fn post_messages_with_native_reasoning(
 
     // 转换请求
     let convert_start = Instant::now();
-    let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode)
+    let conversion_result = match convert_with_choice(
+        &payload, state.tool_compatibility_mode, ConversionPurpose::Generate, &choice,
+    )
     {
         Ok(result) => result,
         Err(e) => {
@@ -1551,7 +1571,8 @@ pub(super) async fn post_messages_with_native_reasoning(
             cache_usage,
             tracer,
             key_ctx.group.clone(),
-            structured_schema.clone(),
+            choice,
+            structured_schema,
             state.custom_headers.clone(),
             refusal_fallback,
         )
@@ -1570,7 +1591,8 @@ pub(super) async fn post_messages_with_native_reasoning(
             cache_usage,
             tracer,
             key_ctx.group.clone(),
-            structured_schema.clone(),
+            choice,
+            structured_schema,
             state.custom_headers.clone(),
             refusal_fallback,
         )
@@ -1594,7 +1616,8 @@ async fn handle_stream_request(
     cache_usage: super::cache_metering::CacheUsage,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
-    structured_schema: Option<serde_json::Value>,
+    choice: ToolChoice,
+    structured_schema: Option<super::structured_output::Schema>,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<RefusalFallbackPlan>,
 ) -> Response {
@@ -1638,6 +1661,7 @@ async fn handle_stream_request(
         tool_name_map,
         known_tool_names,
     );
+    ctx.choice = choice;
     ctx.omit_thinking_text = thinking_enabled == ThinkingOutput::Omitted;
     ctx.set_stream_native_reasoning(stream_native_reasoning);
     ctx.set_invoke_tool_schemas(invoke_tool_schemas);
@@ -1828,7 +1852,7 @@ fn create_sse_stream(
                                     let refusal_text = ctx.refusal_detail().unwrap_or_else(|| {
                                         crate::kiro::model::events::CONTENT_FILTERED_STOP_REASON.to_string()
                                     });
-                                    match plan.prepare() {
+                                    match plan.prepare(&ctx.choice) {
                                         Ok(prepared) => {
                                             tracing::warn!(
                                                 original_model = %plan.original_model,
@@ -1921,7 +1945,11 @@ fn create_sse_stream(
                             let final_events = settlement.finish_structured(final_events);
                             settlement.tracer.mark_first_content(&final_events);
                             settlement.update(&ctx, sent_bytes);
-                            if let Some(message) = ctx.tool_stream_refusal_message() {
+                            if final_events.iter().any(|e| e.event == "error" && e.data["error"]["message"] == super::structured_rewrite::MISMATCH) {
+                                settlement.finish("error", "error", Some(outcome::BAD_REQUEST), Some(super::structured_rewrite::MISMATCH), None);
+                            } else if ctx.choice_failed {
+                                settlement.finish("error", "error", Some(outcome::BAD_REQUEST), Some(super::tool_choice::VIOLATION), None);
+                            } else if let Some(message) = ctx.tool_stream_refusal_message() {
                                 settlement.finish(
                                     "error", "interrupted", Some("upstream_refusal"), Some(message), None,
                                 );
@@ -2172,7 +2200,8 @@ async fn handle_non_stream_request(
     cache_usage: super::cache_metering::CacheUsage,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
-    structured_schema: Option<serde_json::Value>,
+    choice: ToolChoice,
+    structured_schema: Option<super::structured_output::Schema>,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<RefusalFallbackPlan>,
 ) -> Response {
@@ -2188,15 +2217,13 @@ async fn handle_non_stream_request(
         cache_usage,
         tracer.clone(),
         group.clone(),
+        choice,
+        structured_schema.as_ref(),
         refusal_fallback,
     )
     .await
     {
-        Ok((mut response_body, credential_id, reclaim_name_map, effective_invoke_schemas, effective_model)) => {
-            reclaim_trailing_invoke_text(&mut response_body, &effective_invoke_schemas, &reclaim_name_map);
-            if let Some(schema) = &structured_schema {
-                rewrite_message_json(&mut response_body, schema, &effective_model);
-            }
+        Ok((response_body, credential_id)) => {
             ((StatusCode::OK, Json(response_body)).into_response(), Some(credential_id))
         }
         Err(NonStreamExecutionError::Provider(error)) => (map_provider_error(error), None),
@@ -2395,10 +2422,11 @@ pub(crate) async fn execute_non_stream_request(
         cache_usage,
         tracer,
         group,
+        ToolChoice::default(),
+        None,
         None,
     )
     .await
-    .map(|(body, cred_id, _, _, _)| (body, cred_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2414,17 +2442,10 @@ async fn execute_non_stream_request_inner(
     cache_usage: super::cache_metering::CacheUsage,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
+    choice: ToolChoice,
+    schema: Option<&super::structured_output::Schema>,
     mut refusal_fallback: Option<RefusalFallbackPlan>,
-) -> Result<
-    (
-        serde_json::Value,
-        u64,
-        std::collections::HashMap<String, String>,
-        super::stream::InvokeToolSchemas,
-        String,
-    ),
-    NonStreamExecutionError,
-> {
+) -> Result<(serde_json::Value, u64), NonStreamExecutionError> {
     let mut current_body = initial_request_body.to_string();
     let mut current_model = initial_model.to_string();
     let mut current_tool_name_map = initial_tool_name_map;
@@ -2539,7 +2560,9 @@ async fn execute_non_stream_request_inner(
                                 has_tool_use = true;
                                 match tool_accumulator.push(&tool_use, tool_name_map) {
                                     Ok(Some(completed)) => {
-                                        output.tool(completed.to_anthropic_block());
+                                        if let Err(e) = output.tool(completed.to_anthropic_block()) {
+                                            tool_json_error = Some(e);
+                                        }
                                     }
                                     Ok(None) => {}
                                     Err(e) => {
@@ -2654,7 +2677,7 @@ async fn execute_non_stream_request_inner(
                         .unwrap_or_else(|| {
                             crate::kiro::model::events::CONTENT_FILTERED_STOP_REASON.to_string()
                         });
-                    match plan.prepare() {
+                    match plan.prepare(&choice) {
                         Ok(prepared) => {
                             tracing::warn!(
                                 original_model = %plan.original_model,
@@ -2694,7 +2717,10 @@ async fn execute_non_stream_request_inner(
             match tool_accumulator.finish(tool_name_map) {
                 Ok(recovered) => {
                     for completed in recovered {
-                        output.tool(completed.to_anthropic_block());
+                        if let Err(e) = output.tool(completed.to_anthropic_block()) {
+                            tool_json_error = Some(e);
+                            break;
+                        }
                     }
                 }
                 Err(e) => {
@@ -2823,6 +2849,20 @@ async fn execute_non_stream_request_inner(
             }
         }
 
+        reclaim_trailing_invoke_text(&mut response_body, &current_invoke_tool_schemas, tool_name_map);
+        let called = choice.filter_blocks(response_body["content"].as_array_mut().unwrap());
+        if called && stop_reason == "end_turn" {
+            stop_reason = "tool_use".to_string();
+        }
+        let problem = if choice.missing(called, &stop_reason) || (!called && stop_reason == "tool_use") {
+            Some(super::tool_choice::VIOLATION)
+        } else if stop_reason == "end_turn" && schema.is_some_and(|schema| {
+            super::structured_rewrite::invalid_final_json(response_body["content"].as_array_mut().unwrap(), schema, model)
+        }) {
+            Some(super::structured_rewrite::MISMATCH)
+        } else { None };
+        let violation = problem.is_some();
+        let status = if violation { "error" } else { "success" };
         hook.record(
             credential_id,
             final_input_tokens,
@@ -2830,14 +2870,14 @@ async fn execute_non_stream_request_inner(
             cache_creation_tokens,
             cache_read_tokens,
             credits,
-            "success",
+            status,
         );
         tracer.set_returned_thinking(returned_thinking_mode, returned_thinking_chars);
         tracer.set_stop_reason(&stop_reason);
         tracer.finalize(
-            "success",
-            None,
-            None,
+            status,
+            violation.then_some(outcome::BAD_REQUEST),
+            problem,
             None,
             TraceUsage {
                 input_tokens: final_input_tokens.max(0) as u64,
@@ -2852,13 +2892,11 @@ async fn execute_non_stream_request_inner(
                 source: UsageSource::resolve(provider_token_usage.is_some(), &cache_usage),
             },
         );
-        return Ok((
-            response_body,
-            credential_id,
-            current_tool_name_map,
-            current_invoke_tool_schemas,
-            current_model,
-        ));
+        if let Some(message) = problem {
+            return Err(NonStreamExecutionError::Response((StatusCode::BAD_GATEWAY,
+                Json(ErrorResponse::new("api_error", message))).into_response()));
+        }
+        return Ok((response_body, credential_id));
     }
 }
 
@@ -2982,6 +3020,9 @@ pub async fn count_tokens(
         "Received POST /v1/messages/count_tokens request"
     );
 
+    if let Err(message) = super::pdf::prepare(&mut payload.messages).await {
+        return (StatusCode::BAD_REQUEST, Json(ErrorResponse::new("invalid_request_error", message))).into_response();
+    }
     if let Err(response) = prepare_search_policy(&state, &key_ctx, payload.tools.as_deref(), &mut payload.messages) {
         return response;
     }
@@ -3054,6 +3095,11 @@ async fn post_messages_cc_inner(
     let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
 
     // 检查是否有可用凭据（无可用账号直接返回 401，避免创建 tracer 和写入日志）
+    let choice = match ToolChoice::prepare(&mut payload) {
+        Ok(choice) => choice,
+        Err(message) => return (StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::new("invalid_request_error", message))).into_response(),
+    };
     let pure_search = websearch::has_web_search_tool(&payload);
     let direct_search = pure_search && !model_search && legacy_schema.is_none()
         && payload.output_config.as_ref().and_then(|c| c.json_schema()).is_none();
@@ -3075,11 +3121,19 @@ async fn post_messages_cc_inner(
         return resp;
     }
 
+    if !direct_search && let Err(message) = super::pdf::prepare(&mut payload.messages).await {
+        return (StatusCode::BAD_REQUEST, Json(ErrorResponse::new("invalid_request_error", message))).into_response();
+    }
     let policy = match prepare_search_policy(&state, &key_ctx, payload.tools.as_deref(), &mut payload.messages) {
         Ok(policy) => policy,
         Err(response) => return response,
     };
-    let structured_schema = inject_system_instruction(&mut payload, legacy_schema);
+    let structured_schema = match inject_system_instruction(&mut payload, legacy_schema)
+        .map(super::structured_output::Schema::compile).transpose() {
+        Ok(schema) => schema,
+        Err(message) => return (StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::new("invalid_request_error", message))).into_response(),
+    };
 
     // 检查是否为 WebSearch 请求
     if direct_search {
@@ -3161,7 +3215,7 @@ async fn post_messages_cc_inner(
             state.custom_headers.clone(),
             ws_fallback,
             super::websearch_loop::SearchOptions {
-                policy, structured_schema, messages: true,
+                policy, choice, structured_schema, messages: true,
             },
         )
         .await;
@@ -3169,7 +3223,9 @@ async fn post_messages_cc_inner(
 
     // 转换请求
     let convert_start = Instant::now();
-    let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode)
+    let conversion_result = match convert_with_choice(
+        &payload, state.tool_compatibility_mode, ConversionPurpose::Generate, &choice,
+    )
     {
         Ok(result) => result,
         Err(e) => {
@@ -3320,7 +3376,8 @@ async fn post_messages_cc_inner(
             cache_usage,
             tracer,
             key_ctx.group.clone(),
-            structured_schema.clone(),
+            choice,
+            structured_schema,
             state.custom_headers.clone(),
             refusal_fallback,
         )
@@ -3340,7 +3397,8 @@ async fn post_messages_cc_inner(
             cache_usage,
             tracer,
             key_ctx.group.clone(),
-            structured_schema.clone(),
+            choice,
+            structured_schema,
             state.custom_headers.clone(),
             refusal_fallback,
         )
@@ -3364,7 +3422,8 @@ async fn handle_cc_stream_request(
     cache_usage: super::cache_metering::CacheUsage,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
-    structured_schema: Option<serde_json::Value>,
+    choice: ToolChoice,
+    structured_schema: Option<super::structured_output::Schema>,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     refusal_fallback: Option<RefusalFallbackPlan>,
 ) -> Response {
@@ -3382,6 +3441,7 @@ async fn handle_cc_stream_request(
         cache_usage,
         tracer,
         group,
+        choice,
         structured_schema,
         custom_headers,
         refusal_fallback,
@@ -4244,7 +4304,7 @@ mod tests {
             })).unwrap(),
             tool_compatibility_mode: crate::model::config::ToolCompatibilityMode::Raw,
         };
-        let body: serde_json::Value = serde_json::from_str(&plan.prepare().unwrap().request_body).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&plan.prepare(&ToolChoice::default()).unwrap().request_body).unwrap();
         let state = &body["conversationState"];
         assert_eq!(state["currentMessage"]["userInputMessage"]["modelId"], "claude-sonnet-4.6");
         let context = state["history"][0]["userInputMessage"]["content"].as_str().unwrap();

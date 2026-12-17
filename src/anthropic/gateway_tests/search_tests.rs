@@ -100,6 +100,32 @@ async fn search_structured_output_preserves_signed_rounds_and_limits_sources() {
 }
 
 #[tokio::test]
+async fn explicit_search_choice_is_satisfied_once_and_keeps_both_signatures() {
+    for stream in [true, false] {
+        let mut f = fixture(Mode::SearchSigned).await;
+        f.state.extract_thinking = true;
+        let mut payload = search(true, stream);
+        payload["tool_choice"] = json!({
+            "type":"tool", "name":"web_search", "disable_parallel_tool_use":true
+        });
+        let body = body_string(send(&f, true, true, payload).await).await;
+        assert!(body.contains("a-tail") && body.contains("b-tail") && body.contains("Answer:"), "{body}");
+        let wires = f.bodies.lock();
+        assert_eq!(wires.len(), 3);
+        for idx in [0, 2] {
+            let msg = &wires[idx]["conversationState"]["currentMessage"]["userInputMessage"];
+            let tools = msg["userInputMessageContext"]["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["toolSpecification"]["name"], "web_search");
+            let text = msg["content"].as_str().unwrap();
+            assert_eq!(text.contains("Use a declared tool"), idx == 0);
+            assert!(text.contains("at most one tool"));
+        }
+        assert!(wires[2]["conversationState"]["history"].to_string().contains("a-tail"));
+    }
+}
+
+#[tokio::test]
 async fn search_shortcut_and_opt_in_model_respect_hidden_thinking() {
     for use_model in [false, true] {
         let f = fixture(Mode::SearchSigned).await;
@@ -122,6 +148,35 @@ async fn search_shortcut_and_opt_in_model_respect_hidden_thinking() {
         } else {
             assert_eq!(reply["content"][0]["type"], "server_tool_use");
             assert_eq!(reply["content"][1]["content"].as_array().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn search_first_content_ignores_metadata_and_includes_buffered_output() {
+    for cc in [true, false] {
+        for structured in [false, true] {
+            let mut f = fixture(Mode::MetadataFirst).await;
+            let store = Arc::new(TraceStore::open_in_memory().unwrap());
+            f.state = f.state.clone().with_trace_store(Some(store.clone()));
+            let mut payload = search(true, true);
+            if structured {
+                payload["output_config"] = goal_output_config();
+            }
+            let response = send(&f, cc, false, payload).await;
+            let body = body_string(response).await;
+            assert!(body.contains("early content"), "{body}");
+            let (rows, count) = store.query_paged(&TraceQuery {
+                limit: 2,
+                ..Default::default()
+            });
+            assert_eq!(count, 1);
+            let record = &rows[0];
+            let headers = record.stages.iter().find(|s| s.name == "headers").unwrap();
+            let first = record.first_token_ms.unwrap();
+            assert!(first >= headers.offset_ms + headers.duration_ms + 90,
+                "cc={cc} structured={structured} first={first}");
+            assert_eq!(record.stages.iter().filter(|s| s.name == "first_content").count(), 1);
         }
     }
 }

@@ -32,6 +32,7 @@ use serde_json::json;
 #[path = "chat_stream_gateway_tests.rs"]
 mod chat_stream_tests;
 mod search_tests;
+mod choice_tests;
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
@@ -60,6 +61,8 @@ enum Mode {
     InvalidFrame,
     Empty,
     Tools,
+    ReplayedTool(&'static str),
+    AccountLimit(Option<&'static str>, bool),
     GatedChatText,
     GatedChatReasoning,
     GatedToolArguments,
@@ -789,6 +792,24 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                     }));
                 return Response::new(Body::from_stream(chunks));
             }
+            if let Mode::AccountLimit(header, _) = mode {
+                let mut response = Response::builder().status(429);
+                if let Some(value) = header {
+                    response = response.header("retry-after", value);
+                }
+                return response.body(Body::from(r#"{"reason":"USER_REQUEST_RATE_EXCEEDED"}"#)).unwrap();
+            }
+            if let Mode::ReplayedTool(replay) = mode {
+                let mut bytes = Vec::new();
+                for (id, args) in [("a", r#"{"n":2.0,"ratio":1.0}"#), ("a", replay), ("b", replay)] {
+                    for (input, stop) in [("", false), (args, false), ("", true)] {
+                        bytes.extend(frame("toolUseEvent", json!({
+                            "name":"lookup", "toolUseId":id, "input":input, "stop":stop
+                        })));
+                    }
+                }
+                return Response::new(Body::from(bytes));
+            }
             if matches!(mode, Mode::Tools)
                 || (matches!(mode, Mode::CompactionRetry) && calls.load(Ordering::Relaxed) == 1)
             {
@@ -859,7 +880,14 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
         .unwrap();
     });
     let creds: KiroCredentials = serde_json::from_value(json!({"id": 1, "kiroApiKey": "fixture-only", "machineId": "0000000000000000000000000000000000000000000000000000000000000000"})).unwrap();
-    let manager = Arc::new(MultiTokenManager::new(config, vec![creds], None, None, false).unwrap());
+    let mut credentials = vec![creds];
+    if matches!(mode, Mode::AccountLimit(_, true)) {
+        let mut second = credentials[0].clone();
+        second.id = Some(2);
+        second.kiro_api_key = Some("fixture-second".into());
+        credentials.push(second);
+    }
+    let manager = Arc::new(MultiTokenManager::new(config, credentials, None, None, false).unwrap());
     let endpoints = HashMap::from([(
         "fixture".to_owned(),
         Arc::new(LocalEndpoint(url)) as Arc<dyn KiroEndpoint>,
@@ -1502,6 +1530,118 @@ async fn gateway_error_body_timeout_does_not_repeat_long_waits() {
             .expect("error response body deadline was ignored or retried");
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn gateway_openai_integer_tool_inputs_decode_strictly() {
+    #[derive(serde::Deserialize)]
+    struct Args { n: i64, ratio: serde_json::Value }
+    let upstream = r#"{"n":2.0,"ratio":1.0}"#;
+    assert!(serde_json::from_str::<Args>(upstream).is_err());
+    for (chat, streaming) in [(false, false), (false, true), (true, false)] {
+        let f = fixture(Mode::ReplayedTool(upstream)).await;
+        let function = json!({"type":"function", "name":"lookup", "parameters":{
+            "type":"object", "properties":{"n":{"type":"integer"},"ratio":{"type":"number"}}
+        }});
+        let mut payload = json!({"model":"gpt-5.6-sol", "stream":streaming, "input":"hello",
+            "messages":[{"role":"user","content":"hello"}]});
+        let state = axum::extract::State(f.state.clone());
+        let response = if chat {
+            payload["tools"] = json!([{"type":"function","function":function}]);
+            post_chat_completions(state, Extension(key()), HeaderMap::new(),
+                Json(serde_json::from_value(payload).unwrap())).await
+        } else {
+            payload["tools"] = json!([function]);
+            post_responses(state, Extension(key()), HeaderMap::new(),
+                Json(serde_json::from_value(payload).unwrap())).await
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        let args = if streaming {
+            let events = parse_sse(&body);
+            let done = events.iter().find(|(name,_)| name == "response.function_call_arguments.done").unwrap();
+            let final_args = &events.last().unwrap().1["response"]["output"][0]["arguments"];
+            assert_eq!(done.1["arguments"], *final_args);
+            final_args.clone()
+        } else {
+            let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if chat {
+                result["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].clone()
+            } else {
+                result["output"][0]["arguments"].clone()
+            }
+        };
+        let parsed: Args = serde_json::from_str(args.as_str().unwrap()).unwrap();
+        assert_eq!(parsed.n, 2);
+        assert!(parsed.ratio.is_f64());
+    }
+}
+
+#[tokio::test]
+async fn gateway_replayed_tools_preserve_parallel_calls_but_reject_conflicting_ids() {
+    for endpoint in ["messages", "cc", "chat", "responses"] {
+        let f = fixture(Mode::ReplayedTool(r#"{"ratio":1.0,"n":2.0}"#)).await;
+        let response = request(f.state.clone(), endpoint, false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let (calls, id) = match endpoint {
+            "chat" => (&body["choices"][0]["message"]["tool_calls"], "id"),
+            "responses" => (&body["output"], "call_id"),
+            _ => (&body["content"], "id"),
+        };
+        let ids: Vec<_> = calls.as_array().unwrap().iter().map(|t| t[id].as_str().unwrap()).collect();
+        assert_eq!(ids, ["a", "b"], "{endpoint}");
+        let conflict = fixture(Mode::ReplayedTool(r#"{"n":3}"#)).await;
+        let response = request(conflict.state.clone(), endpoint, false).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{endpoint}");
+        assert!(body_string(response).await.contains("upstream_tool_json_error"));
+    }
+}
+
+#[tokio::test]
+async fn gateway_account_retry_after_stops_retries_and_protects_followup_requests() {
+    for (mcp, min_hits, two) in [(false, 2, false), (true, 2, false), (false, 1, true), (true, 1, true)] {
+        let config = serde_json::from_value(json!({
+            "accountThrottleMinHits": min_hits, "accountThrottleRetryDelayMs": 1,
+            "accountThrottleCooldownSecs": 5
+        })).unwrap();
+        let f = fixture_with_config(Mode::AccountLimit(Some("90"), two), config).await;
+        let provider = f.state.kiro_provider.as_ref().unwrap();
+        if mcp {
+            let error = provider.call_mcp("{}", None).await.err().unwrap();
+            let limit = error.downcast_ref::<crate::kiro::error::UpstreamRateLimitError>().unwrap();
+            assert_eq!(limit.retry_after(), Some("90"));
+        } else {
+            let response = request(f.state.clone(), "cc", true).await;
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers()["retry-after"], "90");
+        }
+        assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+        if !two {
+            let manager = provider.token_manager();
+            manager.report_success_for_request(1, None);
+            let response = request(f.state.clone(), "messages", false).await;
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+            manager.clear_throttle(1).unwrap();
+            assert_eq!(manager.available_count(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn gateway_account_limit_without_valid_header_keeps_hit_threshold() {
+    for header in [None, Some("invalid")] {
+        let config = serde_json::from_value(json!({
+            "accountThrottleMinHits": 2, "accountThrottleRetryDelayMs": 1,
+            "accountThrottleCooldownSecs": 30
+        })).unwrap();
+        let f = fixture_with_config(Mode::AccountLimit(header, false), config).await;
+        let response = request(f.state.clone(), "messages", false).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "30");
+        assert_eq!(f.calls.load(Ordering::Relaxed), 2);
+    }
 }
 
 #[tokio::test]

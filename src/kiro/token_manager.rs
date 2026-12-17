@@ -1213,6 +1213,8 @@ struct CredentialEntry {
     /// `Some(t)` 且 `t > now()` 时视为不可用；`t <= now()` 时自动恢复。
     /// 不持久化，进程重启后清空。
     throttled_until: Option<Instant>,
+    /// 并发请求晚到的成功响应不能提前解除上游明确要求的等待期。
+    retry_after_until: Option<Instant>,
     /// 当前滑动窗口内累计的账号级 429 次数（未达 min_hits 时不冷却）。
     /// 成功、窗口过期或实际冷却后清零；不持久化。
     account_throttle_hits: u32,
@@ -1258,6 +1260,7 @@ impl CredentialEntry {
         self.disabled_reason = None;
         self.quota_exceeded_at = None;
         self.throttled_until = None;
+        self.retry_after_until = None;
         self.account_throttle_hits = 0;
         self.account_throttle_window_start = None;
         self.rpm_window.clear();
@@ -1877,6 +1880,7 @@ impl MultiTokenManager {
                     success_count: 0,
                     last_used_at: None,
                     throttled_until: None,
+                    retry_after_until: None,
                     account_throttle_hits: 0,
                     account_throttle_window_start: None,
                     rpm_window: VecDeque::new(),
@@ -2433,14 +2437,26 @@ impl MultiTokenManager {
         group: Option<&str>,
         now: Instant,
     ) -> bool {
-        !entry.disabled
-            && !entry
-                .throttled_until
-                .map(|until| until > now)
-                .unwrap_or(false)
-            && !self.rpm_exceeded(entry, now)
-            && group_matches(&entry.credentials.groups, group)
-            && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported
+        self.available_model_support(entry, model, group, now).is_some()
+    }
+
+    /// 过滤和均衡调度的平局排序共用本次查询，避免在 entries 锁内重复扫描模型目录。
+    fn available_model_support(
+        &self,
+        entry: &CredentialEntry,
+        model: Option<&str>,
+        group: Option<&str>,
+        now: Instant,
+    ) -> Option<CachedModelSupport> {
+        if entry.disabled
+            || entry.throttled_until.is_some_and(|until| until > now)
+            || self.rpm_exceeded(entry, now)
+            || !group_matches(&entry.credentials.groups, group)
+        {
+            return None;
+        }
+        let support = self.cached_model_support(entry.id, model);
+        (support != CachedModelSupport::Unsupported).then_some(support)
     }
 
     /// 可用且还有空闲并发名额，供会占用名额的选号（真实业务请求）使用。
@@ -2759,15 +2775,13 @@ impl MultiTokenManager {
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, e)| {
-                        if !self.entry_available_for_request(e, model, group, now) {
-                            return None;
-                        }
+                        let support = self.available_model_support(e, model, group, now)?;
                         let active = e.in_flight.load(Ordering::Relaxed);
                         let limit = self.effective_max_concurrency(&e.credentials);
                         if claim_in_flight && limit.is_some_and(|max| active >= max) {
                             return None;
                         }
-                        Some((idx, self.cached_model_support(e.id, model), active, limit))
+                        Some((idx, support, active, limit))
                     })
                     .collect();
 
@@ -3631,8 +3645,8 @@ impl MultiTokenManager {
                 entry.refresh_failure_count = 0;
                 entry.success_count += 1;
                 entry.last_used_at = Some(Utc::now().to_rfc3339());
-                // 成功 = 风控已解除，提前结束冷却
-                entry.throttled_until = None;
+                // 成功可结束本地推断的冷却，但不能取消另一个请求收到的 Retry-After。
+                entry.throttled_until = entry.retry_after_until.filter(|t| *t > Instant::now());
                 entry.account_throttle_hits = 0;
                 entry.account_throttle_window_start = None;
                 tracing::debug!(
@@ -4441,6 +4455,7 @@ impl MultiTokenManager {
                     entry.refresh_failure_count = 0;
                     entry.disabled_reason = None;
                     entry.throttled_until = None;
+                    entry.retry_after_until = None;
                 } else {
                     entry.disabled_reason = Some(DisabledReason::Manual);
                 }
@@ -4491,6 +4506,24 @@ impl MultiTokenManager {
             (hits, true)
         } else {
             (hits, false)
+        }
+    }
+
+    /// 未达本地阈值时仅遵守上游等待时间，不提前触发完整的本地冷却。
+    pub(super) fn respect_account_retry_after(&self, id: u64, delay: StdDuration, should_cool: bool) {
+        let now = Instant::now();
+        let mut entries = self.entries.lock();
+        let Some(entry) = entries.iter_mut().find(|e| e.id == id) else { return };
+        if let Some(until) = now.checked_add(delay) {
+            entry.retry_after_until = entry.retry_after_until.max(Some(until));
+            entry.throttled_until = entry.throttled_until.max(entry.retry_after_until);
+        }
+        if should_cool {
+            let local = StdDuration::from_secs(self.get_account_throttle_cooldown_secs().max(1));
+            entry.throttled_until = entry.throttled_until.max(now.checked_add(local));
+            entry.total_failure_count += 1;
+            entry.account_throttle_hits = 0;
+            entry.account_throttle_window_start = None;
         }
     }
 
@@ -4549,6 +4582,7 @@ impl MultiTokenManager {
             .find(|e| e.id == id)
             .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
         entry.throttled_until = None;
+        entry.retry_after_until = None;
         entry.account_throttle_hits = 0;
         entry.account_throttle_window_start = None;
         tracing::info!("凭据 #{} 限流冷却已被手动解除", id);
@@ -4602,6 +4636,7 @@ impl MultiTokenManager {
             entry.failure_count = 0;
             entry.refresh_failure_count = 0;
             entry.throttled_until = None;
+            entry.retry_after_until = None;
             entry.clear_self_heal_streak();
             true
         };
@@ -5396,6 +5431,7 @@ impl MultiTokenManager {
                 success_count: 0,
                 last_used_at: None,
                 throttled_until: None,
+                retry_after_until: None,
                 account_throttle_hits: 0,
                 account_throttle_window_start: None,
                 rpm_window: VecDeque::new(),

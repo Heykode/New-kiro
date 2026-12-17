@@ -30,14 +30,103 @@ pub fn system_instruction(schema: &Value) -> String {
     )
 }
 
-/// Minimal JSON Schema validation. Supports `type` (string or array), `required`,
-/// `properties` (recursive), `additionalProperties`, `enum`, `const`, `items`
-/// (single schema), `anyOf` / `oneOf` / `allOf`. Unknown keywords are ignored.
-/// Exceeding the recursion depth guard counts as non-conforming.
+// 只沿着仍在校验同一份值的分支展开引用。properties、items 等会下钻至子值，
+// 允许它们递归定义树结构。不能仅靠预检拦截循环，因为 anyOf 可能提前返回。
+fn check_reference_chain(
+    root: &Value,
+    node: &Value,
+    depth: usize,
+    remaining: &mut usize,
+) -> Result<(), &'static str> {
+    if depth > MAX_DEPTH || *remaining == 0 {
+        return Err("JSON schema references are cyclic or too complex");
+    }
+    *remaining -= 1;
+    let Some(obj) = node.as_object() else {
+        return Ok(());
+    };
+    for key in ["$ref", "$dynamicRef", "$recursiveRef"] {
+        if let Some(reference) = obj.get(key).and_then(Value::as_str) {
+            let target = reference
+                .strip_prefix('#')
+                .and_then(|p| root.pointer(p))
+                .ok_or("Only local JSON schema pointer references are supported")?;
+            check_reference_chain(root, target, depth + 1, remaining)?;
+        }
+    }
+    for key in ["not", "if", "then", "else"] {
+        if let Some(child) = obj.get(key) {
+            check_reference_chain(root, child, depth + 1, remaining)?;
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(children) = obj.get(key).and_then(Value::as_array) {
+            for child in children {
+                check_reference_chain(root, child, depth + 1, remaining)?;
+            }
+        }
+    }
+    for key in ["dependentSchemas", "dependencies"] {
+        if let Some(children) = obj.get(key).and_then(Value::as_object) {
+            for child in children.values() {
+                check_reference_chain(root, child, depth + 1, remaining)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 参考 Lyozc 39dcdd07。禁用 HTTP 和文件解析，所有候选共享编译结果和原有的校验预算。
+pub(super) struct Schema {
+    raw: Value,
+    validator: jsonschema::Validator,
+}
+
+impl Schema {
+    pub fn compile(raw: Value) -> Result<Self, &'static str> {
+        if raw.to_string().len() > 64 * 1024 {
+            return Err("JSON schema exceeds 64 KiB");
+        }
+        let mut stack = vec![(&raw, 0)];
+        let mut reference_steps = MAX_VALIDATION_STEPS;
+        while let Some((value, depth)) = stack.pop() {
+            if depth > MAX_DEPTH {
+                return Err("JSON schema is nested too deeply");
+            }
+            match value {
+                Value::Object(obj) => {
+                    if ["$ref", "$dynamicRef", "$recursiveRef"]
+                        .iter()
+                        .any(|key| obj.get(*key).is_some_and(Value::is_string))
+                    {
+                        check_reference_chain(&raw, value, 0, &mut reference_steps)?;
+                    }
+                    stack.extend(obj.values().map(|v| (v, depth + 1)));
+                }
+                Value::Array(list) => stack.extend(list.iter().map(|v| (v, depth + 1))),
+                _ => {}
+            }
+        }
+        let validator = jsonschema::options()
+            .with_pattern_options(
+                jsonschema::PatternOptions::fancy_regex().backtrack_limit(100_000),
+            )
+            .build(&raw)
+            .map_err(|_| "Invalid or unsupported JSON schema")?;
+        Ok(Self { raw, validator })
+    }
+
+    fn accepts(&self, value: &Value, remaining: &mut usize) -> bool {
+        conforms_with_budget(&self.raw, value, remaining) && self.validator.is_valid(value)
+    }
+}
+
+/// 预检保留原有递归预算和大整数精度保护，复杂约束交给编译后的校验器。
 #[cfg(test)]
 fn conforms(schema: &Value, value: &Value) -> bool {
     let mut remaining = MAX_VALIDATION_STEPS;
     conforms_with_budget(schema, value, &mut remaining)
+        && Schema::compile(schema.clone()).is_ok_and(|s| s.validator.is_valid(value))
 }
 
 fn conforms_with_budget(schema: &Value, value: &Value, remaining: &mut usize) -> bool {
@@ -140,10 +229,17 @@ fn conforms_at(
         }
     }
 
-    // tuple 形式的 items（数组）忽略
+    // prefixItems 占用的前缀不受 items 约束，元组校验交给编译后的 schema。
     if let Value::Array(arr) = value
         && let Some(items @ (Value::Object(_) | Value::Bool(_))) = obj.get("items")
-        && !arr.iter().all(|v| sub(items, v))
+        && !arr
+            .iter()
+            .skip(
+                obj.get("prefixItems")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len),
+            )
+            .all(|v| sub(items, v))
     {
         return false;
     }
@@ -159,7 +255,7 @@ fn conforms_at(
         return false;
     }
     if let Some(Value::Array(list)) = obj.get("oneOf")
-        && list.iter().filter(|s| sub(s, value)).count() != 1
+        && !list.iter().any(|s| sub(s, value))
     {
         return false;
     }
@@ -232,12 +328,12 @@ fn json_eq(a: &Value, b: &Value) -> bool {
 /// so sub-objects nested inside an outer value are never picked. Scalar roots are
 /// only accepted when the whole trimmed text (optionally wrapped in a code fence)
 /// is that JSON value.
-pub fn extract_conforming_json(text: &str, schema: &Value) -> Option<String> {
+pub(super) fn extract_conforming_json(text: &str, schema: &Schema) -> Option<String> {
     let mut remaining = MAX_VALIDATION_STEPS;
     // 整段文本（或围栏内容）本身就是一个合法值，覆盖标量根
     let whole = strip_fence(text.trim());
     if let Ok(v) = serde_json::from_str::<Value>(whole)
-        && conforms_with_budget(schema, &v, &mut remaining)
+        && schema.accepts(&v, &mut remaining)
     {
         return serde_json::to_string(&v).ok();
     }
@@ -255,7 +351,7 @@ pub fn extract_conforming_json(text: &str, schema: &Value) -> Option<String> {
         let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
         match stream.next() {
             Some(Ok(v)) => {
-                if conforms_with_budget(schema, &v, &mut remaining) {
+                if schema.accepts(&v, &mut remaining) {
                     last = Some(v);
                 }
                 pos = start + stream.byte_offset().max(1);
@@ -273,7 +369,7 @@ pub fn extract_conforming_json(text: &str, schema: &Value) -> Option<String> {
 }
 
 /// 去掉最外层 ``` / ```json 围栏（若存在）
-fn strip_fence(s: &str) -> &str {
+pub(super) fn strip_fence(s: &str) -> &str {
     let Some(rest) = s.strip_prefix("```") else {
         return s;
     };
@@ -293,7 +389,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn range_and_pattern_validation_exclude_invalid_later_candidates() {
+        let schema = json!({"type":"object","required":["n"],"properties":{"n":{"type":"integer","minimum":1,"maximum":10}}});
+        assert_eq!(
+            extract_conforming_json(r#"result {"n":7} then {"n":99}"#, &schema).as_deref(),
+            Some(r#"{"n":7}"#)
+        );
+        for input in [r#"{"n":0}"#, r#"{"n":99}"#] {
+            assert!(extract_conforming_json(input, &schema).is_none());
+        }
+        let code = json!({"oneOf":[{"pattern":"^[A-Z]+$"},{"pattern":"^[0-9]+$"}]});
+        assert!(conforms(&code, &json!("ABC")));
+        assert!(!conforms(&code, &json!("ABC1")));
+        assert!(!conforms(&json!({"minItems":2}), &json!([1])));
+        let tuple = json!({"prefixItems":[{"type":"integer"}],"items":false});
+        assert!(conforms(&tuple, &json!([1])));
+        assert!(!conforms(&tuple, &json!([1, 2])));
+    }
+
+    fn extract_conforming_json(text: &str, schema: &Value) -> Option<String> {
+        super::extract_conforming_json(text, &Schema::compile(schema.clone()).ok()?)
+    }
+
+    #[test]
     fn validation_budget_bounds_recursive_and_branching_references() {
+        assert!(Schema::compile(json!({"anyOf":[true,{"not":{"$ref":"#"}}]})).is_err());
+        let tree = json!({"type":"object","properties":{"child":{"$ref":"#"}}});
+        assert!(conforms(&tree, &json!({"child":{"child":{}}})));
         for keyword in ["anyOf", "oneOf"] {
             let schema = json!({keyword: [{"$ref": "#"}, {"$ref": "#"}]});
             let mut remaining = 500;
@@ -482,9 +604,9 @@ mod tests {
         assert!(conforms(&s, &json!([])));
         assert!(conforms(&s, &json!([1, 2.5])));
         assert!(!conforms(&s, &json!([1, "x"])));
-        // tuple 形式忽略
-        let s = json!({"items": [{"type": "string"}]});
-        assert!(conforms(&s, &json!([1, 2])));
+        // 当前草案的 tuple 使用 prefixItems
+        let s = json!({"prefixItems": [{"type": "string"}]});
+        assert!(!conforms(&s, &json!([1, 2])));
         // 非数组忽略
         let s = json!({"items": {"type": "string"}});
         assert!(conforms(&s, &json!({"a": 1})));
@@ -513,8 +635,8 @@ mod tests {
         assert!(conforms(&json!(true), &json!({"x": 1})));
         assert!(!conforms(&json!(false), &json!(null)));
         assert!(conforms(&json!({}), &json!([1, 2])));
-        assert!(conforms(&json!("weird"), &json!(1)));
-        assert!(conforms(&json!(null), &json!(1)));
+        assert!(!conforms(&json!("weird"), &json!(1)));
+        assert!(!conforms(&json!(null), &json!(1)));
         // 属性 schema 为 false：出现即失败
         let s = json!({"properties": {"a": false}});
         assert!(conforms(&s, &json!({})));
@@ -523,7 +645,7 @@ mod tests {
 
     #[test]
     fn unknown_keywords_ignored() {
-        let s = json!({"type": "string", "minLength": 100, "format": "email", "x-foo": 1});
+        let s = json!({"type": "string", "x-foo": 1});
         assert!(conforms(&s, &json!("a")));
     }
 
@@ -544,9 +666,9 @@ mod tests {
         assert!(!conforms(&schema, &json!({"inner": 1})));
         assert!(!conforms(&schema, &json!({})));
         assert!(!conforms(&schema, &json!([1])));
-        // 无法解析的引用被忽略
-        assert!(conforms(&json!({"$ref": "#/$defs/missing"}), &json!(1)));
-        assert!(conforms(
+        // 无法解析的引用不能通过校验
+        assert!(!conforms(&json!({"$ref": "#/$defs/missing"}), &json!(1)));
+        assert!(!conforms(
             &json!({"$ref": "https://example.com/s.json"}),
             &json!(1)
         ));
