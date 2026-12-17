@@ -13,6 +13,10 @@ use uuid::Uuid;
 #[path = "service_credential_dedup_tests.rs"]
 mod credential_dedup_tests;
 
+#[cfg(test)]
+#[path = "service_balance_tests.rs"]
+mod balance_tests;
+
 use crate::admin::types::GlobalProxyResponse;
 use crate::http_client::ProxyConfig;
 use crate::kiro::auth::idc::{self, BUILDER_ID_START_URL};
@@ -72,6 +76,10 @@ use super::types::{
 
 /// 余额缓存过期时间（秒），5 分钟
 const BALANCE_CACHE_TTL_SECS: i64 = 300;
+
+fn balance_timestamp() -> f64 {
+    Utc::now().timestamp_micros() as f64 / 1_000_000.0
+}
 
 /// 将原始 metadata 与 schema 合并为客户端可直接消费的字段列表。
 ///
@@ -175,6 +183,38 @@ struct CachedBalance {
     retired_quota_exceeded_episode: Option<String>,
 }
 
+type BalanceFlight = tokio::sync::OnceCell<Result<CachedBalance, AdminServiceError>>;
+
+#[derive(Default)]
+struct BalanceCache {
+    entries: HashMap<u64, CachedBalance>,
+    // 在途请求的身份同时充当版本号。失效时移除引用，旧请求即使晚到也无法写回。
+    flights: HashMap<u64, std::sync::Weak<BalanceFlight>>,
+}
+
+impl BalanceCache {
+    fn begin(&mut self, id: u64) -> Arc<BalanceFlight> {
+        let slot = self.flights.entry(id).or_default();
+        if let Some(flight) = slot.upgrade() {
+            return flight;
+        }
+        let flight = Arc::new(BalanceFlight::new());
+        *slot = Arc::downgrade(&flight);
+        flight
+    }
+
+    fn is_current(&self, id: u64, flight: &Arc<BalanceFlight>) -> bool {
+        self.flights
+            .get(&id)
+            .is_some_and(|slot| slot.as_ptr() == Arc::as_ptr(flight))
+    }
+
+    fn invalidate(&mut self, id: u64) -> bool {
+        self.flights.remove(&id);
+        self.entries.remove(&id).is_some()
+    }
+}
+
 fn available_models_response(
     id: u64,
     selection_mode: ModelSelectionMode,
@@ -253,6 +293,7 @@ fn import_error_category(error: &AdminServiceError) -> &'static str {
         AdminServiceError::InvalidCredential(_) => "凭据或配置无效",
         AdminServiceError::UpstreamError(_) => "上游请求失败",
         AdminServiceError::InvalidBalance { .. } => "余额数据无效",
+        AdminServiceError::BalanceInvalidated => "账号状态已变更",
         AdminServiceError::BuilderBalanceProfileRejected => "余额查询参数被拒绝",
         AdminServiceError::RateLimited { .. } => "请求受限",
         AdminServiceError::NotFound { .. } => "账号已移除",
@@ -340,7 +381,9 @@ impl RuntimeUpdateConfig {
 pub struct AdminService {
     token_manager: Arc<MultiTokenManager>,
     kiro_provider: Option<Arc<KiroProvider>>,
-    balance_cache: Mutex<HashMap<u64, CachedBalance>>,
+    balance_cache: Mutex<BalanceCache>,
+    #[cfg(test)]
+    test_balance_fetcher: Option<balance_tests::Fetcher>,
     cache_path: Option<PathBuf>,
     /// 已注册的端点名称集合（用于 add_credential 校验）
     known_endpoints: HashSet<String>,
@@ -709,7 +752,7 @@ impl AdminService {
     ) -> CredentialPoolMetricsResponse {
         let snapshot = self.token_manager.pool_activity_states();
         let balance_snapshot = self.balance_cache.lock();
-        let now_ts = Utc::now().timestamp() as f64;
+        let now_ts = balance_timestamp();
 
         let mut enabled_ids = HashSet::new();
         let mut available_ids = HashSet::new();
@@ -724,7 +767,7 @@ impl AdminService {
             }
             enabled_ids.insert(id);
 
-            let cached = balance_snapshot.get(&id);
+            let cached = balance_snapshot.entries.get(&id);
             let is_fresh = cached
                 .is_some_and(|c| (now_ts - c.cached_at) < BALANCE_CACHE_TTL_SECS as f64);
 
@@ -819,7 +862,12 @@ impl AdminService {
         let svc = Self {
             token_manager,
             kiro_provider: None,
-            balance_cache: Mutex::new(balance_cache),
+            balance_cache: Mutex::new(BalanceCache {
+                entries: balance_cache,
+                ..Default::default()
+            }),
+            #[cfg(test)]
+            test_balance_fetcher: None,
             cache_path,
             known_endpoints: known_endpoints.into_iter().collect(),
             proxy_pool: ProxyPoolManager::new(proxy_pool_path, token_manager_tls_backend),
@@ -1027,11 +1075,8 @@ impl AdminService {
         let metadata_schema = self.credential_metadata_schema.lock().clone();
 
         // 一次性快照余额缓存，避免 N 次加锁
-        let balance_snapshot: HashMap<u64, CachedBalance> = {
-            let cache = self.balance_cache.lock();
-            cache.clone()
-        };
-        let now_ts = Utc::now().timestamp() as f64;
+        let balance_snapshot = self.balance_cache.lock().entries.clone();
+        let now_ts = balance_timestamp();
 
         let total = snapshot.total;
         let available = snapshot.available;
@@ -1406,11 +1451,8 @@ impl AdminService {
         let snapshot = self.token_manager.snapshot();
         let current_id = snapshot.current_id;
 
-        let cache_snapshot: HashMap<u64, CachedBalance> = {
-            let cache = self.balance_cache.lock();
-            cache.clone()
-        };
-        let now_ts = Utc::now().timestamp() as f64;
+        let cache_snapshot = self.balance_cache.lock().entries.clone();
+        let now_ts = balance_timestamp();
 
         let mut disabled_ids: Vec<u64> = Vec::new();
         let mut skipped_ids: Vec<u64> = Vec::new();
@@ -1609,36 +1651,72 @@ impl AdminService {
 
     /// 获取凭据余额（带缓存）
     pub async fn get_balance(&self, id: u64) -> Result<BalanceResponse, AdminServiceError> {
-        self.get_balance_observation(id).await.map(|(data, _)| data)
+        self.get_balance_observation(id, false)
+            .await
+            .map(|(data, _)| data)
     }
 
     /// 余额和采集时刻必须来自同一次读取，避免并发刷新把旧结果标成新数据。
     pub(super) async fn get_balance_observation(
         &self,
         id: u64,
+        refresh: bool,
     ) -> Result<(BalanceResponse, f64), AdminServiceError> {
-        // 先查缓存
-        {
-            let cache = self.balance_cache.lock();
-            if let Some(cached) = cache.get(&id) {
-                let now = Utc::now().timestamp() as f64;
-                if (now - cached.cached_at) < BALANCE_CACHE_TTL_SECS as f64 {
-                    tracing::debug!("凭据 #{} 余额命中缓存", id);
-                    return Ok((cached.data.clone(), cached.cached_at));
-                }
+        let flight = {
+            let mut cache = self.balance_cache.lock();
+            if !refresh
+                && let Some(cached) = cache.entries.get(&id)
+                && balance_timestamp() - cached.cached_at < BALANCE_CACHE_TTL_SECS as f64
+            {
+                tracing::debug!("凭据 #{} 余额命中缓存", id);
+                return Ok((cached.data.clone(), cached.cached_at));
             }
-        }
+            cache.begin(id)
+        };
+        let snapshot = self.query_balance(id, &flight, true).await?;
+        Ok((snapshot.data.clone(), snapshot.cached_at))
+    }
 
-        // 缓存未命中或已过期，从上游获取
+    // 手动和定时刷新共享同一份采集结果；后台仍在一轮结束时统一落盘。
+    async fn query_balance<'a>(
+        &self,
+        id: u64,
+        flight: &'a Arc<BalanceFlight>,
+        persist: bool,
+    ) -> Result<&'a CachedBalance, AdminServiceError> {
+        let result = flight
+            .get_or_init(|| self.fetch_and_cache_balance(id, flight, persist))
+            .await;
+        let mut cache = self.balance_cache.lock();
+        if !cache.is_current(id, flight) {
+            return Err(AdminServiceError::BalanceInvalidated);
+        }
+        // 查询不存在的 ID 也会创建在途记录，失败后无需长期保留。
+        if result.is_err() && Arc::strong_count(flight) == 1 {
+            cache.flights.remove(&id);
+        }
+        drop(cache);
+        result.as_ref().map_err(Clone::clone)
+    }
+
+    async fn fetch_and_cache_balance(
+        &self,
+        id: u64,
+        flight: &Arc<BalanceFlight>,
+        persist: bool,
+    ) -> Result<CachedBalance, AdminServiceError> {
         let pre_episode = self.current_quota_exceeded_episode(id);
         let (balance, valid_until) = self.fetch_balance(id).await?;
         let post_episode = self.current_quota_exceeded_episode(id);
 
         // 更新缓存：若查询前后凭据始终处于同一 QuotaExceeded 周期且未跨过重置点，保留/标记禁用后确认快照
-        let now_ts = Utc::now().timestamp() as f64;
-        {
+        let now_ts = balance_timestamp();
+        let snapshot = {
             let mut cache = self.balance_cache.lock();
-            let previous = cache.get(&id);
+            if !cache.is_current(id, flight) {
+                return Err(AdminServiceError::BalanceInvalidated);
+            }
+            let previous = cache.entries.get(&id);
             let same_episode = pre_episode
                 .filter(|episode| post_episode.as_ref() == Some(episode));
             let confirmed_quota_exceeded_episode = same_episode.as_ref().and_then(|episode| {
@@ -1663,20 +1741,20 @@ impl AdminService {
                     })
                     .map(|_| episode)
             });
-            cache.insert(
-                id,
-                CachedBalance {
-                    cached_at: now_ts,
-                    data: balance.clone(),
-                    valid_until,
-                    confirmed_quota_exceeded_episode,
-                    retired_quota_exceeded_episode,
-                },
-            );
+            let snapshot = CachedBalance {
+                cached_at: now_ts,
+                data: balance,
+                valid_until,
+                confirmed_quota_exceeded_episode,
+                retired_quota_exceeded_episode,
+            };
+            cache.entries.insert(id, snapshot.clone());
+            snapshot
+        };
+        if persist {
+            self.save_balance_cache();
         }
-        self.save_balance_cache();
-
-        Ok((balance, now_ts))
+        Ok(snapshot)
     }
 
     fn current_quota_exceeded_episode(&self, id: u64) -> Option<String> {
@@ -1686,6 +1764,10 @@ impl AdminService {
 
     /// 从上游获取余额（无缓存）
     async fn fetch_balance(&self, id: u64) -> Result<(BalanceResponse, Option<f64>), AdminServiceError> {
+        #[cfg(test)]
+        if let Some(fetch) = &self.test_balance_fetcher {
+            return fetch(id).await;
+        }
         let usage = self
             .token_manager
             .get_usage_limits_for(id)
@@ -1863,14 +1945,15 @@ impl AdminService {
     pub async fn refresh_all_balances(&self) -> (usize, usize) {
         let mut alert_round = BalanceRound::default();
         let snapshot = self.token_manager.snapshot();
-        let now_ts = Utc::now().timestamp() as f64;
+        let now_ts = balance_timestamp();
         let quota_recovery_enabled = self.token_manager.quota_reset_recovery_enabled();
         let (cache_snapshot, fallback_reset_at) = {
             let cache = self.balance_cache.lock();
             let fallback = cache
+                .entries
                 .values()
                 .find_map(|cached| valid_reset_timestamp(cached.data.next_reset_at));
-            (cache.clone(), fallback)
+            (cache.entries.clone(), fallback)
         };
         let mut success = 0_usize;
         let mut failure = 0_usize;
@@ -1935,10 +2018,18 @@ impl AdminService {
                     }
                 }
 
-                match self.fetch_balance(entry.id).await {
-                    Ok((balance, valid_until)) => {
-                        let queried_i64 = Utc::now().timestamp();
-                        let queried_ts = queried_i64 as f64;
+                let flight = self.balance_cache.lock().begin(entry.id);
+                match self.query_balance(entry.id, &flight, false).await {
+                    Ok(snapshot) => {
+                        if self.current_quota_exceeded_episode(entry.id).as_deref()
+                            != Some(&episode)
+                        {
+                            continue;
+                        }
+                        let queried_ts = snapshot.cached_at;
+                        let queried_i64 = queried_ts as i64;
+                        let balance = &snapshot.data;
+                        let valid_until = snapshot.valid_until;
                         let untouched_new_cycle = relevant_reset_at.is_none()
                             && balance.current_usage == 0.0
                             && balance.remaining > 0.0;
@@ -1950,7 +2041,7 @@ impl AdminService {
                         // 此路径只恢复此前因额度耗尽而被禁用的账号。即使超额开关
                         // 仍为开启，也不能证明超额额度尚未耗尽；只有订阅额度在新
                         // 计费周期恢复为正数时才重新加入调度。
-                        if (quota_recovery_probe || untouched_new_cycle)
+                        let (confirmed, retired) = if (quota_recovery_probe || untouched_new_cycle)
                             && quota_recovery_enabled
                             && balance.remaining > 0.0
                         {
@@ -1981,80 +2072,55 @@ impl AdminService {
                                     false
                                 }
                             };
-                            {
-                                let mut cache = self.balance_cache.lock();
-                                cache.insert(
-                                    entry.id,
-                                    CachedBalance {
-                                        cached_at: queried_ts,
-                                        data: balance.clone(),
-                                        valid_until,
-                                        confirmed_quota_exceeded_episode: None,
-                                        retired_quota_exceeded_episode: (!recovered)
-                                            .then(|| episode.clone()),
-                                    },
-                                );
-                            }
                             if recovered {
                                 alert_round.balances.insert(
                                     entry.id,
                                     BalanceSample {
                                         queried_at: queried_i64,
-                                        balance: Some(balance),
+                                        balance: Some(balance.clone()),
                                         valid_until,
                                         invalid_quota: false,
                                         confirmed_quota_exceeded_at: None,
                                     },
                                 );
                             } else {
-                                alert_round.retired_quota_exceeded.insert(entry.id, episode);
+                                alert_round
+                                    .retired_quota_exceeded
+                                    .insert(entry.id, episode.clone());
                             }
+                            (None, (!recovered).then_some(episode))
                         } else if cycle_ended || untouched_new_cycle || fetched_reset_due {
                             // 耗尽所属计费周期已结束但凭据仍保持禁用（如未开启自动恢复，或上游新周期可用额度仍非正数）：
                             // 若上游已给出未来新周期的 nextResetAt（!fetched_reset_due），持久化 retired 标记避免后续重复请求；
                             // 若上游 nextResetAt 仍停留在过去（短暂延迟未翻篇），仅本轮排除，保留下轮探测机会。
-                            {
-                                let mut cache = self.balance_cache.lock();
-                                cache.insert(
-                                    entry.id,
-                                    CachedBalance {
-                                        cached_at: queried_ts,
-                                        data: balance,
-                                        valid_until,
-                                        confirmed_quota_exceeded_episode: None,
-                                        retired_quota_exceeded_episode: (!fetched_reset_due)
-                                            .then(|| episode.clone()),
-                                    },
-                                );
-                            }
-                            alert_round.retired_quota_exceeded.insert(entry.id, episode);
+                            alert_round
+                                .retired_quota_exceeded
+                                .insert(entry.id, episode.clone());
+                            (None, (!fetched_reset_due).then_some(episode))
                         } else {
-                            {
-                                let mut cache = self.balance_cache.lock();
-                                cache.insert(
-                                    entry.id,
-                                    CachedBalance {
-                                        cached_at: queried_ts,
-                                        data: balance.clone(),
-                                        valid_until,
-                                        confirmed_quota_exceeded_episode: Some(episode.clone()),
-                                        retired_quota_exceeded_episode: None,
-                                    },
-                                );
-                            }
                             alert_round.balances.insert(
                                 entry.id,
                                 BalanceSample {
                                     queried_at: queried_i64,
-                                    balance: Some(balance),
+                                    balance: Some(balance.clone()),
                                     valid_until,
                                     invalid_quota: false,
-                                    confirmed_quota_exceeded_at: Some(episode),
+                                    confirmed_quota_exceeded_at: Some(episode.clone()),
                                 },
                             );
+                            (Some(episode), None)
+                        };
+                        // 只更新本次采集的周期标记，不能再次写入已失效的余额。
+                        let mut cache = self.balance_cache.lock();
+                        if cache.is_current(entry.id, &flight)
+                            && let Some(row) = cache.entries.get_mut(&entry.id)
+                        {
+                            row.confirmed_quota_exceeded_episode = confirmed;
+                            row.retired_quota_exceeded_episode = retired;
                         }
                         success += 1;
                     }
+                    Err(AdminServiceError::BalanceInvalidated) => continue,
                     Err(e) => {
                         tracing::warn!("后台刷新凭据 #{} 余额失败: {}", entry.id, e);
                         if cycle_ended {
@@ -2079,38 +2145,27 @@ impl AdminService {
                         failure += 1;
                     }
                 }
+                drop(flight);
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 continue;
             }
 
-            match self.fetch_balance(entry.id).await {
-                Ok((balance, valid_until)) => {
-                    let queried_i64 = Utc::now().timestamp();
+            let flight = self.balance_cache.lock().begin(entry.id);
+            match self.query_balance(entry.id, &flight, false).await {
+                Ok(snapshot) => {
                     alert_round.balances.insert(
                         entry.id,
                         BalanceSample {
-                            queried_at: queried_i64,
-                            balance: Some(balance.clone()),
-                            valid_until,
+                            queried_at: snapshot.cached_at as i64,
+                            balance: Some(snapshot.data.clone()),
+                            valid_until: snapshot.valid_until,
                             invalid_quota: false,
                             confirmed_quota_exceeded_at: None,
                         },
                     );
-                    {
-                        let mut cache = self.balance_cache.lock();
-                        cache.insert(
-                            entry.id,
-                            CachedBalance {
-                                cached_at: queried_i64 as f64,
-                                data: balance,
-                                valid_until,
-                                confirmed_quota_exceeded_episode: None,
-                                retired_quota_exceeded_episode: None,
-                            },
-                        );
-                    }
                     success += 1;
                 }
+                Err(AdminServiceError::BalanceInvalidated) => continue,
                 Err(e) => {
                     tracing::warn!("后台刷新凭据 #{} 余额失败: {}", entry.id, e);
                     alert_round.balances.insert(
@@ -2126,6 +2181,7 @@ impl AdminService {
                     failure += 1;
                 }
             }
+            drop(flight);
             // 节流，避免上游限流
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         }
@@ -2437,7 +2493,7 @@ impl AdminService {
             .map_err(|e| self.classify_add_error(e))?;
 
         // 若缓存来自上次进程的同号凭据，不得据此判定新账号验活成功。
-        let stale = self.balance_cache.lock().remove(&credential_id).is_some();
+        let stale = self.balance_cache.lock().invalidate(credential_id);
         if stale { self.save_balance_cache(); }
         Ok(AddCredentialResponse {
             balance_verified: None,
@@ -3871,11 +3927,8 @@ impl AdminService {
     /// 由上游 setUserPreference 接口本身决定是否成功（不支持的订阅会返回 4xx 失败）。
     pub async fn enable_overage_for_all_capable(&self) -> EnableOverageAllResult {
         let snapshot = self.token_manager.snapshot();
-        let cache_snapshot: HashMap<u64, CachedBalance> = {
-            let cache = self.balance_cache.lock();
-            cache.clone()
-        };
-        let now_ts = Utc::now().timestamp() as f64;
+        let cache_snapshot = self.balance_cache.lock().entries.clone();
+        let now_ts = balance_timestamp();
 
         // 选出需要操作的 ID 列表
         let mut targets: Vec<u64> = Vec::new();
@@ -3918,8 +3971,7 @@ impl AdminService {
                 Ok(()) => {
                     enabled_ids.push(id);
                     // 失效本地缓存
-                    let mut cache = self.balance_cache.lock();
-                    cache.remove(&id);
+                    self.balance_cache.lock().invalidate(id);
                 }
                 Err(e) => {
                     tracing::warn!("一键开启超额：凭据 #{} 失败: {}", id, e);
@@ -4008,7 +4060,7 @@ impl AdminService {
 
     /// 作废某个凭据的余额缓存并落盘
     fn invalidate_balance_cache(&self, id: u64) {
-        self.balance_cache.lock().remove(&id);
+        self.balance_cache.lock().invalidate(id);
         self.save_balance_cache();
     }
 
@@ -4020,8 +4072,11 @@ impl AdminService {
 
         // 持有锁期间完成序列化和写入，防止并发损坏
         let cache = self.balance_cache.lock();
-        let map: HashMap<String, &CachedBalance> =
-            cache.iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let map: HashMap<String, &CachedBalance> = cache
+            .entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
 
         match serde_json::to_string_pretty(&map) {
             Ok(json) => {
@@ -6751,7 +6806,7 @@ mod cache_metering_config_tests {
 
         // 1. 仅有禁用前旧缓存（confirmed_quota_exceeded_episode = None）时，必须触发一次补采；
         //    此测试凭据无 access_token，补采立即返回失败，池概况应标记 failed_accounts=1 并暂停整体判断
-        service.balance_cache.lock().insert(
+        service.balance_cache.lock().entries.insert(
             1,
             CachedBalance {
                 cached_at: (now - 60) as f64,
@@ -6783,7 +6838,7 @@ mod cache_metering_config_tests {
         }
 
         // 2. 写入禁用后确认快照：refresh_all_balances 应零上游请求复用封存快照并计入池概况
-        service.balance_cache.lock().insert(
+        service.balance_cache.lock().entries.insert(
             1,
             CachedBalance {
                 cached_at: (now - 3600) as f64,
@@ -6818,6 +6873,7 @@ mod cache_metering_config_tests {
         service
             .balance_cache
             .lock()
+            .entries
             .get_mut(&1)
             .unwrap()
             .valid_until = Some((now - 1) as f64);
@@ -6827,7 +6883,7 @@ mod cache_metering_config_tests {
         // 4. 到达 next_reset_at 且未开启自动恢复（默认 false）：零上游请求自动退出新周期池统计
         {
             let mut cache = service.balance_cache.lock();
-            let entry = cache.get_mut(&1).unwrap();
+            let entry = cache.entries.get_mut(&1).unwrap();
             entry.valid_until = None;
             entry.data.next_reset_at = Some((now - 10) as f64);
         }

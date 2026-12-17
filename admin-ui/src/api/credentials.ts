@@ -207,9 +207,14 @@ export async function clearThrottle(id: number): Promise<SuccessResponse> {
   return data
 }
 
-// 获取凭据余额
-export async function getCredentialBalance(id: number): Promise<BalanceResponse> {
-  const { data } = await api.get<BalanceResponse>(`/credentials/${id}/balance`)
+// 获取凭据余额；只有明确刷新操作才跳过服务端缓存。
+export async function getCredentialBalance(
+  id: number,
+  refresh = false,
+): Promise<BalanceResponse> {
+  const { data } = await api.get<BalanceResponse>(`/credentials/${id}/balance`, {
+    params: refresh ? { refresh: true } : undefined,
+  })
   if (data?.id !== id) throw new Error('余额所属账号与请求不符')
   return data
 }

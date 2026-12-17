@@ -495,9 +495,26 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const queryClient = useQueryClient();
   const { data, dataUpdatedAt: listUpdatedAt, isLoading, error, refetch } = useCredentials(credentialQueryParams);
   const importTrigger = useRef<HTMLButtonElement>(null);
-  const fetchBalance = useCallback((id: number) => queryClient.fetchQuery({
-    queryKey: ["credential-balance", id], queryFn: () => getCredentialBalance(id), retry: false, staleTime: 0,
-  }), [queryClient]);
+  const fetchBalance = useCallback((id: number) => {
+    const queryKey = ["credential-balance", id];
+    // 同一账号的手动操作共享刷新任务，只取消刷新之前的普通详情查询。
+    return queryClient.fetchQuery({
+      queryKey: [...queryKey, "refresh"],
+      gcTime: 0,
+      retry: false,
+      staleTime: 0,
+      queryFn: async ({ signal }) => {
+        await queryClient.cancelQueries({ queryKey, exact: true });
+        signal.throwIfAborted();
+        return queryClient.fetchQuery({
+          queryKey,
+          queryFn: () => getCredentialBalance(id, true),
+          retry: false,
+          staleTime: 0,
+        });
+      },
+    });
+  }, [queryClient]);
   // 仅订阅当前页已有的请求结果，打开列表不触发任何额外余额请求。
   const balances = useQueries({
     queries: (data?.credentials ?? []).map(({ id }) => ({
@@ -2091,7 +2108,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                 size="sm"
                 variant="outline"
                 onClick={handleRefresh}
-                title="刷新凭据状态与余额"
+                title="刷新凭据列表与统计，实时查询请使用「刷新当前页余额」"
                 className="w-full sm:w-auto"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
