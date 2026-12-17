@@ -2,7 +2,7 @@ name: PR Checks
 
 on:
   pull_request:
-    branches: [master]
+    branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
@@ -50,7 +50,7 @@ jobs:
           for attempt in 1 2 3 4 5 6; do
             pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")"
             [[ "$(jq -r .state <<< "$pr")" == open ]]
-            [[ "$(jq -r .base.ref <<< "$pr")" == master ]]
+            [[ "$(jq -r .base.ref <<< "$pr")" == main ]]
             head="$(jq -r .head.sha <<< "$pr")"
             base="$(jq -r .base.sha <<< "$pr")"
             merge="$(jq -r .merge_commit_sha <<< "$pr")"

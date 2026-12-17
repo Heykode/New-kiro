@@ -6,6 +6,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-18
+
+- 修复强制刷新余额时仍读取旧值、并发刷新结果相互覆盖的问题。额度重置或奖励到期后，旧缓存立即失效。
+- 修正超额账号的可用数量统计与批量禁用范围，完善请求日志中的思考状态展示和搜索计数。
+- 改进流式响应解析、工具选择与结构化输出校验，支持扫描版 PDF 页面处理。临时系统提醒只对当前轮次生效。
+- WebSearch 支持与结构化输出组合使用、按轮保留思考签名，以及在同一实例内校验并恢复搜索历史。
+- 恢复 `main` 分支的 PR 检查和多平台构建。Docker Hub 发布与正式发布流程共用 `PUBLISH_DOCKERHUB` 开关，默认关闭。
 - 适配 Builder ID 的额度查询（参考 [OpenCodex #5937](https://github.com/lidge-jun/opencodex/pull/5937)）。使用 `kiro` 域名且账号来源明确、没有专属 Profile 时，直接用服务 Profile 查询，不再先请求企业 Profile 列表。缺少额度明细时显示查询失败，不将其当作零用量。
 - 修正一键开启超额的确认范围：全池统计与目标名单一致，仅处理余额新鲜、订阅明确支持且尚未开启的账号；提交时校验名单未变化，并在每个上游写请求前再次检查账号状态。直接调用 `POST /api/admin/credentials/overage/enable-all` 的客户端需将凭据列表返回的 `stateCounts.overageEnableRevision` 作为 `revision` 查询参数传入，缺少时返回 400，名单变更时返回 409。
 

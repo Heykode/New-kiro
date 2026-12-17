@@ -3,7 +3,7 @@ name: Build and Push Docker Hub Images
 on:
   push:
     branches:
-      - master
+      - main
     paths-ignore:
       - '**.md'
       - 'docs/**'
@@ -27,11 +27,12 @@ permissions:
 # This is mutual exclusion, not a durable release queue: pending runs may be
 # replaced. Finish/verify each release before dispatching the next one.
 concurrency:
-  group: release-${{ github.repository }}
+  group: ${{ vars.PUBLISH_DOCKERHUB == 'true' && 'release' || 'docker-disabled' }}-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
   pre-check:
+    if: vars.PUBLISH_DOCKERHUB == 'true'
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
