@@ -23,6 +23,161 @@ fn request_body(stream: bool, choice: Value) -> Value {
 }
 
 #[tokio::test]
+async fn tool_stop_needs_an_actual_tool_after_recovery() {
+    for cc in [false, true] {
+        for stream in [false, true] {
+            for mixed in [false, true] {
+                let mut req = request_body(stream, json!("auto"));
+                if !mixed {
+                    req["tools"].as_array_mut().unwrap().pop();
+                }
+                for reason in ["TOOL_USE", "toolUse", "tool_calls"] {
+                    let f = fixture(Mode::ToolStop(reason, "")).await;
+                    let response = send(&f, cc, req.clone()).await;
+                    let status = response.status();
+                    let body = body_string(response).await;
+                    assert!(
+                        body.contains("without a tool call"),
+                        "{cc} {stream} {mixed} {body}"
+                    );
+                    assert!(!body.contains("message_stop"));
+                    if stream {
+                        assert!(body.contains("event: error"));
+                    } else {
+                        assert_eq!(status, StatusCode::BAD_GATEWAY);
+                    }
+                    assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+                }
+                let f = fixture(Mode::ToolStop("TOOL_USE", "No tool after all.")).await;
+                let response = send(&f, cc, req.clone()).await;
+                let body = body_string(response).await;
+                assert!(
+                    body.contains("\"stop_reason\":\"end_turn\"")
+                        && body.contains("No tool after all."),
+                    "{body}"
+                );
+                let f = fixture(Mode::ToolStop(
+                    "TOOL_USE",
+                    "<invoke name=\"lookup\">\n<parameter name=\"key\">a</parameter>\n</invoke>",
+                ))
+                .await;
+                let response = send(&f, cc, req).await;
+                let body = body_string(response).await;
+                assert!(
+                    body.contains("\"stop_reason\":\"tool_use\"")
+                        && body.contains("\"name\":\"lookup\""),
+                    "{body}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_server_tools_are_not_sent_as_client_calls() {
+    for cc in [false, true] {
+        for stream in [false, true] {
+            let f = fixture(Mode::Reply(&["done"])).await;
+            let mut req = request_body(stream, json!({"type":"auto"}));
+            let server = json!({"type":"code_execution_20250825","name":"code_execution"});
+            req["tools"] = json!([server]);
+            let response = send(&f, cc, req.clone()).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                body_string(response)
+                    .await
+                    .contains("invalid_request_error")
+            );
+
+            req["tools"] = json!([server, {"name":"lookup","input_schema":{"type":"object"}}]);
+            req["tool_choice"] = json!({"type":"tool","name":"code_execution"});
+            assert_eq!(
+                send(&f, cc, req.clone()).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(f.calls.load(Ordering::Relaxed), 0);
+
+            for choice in [json!({"type":"auto"}), json!({"type":"none"})] {
+                req["tool_choice"] = choice.clone();
+                let response = send(&f, cc, req.clone()).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(body_string(response).await.contains("done"));
+                let bodies = f.bodies.lock();
+                let tools = &bodies.last().unwrap()["conversationState"]["currentMessage"]["userInputMessage"]
+                    ["userInputMessageContext"]["tools"];
+                if choice["type"] == "none" {
+                    assert!(tools.is_null());
+                } else {
+                    assert_eq!(tools.as_array().unwrap().len(), 1);
+                    assert_eq!(tools[0]["toolSpecification"]["name"], "lookup");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_server_tools_preserve_client_names_and_respect_choice() {
+    let f = fixture(Mode::Reply(&["done"])).await;
+    let mut req = request_body(false, json!("auto"));
+    req["tools"] = json!([
+        {"type":"bash_code_execution_20250825","name":"server_bash"},
+        {"type":"text_editor_code_execution_20250825","name":"server_editor"},
+        {"type":"web_fetch","name":"remote_fetch"},
+        {"name":"code_execution","input_schema":{"type":"object"}},
+        {"type":"bash_20250124","name":"bash"},
+        {"type":"text_editor_20250124","name":"editor"},
+        {"type":"computer_20250124","name":"computer"}
+    ]);
+    assert_eq!(send(&f, false, req.clone()).await.status(), StatusCode::OK);
+    {
+        let bodies = f.bodies.lock();
+        let tools = &bodies[0]["conversationState"]["currentMessage"]["userInputMessage"]["userInputMessageContext"]
+            ["tools"];
+        let names: Vec<_> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["toolSpecification"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["code_execution", "bash", "editor", "computer"]);
+    }
+    req["tool_choice"] = json!({"type":"tool","name":"code_execution"});
+    let mut parsed = serde_json::from_value(req.clone()).unwrap();
+    let policy = super::super::tool_choice::ToolChoice::prepare(&mut parsed).unwrap();
+    assert!(policy.accepts("code_execution", false));
+    assert!(!policy.accepts("server_bash", false));
+    req["tool_choice"] = json!("any");
+    let mut parsed = serde_json::from_value(req).unwrap();
+    let policy = super::super::tool_choice::ToolChoice::prepare(&mut parsed).unwrap();
+    assert!(policy.accepts("bash", false));
+    assert!(!policy.accepts("server_bash", false));
+}
+
+#[tokio::test]
+async fn unavailable_server_tool_does_not_turn_mixed_search_into_direct_mcp() {
+    for cc in [false, true] {
+        let f = fixture(Mode::SearchSigned).await;
+        let mut req = request_body(false, json!({"type":"auto"}));
+        req["tools"] = json!([
+            {"type":"web_fetch_20250910","name":"web_fetch"},
+            {"type":"web_search_20250305","name":"web_search"}
+        ]);
+        let response = send(&f, cc, req).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            body_string(response)
+                .await
+                .contains("web_search_tool_result")
+        );
+        let bodies = f.bodies.lock();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[0]["conversationState"].is_object());
+        assert!(!bodies[0].to_string().contains("web_fetch"));
+    }
+}
+
+#[tokio::test]
 async fn named_tool_and_single_call_apply_before_search_and_to_the_reply() {
     for cc in [true, false] {
         for stream in [true, false] {

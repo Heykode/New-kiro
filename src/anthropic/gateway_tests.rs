@@ -61,6 +61,7 @@ enum Mode {
     InvalidFrame,
     Empty,
     Tools,
+    ToolStop(&'static str, &'static str),
     ReplayedTool(&'static str),
     AccountLimit(Option<&'static str>, bool),
     GatedChatText,
@@ -808,6 +809,14 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                         })));
                     }
                 }
+                return Response::new(Body::from(bytes));
+            }
+            if let Mode::ToolStop(reason, text) = mode {
+                let mut bytes = Vec::new();
+                if !text.is_empty() {
+                    bytes.extend(frame("assistantResponseEvent", json!({"content":text})));
+                }
+                bytes.extend(frame("metadataEvent", json!({"stopReason":reason})));
                 return Response::new(Body::from(bytes));
             }
             if matches!(mode, Mode::Tools)

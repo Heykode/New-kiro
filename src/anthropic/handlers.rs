@@ -1289,7 +1289,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             Json(ErrorResponse::new("invalid_request_error", message))).into_response(),
     };
     let pure_search = websearch::has_web_search_tool(&payload);
-    let direct_search = pure_search && !model_search && legacy_schema.is_none()
+    let direct_search = pure_search && choice.allows_direct_search() && !model_search && legacy_schema.is_none()
         && payload.output_config.as_ref().and_then(|c| c.json_schema()).is_none();
     if request_has_no_credentials(&provider, &payload, key_ctx.group.as_deref(), direct_search) {
         tracing::warn!(
@@ -1945,7 +1945,9 @@ fn create_sse_stream(
                             let final_events = settlement.finish_structured(final_events);
                             settlement.tracer.mark_first_content(&final_events);
                             settlement.update(&ctx, sent_bytes);
-                            if final_events.iter().any(|e| e.event == "error" && e.data["error"]["message"] == super::structured_rewrite::MISMATCH) {
+                            if final_events.iter().any(|e| e.event == "error" && e.data["error"]["message"] == super::tool_choice::MISSING_CALL) {
+                                settlement.finish("error", "interrupted", Some(outcome::STREAM_INTERRUPTED), Some(super::tool_choice::MISSING_CALL), None);
+                            } else if final_events.iter().any(|e| e.event == "error" && e.data["error"]["message"] == super::structured_rewrite::MISMATCH) {
                                 settlement.finish("error", "error", Some(outcome::BAD_REQUEST), Some(super::structured_rewrite::MISMATCH), None);
                             } else if ctx.choice_failed {
                                 settlement.finish("error", "error", Some(outcome::BAD_REQUEST), Some(super::tool_choice::VIOLATION), None);
@@ -2854,7 +2856,13 @@ async fn execute_non_stream_request_inner(
         if called && stop_reason == "end_turn" {
             stop_reason = "tool_use".to_string();
         }
-        let problem = if choice.missing(called, &stop_reason) || (!called && stop_reason == "tool_use") {
+        let missing_call = !called && stop_reason == "end_turn"
+            && super::tool_choice::is_tool_stop(native_stop_reason.as_deref())
+            && !response_body["content"].as_array().unwrap().iter()
+                .any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|s| !s.trim().is_empty()));
+        let problem = if missing_call {
+            Some(super::tool_choice::MISSING_CALL)
+        } else if choice.missing(called, &stop_reason) || (!called && stop_reason == "tool_use") {
             Some(super::tool_choice::VIOLATION)
         } else if stop_reason == "end_turn" && schema.is_some_and(|schema| {
             super::structured_rewrite::invalid_final_json(response_body["content"].as_array_mut().unwrap(), schema, model)
@@ -2873,10 +2881,10 @@ async fn execute_non_stream_request_inner(
             status,
         );
         tracer.set_returned_thinking(returned_thinking_mode, returned_thinking_chars);
-        tracer.set_stop_reason(&stop_reason);
+        tracer.set_stop_reason(if missing_call { "error" } else { &stop_reason });
         tracer.finalize(
             status,
-            violation.then_some(outcome::BAD_REQUEST),
+            violation.then_some(if missing_call { outcome::STREAM_INTERRUPTED } else { outcome::BAD_REQUEST }),
             problem,
             None,
             TraceUsage {
@@ -3101,7 +3109,7 @@ async fn post_messages_cc_inner(
             Json(ErrorResponse::new("invalid_request_error", message))).into_response(),
     };
     let pure_search = websearch::has_web_search_tool(&payload);
-    let direct_search = pure_search && !model_search && legacy_schema.is_none()
+    let direct_search = pure_search && choice.allows_direct_search() && !model_search && legacy_schema.is_none()
         && payload.output_config.as_ref().and_then(|c| c.json_schema()).is_none();
     if request_has_no_credentials(&provider, &payload, key_ctx.group.as_deref(), direct_search) {
         tracing::warn!(

@@ -1647,6 +1647,8 @@ pub struct StreamContext {
     pub thinking_block_index: Option<i32>,
     /// 当前块的原生签名分片及兼容签名状态
     pending_thinking_signature: super::signature::BlockSignature,
+    /// 当前块已向客户端发过正文，关闭时不再补空增量。
+    sent_thinking_text: bool,
     /// 文本块索引（thinking 启用时动态分配）
     pub text_block_index: Option<i32>,
     /// 是否需要剥离 thinking 内容开头的换行符
@@ -1773,6 +1775,7 @@ impl StreamContext {
             thinking_extracted: false,
             thinking_block_index: None,
             pending_thinking_signature: Default::default(),
+            sent_thinking_text: false,
             text_block_index: None,
             strip_thinking_leading_newline: false,
             cache_usage: super::cache_metering::CacheUsage::default(),
@@ -1887,6 +1890,7 @@ impl StreamContext {
         self.thinking_extracted = false;
         self.thinking_block_index = None;
         self.pending_thinking_signature = Default::default();
+        self.sent_thinking_text = false;
         self.strip_thinking_leading_newline = false;
         self.invoke_sniffer = InvokeSniffer::default();
         self.repeat_guard_last_line.clear();
@@ -2507,7 +2511,10 @@ impl StreamContext {
         }
 
         // display=omitted 与仅签名的原生块都只发送一个空的 thinking_delta。
-        let mut events = vec![self.create_thinking_delta_event(idx, "")];
+        let mut events = Vec::with_capacity(3);
+        if !std::mem::take(&mut self.sent_thinking_text) {
+            events.push(self.create_thinking_delta_event(idx, ""));
+        }
         events.push(self.create_signature_delta_event(idx));
         if let Some(stop_event) = self.state_manager.handle_content_block_stop(idx) {
             events.push(stop_event);
@@ -2601,6 +2608,7 @@ impl StreamContext {
             self.pending_thinking_signature.update(&self.model, text);
             None
         } else {
+            self.sent_thinking_text = true;
             Some(self.create_thinking_delta_event(index, text))
         }
     }
@@ -2863,6 +2871,13 @@ impl StreamContext {
 
         let called = !self.tool_block_indices.is_empty();
         let stop = self.state_manager.get_stop_reason();
+        // 保留原版 4bfcda7 对已有正文的兼容；只拦截既无正文也无工具的空轮。
+        if !called && !self.choice_failed && !self.emitted_visible_output && stop == "end_turn"
+            && super::tool_choice::is_tool_stop(self.native_stop_reason.as_deref())
+        {
+            events.extend(self.generate_error_events("api_error", super::tool_choice::MISSING_CALL));
+            return events;
+        }
         self.choice_failed = !called && (self.choice.missing(called, &stop)
             || (self.choice_failed && matches!(stop.as_str(), "end_turn" | "tool_use")));
         if self.choice_failed {
@@ -5529,6 +5544,11 @@ mod tests {
 
         assert_eq!(collect_thinking_content(&all_events), "native reasoning");
         assert_eq!(collect_text_content(&all_events), "final answer");
+        // YorrickBao/kiro-anthropic TestBlockAssemblerReasoningSSE
+        assert_eq!(all_events[1].data["content_block"]["type"], "thinking");
+        assert_eq!(all_events[2].data["delta"]["thinking"], "native reasoning");
+        assert_eq!(all_events[3].data["delta"]["type"], "signature_delta");
+        assert_eq!(all_events[4].event, "content_block_stop");
         assert!(all_events.iter().any(|e| {
             e.event == "content_block_delta"
                 && e.data["delta"]["type"] == "signature_delta"
@@ -5546,6 +5566,7 @@ mod tests {
         events.extend(ctx.process_tool_use(&tool_evt("id", "tool", "{}", true)));
         events.extend(ctx.generate_final_events());
         assert_eq!(collect_thinking_content(&events), "unfinished");
+        assert_eq!(events.iter().filter(|e| e.data["delta"]["type"] == "thinking_delta").count(), 1);
         let tool = events.iter().position(|e| e.data["content_block"]["type"] == "tool_use").unwrap();
         assert_eq!(events[tool - 1].event, "content_block_stop");
         assert_eq!(events[tool - 2].data["delta"]["signature"],
@@ -5599,6 +5620,9 @@ mod tests {
             }
         }
         assert_eq!(signed, [0, 2, 4]);
+        let parts: Vec<_> = events.iter()
+            .filter_map(|e| e.data["delta"]["thinking"].as_str()).collect();
+        assert_eq!(parts, ["", "next", "last"]);
     }
 
     #[test]

@@ -4,6 +4,37 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 pub(super) const VIOLATION: &str = "Upstream did not honor the requested tool choice";
+pub(super) const MISSING_CALL: &str = "Upstream reported tool use without a tool call";
+
+// tanu360/kiro-reverse-api 98183247d：仅在所有工具帧和可恢复的正文调用都处理完后判断。
+pub(super) fn is_tool_stop(reason: Option<&str>) -> bool {
+    reason.is_some_and(|reason| {
+        matches!(
+            reason
+                .trim()
+                .replace(['_', '-', ' '], "")
+                .to_ascii_lowercase()
+                .as_str(),
+            "tooluse" | "toolcall" | "toolcalls"
+        )
+    })
+}
+
+// 按声明类型识别，不按工具名；客户端自有的同名工具仍可调用。
+fn unavailable_server_tool(tool: &Tool) -> bool {
+    let Some(kind) = tool.tool_type.as_deref() else {
+        return false;
+    };
+    let kind = kind.trim();
+    let family = kind
+        .rsplit_once('_')
+        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(kind, |(name, _)| name);
+    matches!(
+        family,
+        "web_fetch" | "code_execution" | "bash_code_execution" | "text_editor_code_execution"
+    )
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ToolChoice {
@@ -63,13 +94,37 @@ impl ToolChoice {
 
     // 在判断纯搜索 / 混合搜索之前先筛选，禁用时不能触发 MCP。
     pub fn prepare(req: &mut MessagesRequest) -> Result<Self, &'static str> {
-        let policy = Self::parse(req)?;
+        let mut policy = Self::parse(req)?;
         if policy.disabled {
             req.tools = None;
-        } else if let (Some(name), Some(tools)) = (&policy.named, &mut req.tools) {
-            tools.retain(|t| t.name == *name);
+        } else if let Some(tools) = &mut req.tools {
+            if let Some(name) = &policy.named {
+                tools.retain(|t| t.name == *name);
+            }
+            // Kiro-Go-Plus 拒绝无法执行的服务端工具；kiro-gateway2 保留混合请求中的可用工具。
+            if tools.iter().any(unavailable_server_tool) {
+                tools.retain(|tool| {
+                    if unavailable_server_tool(tool) {
+                        policy.excluded.push(tool.name.clone());
+                        return false;
+                    }
+                    true
+                });
+                if tools.is_empty() {
+                    return Err(
+                        "Server-side code execution and web fetch are unavailable; use a client tool instead",
+                    );
+                }
+                // 历史占位定义可能让上游仍尝试发起已移除的调用。
+                policy.allowed = Some(tools.iter().map(|t| t.name.clone()).collect());
+            }
         }
         Ok(policy)
+    }
+
+    // 原本是混合请求时，仍让模型决定是否搜索，不能把普通问题直接发给 MCP。
+    pub fn allows_direct_search(&self) -> bool {
+        self.excluded.is_empty() || self.named.is_some()
     }
 
     pub fn selected<'a>(&self, tools: Option<&'a [Tool]>) -> &'a [Tool] {

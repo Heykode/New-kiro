@@ -753,6 +753,8 @@ Messages 的用户消息、历史和 `tool_result` 支持 `source.type=base64`�
 服务端会把 Anthropic tools 转成 Kiro 工具定义，并处理以下兼容逻辑：
 
 - `tool_choice` 支持 `auto`、`none`、`any` 和按名称指定 `tool`。`none` 禁止本轮工具和联网搜索。指定未声明的工具返回 HTTP 400。历史工具调用和结果保留配对，已禁用的工具只保留历史引用所需的占位定义。要求必选工具但正常结束时未调用，网关返回 HTTP 502 或流式错误。完成指定的 WebSearch 后，内部续轮可以直接作答。
+- 网关没有服务端代码执行或网页抓取环境。仅声明或强制选择 `code_execution`、`bash_code_execution`、`text_editor_code_execution`、`web_fetch` 类型（含日期版本）时返回 HTTP 400；混合请求保留可用工具。按 `type` 判断，同名的自定义客户端工具仍可用。原本混合的搜索请求仍由模型决定是否搜索。
+- 上游明确以 `TOOL_USE` 结束，但既无回答正文、也没有可交付的工具调用时，非流式返回 HTTP 502，流式发出 `error`。已经返回的正常正文、从正文恢复的合法工具调用和已完成的内部搜索不受影响。
 - `disable_parallel_tool_use=true` 或 OpenAI 兼容接口的 `parallel_tool_calls=false` 限制每轮最多发出一次工具调用。
 - 长工具名会被缩短，并在响应流中恢复原始名称。
 - 历史 `tool_use.id` 与配对的 `tool_result.tool_use_id` 采用同一映射：长度 1–64 且只含 `[A-Za-z0-9_-]` 的 ID 原样保留，其它 ID 映射为确定性的合法 ID，兼容 Kiro 不同模型路径的共同约束。发生映射时记录 INFO 日志，只包含原长度、映射后 ID 和 `empty` / `too_long` / `invalid_characters` 原因，不记录客户端原始 ID。

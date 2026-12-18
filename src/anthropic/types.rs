@@ -363,7 +363,7 @@ pub struct CacheControl {
 /// 2. WebSearch 工具：{ type: "web_search_20250305", name: "web_search", max_uses: 8 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Tool {
-    /// 工具类型，如 "web_search_20250305"（可选，仅 WebSearch 工具）
+    /// 工具类型，如 "web_search_20250305"；也用于区分服务端工具与同名客户端工具。
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub tool_type: Option<String>,
     /// 工具名称

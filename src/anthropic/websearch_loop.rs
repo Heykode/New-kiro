@@ -135,6 +135,7 @@ struct RoundOutcome {
     last_metering: Option<MeteringEvent>,
     /// stop_reason override (refusal / max_tokens / model_context_window_exceeded)
     stop_reason_override: Option<String>,
+    tool_stop: bool,
     /// 上游内容过滤拒答的结构化信息（若有）
     refusal_info: Option<crate::kiro::model::events::Refusal>,
     /// Upstream body-read error, if any. Content decoded before this error is
@@ -565,6 +566,7 @@ async fn decode_round(
         credits,
         last_metering,
         stop_reason_override,
+        tool_stop: super::tool_choice::is_tool_stop(native_stop_reason.as_deref()),
         refusal_info,
         stream_error,
         // Populated by the caller (run_round) from the conversation state sent upstream.
@@ -2016,6 +2018,11 @@ async fn run_web_search_loop_inner(
             &content,
         );
 
+        if round.tool_stop && !had_tool && !called && round.text.trim().is_empty() && stop_reason == "end_turn" {
+            let message = super::tool_choice::MISSING_CALL;
+            settlement.finish("error", "interrupted", Some(outcome::STREAM_INTERRUPTED), Some(message));
+            return (StatusCode::BAD_GATEWAY, Json(ErrorResponse::new("api_error", message))).into_response();
+        }
         if choice.missing(admitted || called, &stop_reason)
             || (had_tool && !admitted && !called && matches!(stop_reason.as_str(), "end_turn" | "tool_use"))
         {
@@ -2797,6 +2804,7 @@ mod tests {
             credits: 0.0,
             last_metering: None,
             stop_reason_override: None,
+            tool_stop: false,
             refusal_info: None,
             stream_error: None,
             invoke_tool_schemas: super::super::stream::InvokeToolSchemas::new(),
