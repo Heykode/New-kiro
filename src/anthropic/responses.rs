@@ -2407,7 +2407,7 @@ mod tests {
         fn converted_request(input: Value) -> MessagesRequest {
             let req: ResponsesRequest = serde_json::from_value(json!({
                 "model": "gpt-5.6-sol",
-                "instructions": "stable developer context ".repeat(100),
+                "instructions": "stable developer context ".repeat(180),
                 "input": input,
                 "prompt_cache_key": "550e8400-e29b-41d4-a716-446655440000"
             }))

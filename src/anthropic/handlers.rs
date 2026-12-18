@@ -3517,7 +3517,7 @@ mod tests {
     fn session_affinity_header_scopes_cache_metering() {
         use crate::anthropic::cache_metering::{CacheMeter, compute_cache_usage_sync};
         use crate::anthropic::types::{CacheControl, Message as AMessage, Metadata};
-        let body = "conversation prefix that stays stable ".repeat(20);
+        let body = "conversation prefix that stays stable ".repeat(60);
         let make = |headers: &HeaderMap| {
             let mut req = MessagesRequest {
                 stop_sequences: None,

@@ -7,7 +7,7 @@ use serde_json::Value;
 fn prompt(stream: bool) -> Value {
     json!({
         "model":"claude-opus-5.5", "max_tokens":128, "stream":stream,
-        "system":[{"type":"text", "text":"A shared prefix. ".repeat(160),
+        "system":[{"type":"text", "text":"A shared prefix. ".repeat(256),
                    "cache_control":{"type":"ephemeral"}}],
         "metadata":{"user_id":"session_11111111-2222-3333-4444-555555555555"},
         "messages":[{"role":"user","content":"hello"}]
@@ -269,9 +269,11 @@ async fn cache_compaction_publishes_only_after_a_valid_summary() {
         let f = fixture(mode).await;
         let meter = Arc::new(CacheMeter::new(None));
         let state = f.state.clone().with_cache_meter(Some(meter.clone()));
+        // 摘要回退时自动断点位于系统上下文，当前用户消息不算入前缀。
         let payload = json!({
             "model":"gpt-5.6-sol",
             "prompt_cache_key":"11111111-2222-3333-4444-555555555555",
+            "instructions":"stable developer context ".repeat(180),
             "input":[{"role":"user","content":"Summarize our work"},{"type":"compaction_trigger"}]
         });
         let response = post_responses(
@@ -286,6 +288,29 @@ async fn cache_compaction_publishes_only_after_a_valid_summary() {
         assert_eq!(meter.len(), entries, "{body}");
         assert_eq!(meter.stats_total().misses, entries as u64);
     }
+}
+
+#[tokio::test]
+async fn cache_fallback_rechecks_minimum_for_the_serving_model() {
+    // 680 tokens：原请求的 Opus 5.5 可缓存，实际返回的 Opus 4.8 不可缓存。
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+    let f = fixture(Mode::CacheFallback).await;
+    let meter = Arc::new(CacheMeter::new(None));
+    let state = f
+        .state
+        .clone()
+        .with_cache_meter(Some(meter.clone()))
+        .with_refusal_fallback(Some(RefusalFallbackManager::new(RefusalFallbackConfig {
+            enabled: true,
+            ..Default::default()
+        })));
+    let mut raw = prompt(true);
+    raw["system"][0]["text"] = json!("A shared prefix. ".repeat(160));
+    let usage = final_usage(send(state, false, raw).await, true).await;
+    assert_eq!(f.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(usage["cache_creation_input_tokens"], 0);
+    assert_eq!(usage["cache_read_input_tokens"], 0);
+    assert_eq!(meter.len(), 0);
 }
 
 #[tokio::test]

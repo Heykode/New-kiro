@@ -13,6 +13,8 @@
 //!      （首轮写入最后一条 User，次轮从上一轮最后一条 User 读取）。自动断点占用 1 个断点槽。
 //!    - **显式 block 级缓存 (`cache_control`)**：仅在标记了 cache_control 的 block
 //!      处写入缓存 entry。
+//!    - **最小前缀**：按映射后的模型检查每个断点的累计 token；过短的断点不参与
+//!      读写，其内容仍计入后续达标的前缀。
 //!    - **无 cache_control**：若无顶层且无任何 block 级 cache_control，则不模拟任何缓存，
 //!      全部计入 uncached input。
 //!    - **隔离与提交**：保留客户端、会话、模型与请求参数隔离，叠加实际选中的凭据 ID。
@@ -1427,6 +1429,19 @@ fn resolve_breakpoints(
     breakpoints
 }
 
+/// 参考 TsinHzl/kiro2cc-proxy 的断点计量分档（src/cache/breakpoint.rs）。
+/// 仅用于本地估算，不限制上游返回的实际缓存用量。
+fn min_cacheable_tokens(model: &str) -> u32 {
+    let mapped = super::converter::map_model(model);
+    match mapped.as_deref().unwrap_or(model) {
+        "claude-opus-5" | "claude-opus-5.5" | "claude-sonnet-5.5" | "claude-haiku-5.5"
+        | "claude-fable-5" | "claude-fable-5.1" | "claude-fable-5.2" => 512,
+        "claude-opus-4.7" => 2048,
+        "claude-opus-4.5" | "claude-opus-4.6" | "claude-haiku-4.5" => 4096,
+        _ => 1024,
+    }
+}
+
 /// 只保留回溯需要的前缀摘要。正文和账号凭据都不进入计划或缓存存储。
 #[derive(Default)]
 struct CacheProfile {
@@ -1506,10 +1521,20 @@ impl CacheProfile {
             ..Self::default()
         };
         let breakpoints = resolve_breakpoints(&blocks, req.cache_control.as_ref());
-        if breakpoints.is_empty() {
+        let Some(last) = breakpoints.last() else {
             profile.skipped = Some(LookupOutcome::NoBreakpoint);
             return profile;
-        }
+        };
+        // 先校验全部断点的顺序和数量，再筛长度。不能让未标记的尾部凑足门槛，
+        // 也不能从回溯窗口命中升级前留在本地快照或 Redis 中的短前缀。
+        let minimum = min_cacheable_tokens(&req.model);
+        let mut cumulative = 0u32;
+        let Some(first_eligible) = blocks[..=last.block_idx].iter().position(|block| {
+            cumulative = cumulative.saturating_add(block.tokens);
+            cumulative >= minimum
+        }) else {
+            return profile;
+        };
         let Some(seed) = isolation_seed(req, key_id) else {
             profile.skipped = Some(LookupOutcome::NoSeed);
             return profile;
@@ -1520,7 +1545,10 @@ impl CacheProfile {
         let mut tokens = 0u32;
         let mut next = 0;
         for bp in breakpoints {
-            let start = lookback_start_index(&blocks, bp.block_idx);
+            if bp.block_idx < first_eligible {
+                continue;
+            }
+            let start = lookback_start_index(&blocks, bp.block_idx).max(first_eligible);
             for (offset, block) in blocks[next..=bp.block_idx].iter().enumerate() {
                 hash_frame(&mut hasher, &block.signature);
                 tokens = tokens.saturating_add(block.tokens);
@@ -2076,7 +2104,7 @@ mod tests {
             }],
             stream: false,
             system: Some(vec![SystemMessage {
-                text: "You are a helpful assistant. ".repeat(100),
+                text: "You are a helpful assistant. ".repeat(160),
                 cache_control: Some(CacheControl {
                     cache_type: "ephemeral".to_string(),
                     ttl: None,
@@ -2092,6 +2120,69 @@ mod tests {
     }
 
     #[test]
+    fn cache_minimum_applies_to_prefix_not_request_and_includes_exact_boundary() {
+        for (model, minimum) in [
+            ("claude-opus-5-5-thinking", 512),
+            ("claude-fable-5.2", 512),
+            ("claude-sonnet-4-6", 1024),
+            ("gpt-5.6-sol", 1024),
+            ("claude-opus-4-7", 2048),
+            ("claude-opus-4-6", 4096),
+            ("claude-haiku-4-5-20251001", 4096),
+        ] {
+            let cache = CacheMeter::new(None);
+            let mut req = build_request_with_system_breakpoint();
+            req.model = model.into();
+            req.messages[0].content = serde_json::json!("tail".repeat(5000));
+            req.system.as_mut().unwrap()[0].text = "abcd".repeat(minimum - 1);
+            let short = compute_cache_usage_sync(&cache, &req, 1);
+            let total = short.prompt_total_est;
+            assert!(total > minimum as i32);
+            assert_eq!(short.split_against_total(total), (total, 0, 0), "{model}");
+            assert_eq!(cache.len(), 0, "{model}");
+
+            req.system.as_mut().unwrap()[0].text.push_str("abcd");
+            let cold = compute_cache_usage_sync(&cache, &req, 1);
+            assert_eq!(cold.cache_covered_est, minimum as i32, "{model}");
+            let warm = compute_cache_usage_sync(&cache, &req, 1);
+            assert_eq!(warm.cache_read, minimum as i32, "{model}");
+        }
+    }
+
+    #[test]
+    fn short_hour_breakpoint_is_part_of_first_eligible_five_minute_prefix() {
+        let cache = CacheMeter::new(None);
+        let mut req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model":"claude-sonnet-4.6",
+            "system":[
+                {"text":"abcd".repeat(900),"cache_control":{"type":"ephemeral","ttl":"1h"}},
+                {"text":"efgh".repeat(124),"cache_control":{"type":"ephemeral","ttl":"5m"}}
+            ],
+            "messages":[{"role":"user","content":"question"}]
+        }))
+        .unwrap();
+        let cold = compute_cache_usage_sync(&cache, &req, 1);
+        assert_eq!(cold.cache_covered_est, 1024);
+        assert_eq!(cache.len(), 1);
+        let detail = cold.creation_breakdown(cold.cache_covered_est, false).unwrap();
+        assert_eq!(detail.ephemeral_1h_input_tokens, 0);
+        assert_eq!(detail.ephemeral_5m_input_tokens, 1024);
+
+        // 再追加一个很短的片段：门槛针对累计前缀，不是本次增量。
+        req.messages[0].content = serde_json::json!([
+            {"type":"text","text":"more","cache_control":{"type":"ephemeral"}},
+            {"type":"text","text":"question"}
+        ]);
+        let warm = compute_cache_usage_sync(&cache, &req, 1);
+        assert_eq!(warm.cache_read, 1024);
+        assert_eq!(warm.cache_covered_est - warm.cache_read, 1);
+        for entry in cache.inner.lock().entries.values_mut() {
+            entry.expires_at -= 350;
+        }
+        assert_eq!(compute_cache_usage_sync(&cache, &req, 1).cache_read, 0);
+    }
+
+    #[test]
     fn scoped_reminder_preserves_preceding_prefix_and_expires_from_metering() {
         let make = |messages| -> MessagesRequest {
             serde_json::from_value(serde_json::json!({
@@ -2102,7 +2193,7 @@ mod tests {
             .unwrap()
         };
         let cache = CacheMeter::new(None);
-        let user = serde_json::json!({"role":"user","content":"stable question ".repeat(100)});
+        let user = serde_json::json!({"role":"user","content":"stable question ".repeat(128)});
         let reminder = serde_json::json!({
             "role":"system","clear_at":"next_user_message",
             "content":[{"type":"text","text":"temporary instruction ".repeat(40)}]
@@ -2216,7 +2307,7 @@ mod tests {
                 Message {
                     clear_at: None,
                     role: "user".to_string(),
-                    content: serde_json::Value::String("Question 1".repeat(50)),
+                    content: serde_json::Value::String("Question 1".repeat(420)),
                 },
                 Message {
                     clear_at: None,
@@ -2481,7 +2572,7 @@ mod tests {
             ttl: Some("5m".to_string()),
         });
 
-        let u1_text = "What is prompt caching? ".repeat(50);
+        let u1_text = "What is prompt caching? ".repeat(180);
         let a1_text = "Prompt caching allows reusing prefixes. ".repeat(50);
         let u2_text = "How does auto-caching advance across turns? ".repeat(20);
 
@@ -2562,7 +2653,7 @@ mod tests {
         use super::super::types::{CacheControl, Message, MessagesRequest, SystemMessage};
         let cache = CacheMeter::new(None);
 
-        let sys_text = "You are a specialized code analyzer. ".repeat(60);
+        let sys_text = "You are a specialized code analyzer. ".repeat(120);
         let u1_text = "Analyze module A. ".repeat(30);
         let a1_text = "Module A looks clean. ".repeat(30);
         let u2_text = "Analyze module B. ".repeat(30);
@@ -2671,7 +2762,7 @@ mod tests {
         use super::super::types::{Message, MessagesRequest};
 
         let cache = CacheMeter::new(None);
-        let block_text = "dummy block content for lookback test ".repeat(10);
+        let block_text = "dummy block content for lookback test ".repeat(110);
 
         // Turn 1: 仅在 Block 0 写入断点
         let turn1 = MessagesRequest {
@@ -2819,7 +2910,7 @@ mod tests {
                 role: "user".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
-                    "text": "stable prefix",
+                    "text": "stable prefix".repeat(320),
                     "cache_control": {"type": "ephemeral"}
                 }]),
             }],
@@ -2836,6 +2927,7 @@ mod tests {
         for block_type in ["tool_use", "tool_result"] {
             let cache = CacheMeter::new(None);
             let cold = compute_cache_usage_sync(&cache, &first_request(), 1);
+            assert!(cold.cache_covered_est > 0);
 
             let parallel_blocks: Vec<serde_json::Value> = (0..25)
                 .map(|index| {
@@ -2865,7 +2957,7 @@ mod tests {
                         role: "user".to_string(),
                         content: serde_json::json!([{
                             "type": "text",
-                            "text": "stable prefix"
+                            "text": "stable prefix".repeat(320)
                         }]),
                     },
                     Message {
@@ -2935,7 +3027,7 @@ mod tests {
         use super::super::types::{CacheControl, Message, MessagesRequest, SystemMessage};
         let cache = CacheMeter::new(None);
 
-        let sys_text = "System Prompt 1h stability ".repeat(40);
+        let sys_text = "System Prompt 1h stability ".repeat(160);
         let u1_text = "User Question 5m ephemeral ".repeat(40);
 
         let req = MessagesRequest {
@@ -3008,7 +3100,7 @@ mod tests {
                 role: "user".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
-                    "text": "User msg 1h after 5m sys",
+                    "text": "User msg 1h after 5m sys".repeat(180),
                     "cache_control": {"type": "ephemeral", "ttl": "1h"} // 非法：在 5m 之后
                 }]),
             }],
@@ -3047,7 +3139,7 @@ mod tests {
                 role: "user".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
-                    "text": format!("Message {i} with cc"),
+                    "text": format!("Message {i} with cc").repeat(60),
                     "cache_control": {"type": "ephemeral"}
                 }]),
             });
@@ -3087,7 +3179,7 @@ mod tests {
                     Message {
                         clear_at: None,
                         role: "user".to_string(),
-                        content: serde_json::json!([{"type":"text","text":"inspect a file"}]),
+                        content: serde_json::json!([{"type":"text","text":"inspect a file".repeat(300)}]),
                     },
                     Message {
                         clear_at: None,
@@ -3129,6 +3221,7 @@ mod tests {
             &make("Read", "toolu_1", "/a.rs", "alpha", false),
             1,
         );
+        assert!(cold.cache_covered_est > 0);
         let warm = compute_cache_usage_sync(
             &identical_cache,
             &make("Read", "toolu_1", "/a.rs", "alpha", false),
@@ -3228,7 +3321,7 @@ mod tests {
             messages: vec![Message {
                 clear_at: None,
                 role: "user".to_string(),
-                content: serde_json::json!([{"type":"text","text":"stable request"}]),
+                content: serde_json::json!([{"type":"text","text":"stable request".repeat(300)}]),
             }],
             stream: false,
             system: None,
@@ -3317,7 +3410,7 @@ mod tests {
                     clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!([
-                        {"type":"text","text":"stable visible content"},
+                        {"type":"text","text":"stable visible content".repeat(200)},
                         {"type":"thinking","thinking":"not a direct breakpoint"},
                         {"type":"redacted_thinking","data":"redacted"},
                         {"type":"text","text":""}
@@ -3346,7 +3439,7 @@ mod tests {
         let cold = compute_cache_usage_sync(&cache, &make(), 1);
         assert_eq!(
             cold.cache_covered_est,
-            estimate_tokens("stable visible content"),
+            estimate_tokens(&"stable visible content".repeat(200)),
             "automatic 断点应回退到最后一个合格文本块"
         );
         assert!(cold.prompt_total_est > cold.cache_covered_est);
@@ -3513,7 +3606,7 @@ mod tests {
             &request(
                 serde_json::json!([{
                     "type":"text",
-                    "text":"hello world",
+                    "text":"hello world".repeat(400),
                     "cache_control":{"type":"ephemeral","ttl":"5m"}
                 }]),
                 Some(CacheControl {
@@ -3725,7 +3818,7 @@ mod tests {
     fn different_key_id_does_not_cross_hit() {
         use super::super::types::{CacheControl, Message, MessagesRequest, Metadata};
         let cache = CacheMeter::new(None);
-        let body = "shared system prompt and history ".repeat(20);
+        let body = "shared system prompt and history ".repeat(64);
         let make_req = || MessagesRequest {
             stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
@@ -3779,7 +3872,7 @@ mod tests {
     #[test]
     fn metadata_json_session_scopes_cache() {
         use super::super::types::{CacheControl, Message, MessagesRequest, Metadata};
-        let body = "conversation prefix that stays stable ".repeat(20);
+        let body = "conversation prefix that stays stable ".repeat(60);
         let make = |session: &str| {
             MessagesRequest {
             stop_sequences: None,
@@ -3842,7 +3935,7 @@ mod tests {
     #[test]
     fn metadata_session_scopes_cache() {
         use super::super::types::{CacheControl, Message, MessagesRequest, Metadata};
-        let body = "conversation prefix that stays stable ".repeat(20);
+        let body = "conversation prefix that stays stable ".repeat(60);
         let make = |session: &str| MessagesRequest {
             stop_sequences: None,
             model: "claude-opus-4-8".to_string(),
@@ -3894,7 +3987,7 @@ mod tests {
     fn master_key_without_session_scopes_cache_by_derived_conversation() {
         use super::super::types::{CacheControl, Message, MessagesRequest};
         let cache = CacheMeter::new(None);
-        let body = "shared master-key prompt without any session ".repeat(20);
+        let body = "shared master-key prompt without any session ".repeat(50);
         let make_req = |first: &str| MessagesRequest {
             stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
@@ -3978,7 +4071,7 @@ mod tests {
     #[test]
     fn image_block_contributes_tokens_and_hits() {
         use super::super::types::{CacheControl, Message, MessagesRequest};
-        let png = make_test_png(750, 750);
+        let png = make_test_png(960, 960);
         let img_tokens = crate::image_resize::estimate_image_tokens("image/png", &png) as i32;
         assert!(img_tokens > 100);
 
@@ -4083,7 +4176,7 @@ mod tests {
     #[test]
     fn codex_session_scopes_cache_with_master_key() {
         use super::super::types::{CacheControl, Message, MessagesRequest, Metadata};
-        let body = "conversation prefix that stays stable ".repeat(20);
+        let body = "conversation prefix that stays stable ".repeat(60);
         let make = |session: &str| MessagesRequest {
             stop_sequences: None,
             model: "gpt-5.6-sol".to_string(),
@@ -4179,7 +4272,7 @@ mod tests {
 
         let fake_redis = Arc::new(FakeRemoteStore::default());
 
-        let sys_text = "System Prompt 1h stability ".repeat(40);
+        let sys_text = "System Prompt 1h stability ".repeat(160);
         let u1_text = "User Question 5m ephemeral ".repeat(40);
 
         let req = MessagesRequest {
@@ -4871,7 +4964,7 @@ mod tests {
     async fn string_and_single_text_block_message_share_cache_prefix() {
         use super::super::types::{Message, MessagesRequest};
         let cache = CacheMeter::new(None);
-        let first = "first user message that stays the same in every round ".repeat(20);
+        let first = "first user message that stays the same in every round ".repeat(40);
         let make = |messages: Vec<Message>| MessagesRequest {
             stop_sequences: None,
             model: "claude-opus-5.5".to_string(),
@@ -4956,7 +5049,7 @@ mod tests {
     fn build_request_with_two_blocks(bp_on_first: bool) -> MessagesRequest {
         use super::super::types::Message;
         let cc = serde_json::json!({"type": "ephemeral"});
-        let mut first = serde_json::json!({"type": "text", "text": "A".repeat(400)});
+        let mut first = serde_json::json!({"type": "text", "text": "A".repeat(4096)});
         let mut second = serde_json::json!({"type": "text", "text": "B".repeat(400)});
         if bp_on_first {
             first["cache_control"] = cc;

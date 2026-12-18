@@ -3954,7 +3954,7 @@ mod tests {
                 },
                 {
                     "name": "exec_command",
-                    "description": "Run a local command",
+                    "description": "Run a local command. ".repeat(200),
                     "input_schema": {
                         "type": "object",
                         "properties": {"cmd": {"type": "string"}}

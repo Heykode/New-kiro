@@ -861,6 +861,19 @@ data/
 这里的缓存计量是网关根据请求前缀和会话信息做的本地估算，不能据此确认上游实际
 KV cache 命中或推算 Kiro 积分折扣。Redis 远端存储共享的是计量条目，也不代表共享上游缓存。
 
+本地模拟按映射后的模型检查**每个缓存断点之前（含该断点）的累计估算 Token 数**：
+
+| 模型 | 最小前缀 |
+|---|---:|
+| Opus 5 / 5.5、Sonnet 5.5、Haiku 5.5、Fable 5 / 5.1 / 5.2 | 512 |
+| Opus 4.7 | 2,048 |
+| Opus 4.5 / 4.6、Haiku 4.5 | 4,096 |
+| 其他模型（含 Opus 4.8、Sonnet 4.6） | 1,024 |
+
+恰好达到门槛即可缓存。短断点不单独读写，但仍计入后续达标的前缀。例如门槛为 1,024 时，
+前 900 个 Token 标记 1 小时，再追加 124 个标记 5 分钟，首次创建的 1,024 个均按 5 分钟计。
+分档参考 `TsinHzl/kiro2cc-proxy` 的断点模拟规则，不用于改写上游返回的精确用量。
+
 `/v1/messages` 和 `/cc/v1/messages` 在能够确定模拟写入时长时，会在最终 `usage.cache_creation`
 中返回 `ephemeral_5m_input_tokens` 与 `ephemeral_1h_input_tokens`。流式请求以 `message_delta`
 为准。两项之和等于 `cache_creation_input_tokens`，不要再把明细加到输入总量里。

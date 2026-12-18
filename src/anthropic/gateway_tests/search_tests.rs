@@ -439,7 +439,7 @@ async fn cache_creation_ttl_search_keeps_first_round_and_counts_only_new_writes(
             .with_cache_meter(Some(meter.clone()))
             .with_trace_store(Some(store.clone()));
         let mut raw = search(true, stream);
-        raw["system"] = json!([{"type":"text","text":"Long-lived system. ".repeat(160),
+        raw["system"] = json!([{"type":"text","text":"Long-lived system. ".repeat(240),
             "cache_control":{"type":"ephemeral","ttl":"1h"}}]);
         // 1h 系统段在第二轮会被读取，5m 自动断点则随搜索结果向后移动。
         raw["messages"] = json!([
@@ -479,7 +479,7 @@ async fn cache_search_rounds_are_private_until_the_entire_search_succeeds() {
     let meter = Arc::new(CacheMeter::new(None));
     let payload = |stream| {
         let mut raw = search(true, stream);
-        raw["system"] = json!([{"type":"text","text":"Shared context. ".repeat(150),
+        raw["system"] = json!([{"type":"text","text":"Shared context. ".repeat(280),
             "cache_control":{"type":"ephemeral"}}]);
         raw
     };
