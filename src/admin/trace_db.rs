@@ -125,6 +125,9 @@ pub struct TraceRecord {
     /// 缓存创建 token
     #[serde(default)]
     pub cache_creation_tokens: u64,
+    /// NULL 表示时长未知（含历史记录），0 表示已知全部为 5m。5m 从总量扣除 1h 得到。
+    #[serde(default, rename = "cacheCreation1hTokens")]
+    pub cache_creation_1h_tokens: Option<u64>,
     /// 缓存读取 token
     #[serde(default)]
     pub cache_read_tokens: u64,
@@ -179,6 +182,12 @@ pub struct TraceRecord {
     pub attempts: Vec<TraceAttempt>,
     #[serde(default)]
     pub stages: Vec<TraceStage>,
+}
+
+impl TraceRecord {
+    pub fn cache_creation_5m_tokens(&self) -> Option<u64> {
+        self.cache_creation_tokens.checked_sub(self.cache_creation_1h_tokens?)
+    }
 }
 
 /// 思考强度三段式一致性判定（record.thinking_match 取值）
@@ -393,11 +402,12 @@ impl TraceStore {
         // (列名, 定义) —— 与 SCHEMA 中新增列保持一致
         // 注意 key_source 不带 NOT NULL：老库已有行需先以 NULL 添加再回填（SQLite ALTER ADD COLUMN
         // NOT NULL 不带常量 DEFAULT 时无法对已有行赋值）。新插入永远写入合法值。
-        let columns: [(&str, &str); 21] = [
+        let columns = [
             ("stages", "TEXT"),
             ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("cache_creation_1h_tokens", "INTEGER"),
             ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ("credits", "REAL NOT NULL DEFAULT 0"),
             ("first_token_ms", "INTEGER"),
@@ -489,9 +499,9 @@ impl TraceStore {
                  credits, first_token_ms, session_id, sticky_outcome, previous_credential_id, \
                  usage_source, client_ip, client_effort, upstream_effort, \
                  returned_thinking_mode, returned_thinking_chars, thinking_match, stop_reason, \
-                 fallback_model, refusal_detail, stages) \
+                 fallback_model, refusal_detail, stages, cache_creation_1h_tokens) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,\
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)",
                 rusqlite::params![
                     rec.trace_id,
                     rec.ts,
@@ -527,6 +537,7 @@ impl TraceStore {
                     rec.fallback_model,
                     rec.refusal_detail,
                     serde_json::to_string(&rec.stages).ok(),
+                    rec.cache_creation_1h_tokens.map(|v| v as i64),
                 ],
             )?;
             for a in &rec.attempts {
@@ -705,7 +716,7 @@ impl TraceStore {
              input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, credits, first_token_ms, \
              session_id, sticky_outcome, previous_credential_id, usage_source, client_ip, \
              client_effort, upstream_effort, returned_thinking_mode, returned_thinking_chars, \
-             thinking_match, stop_reason, fallback_model, refusal_detail, stages \
+             thinking_match, stop_reason, fallback_model, refusal_detail, stages, cache_creation_1h_tokens \
              FROM traces {} ORDER BY ts_epoch DESC LIMIT {} OFFSET {}",
             where_sql, limit, q.offset
         );
@@ -729,6 +740,7 @@ impl TraceStore {
                 input_tokens: row.get::<_, i64>(13)? as u64,
                 output_tokens: row.get::<_, i64>(14)? as u64,
                 cache_creation_tokens: row.get::<_, i64>(15)? as u64,
+                cache_creation_1h_tokens: row.get(33)?,
                 cache_read_tokens: row.get::<_, i64>(16)? as u64,
                 credits: row.get::<_, f64>(17)?,
                 first_token_ms: row.get::<_, Option<i64>>(18)?.map(|v| v as u64),
@@ -942,6 +954,7 @@ CREATE TABLE IF NOT EXISTS traces (
     input_tokens      INTEGER NOT NULL DEFAULT 0,
     output_tokens     INTEGER NOT NULL DEFAULT 0,
     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_creation_1h_tokens INTEGER,
     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
     credits           REAL NOT NULL DEFAULT 0,
     first_token_ms    INTEGER,
@@ -1022,6 +1035,7 @@ mod tests {
             input_tokens: 1093,
             output_tokens: 779,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: None,
             cache_read_tokens: 101760,
             credits: 0.0,
             first_token_ms: None,
@@ -1423,6 +1437,30 @@ mod tests {
         assert_eq!(no_ip.client_ip, None);
         let from_a = all.iter().find(|r| r.trace_id == "from-a").unwrap();
         assert_eq!(from_a.client_ip.as_deref(), Some("203.0.113.9"));
+    }
+
+    #[test]
+    fn cache_creation_ttl_migration_keeps_historical_writes_unknown() {
+        let store = TraceStore::open_in_memory().unwrap();
+        let mut old = sample(TraceSample {
+            trace_id: "before-ttl",
+            status: "success",
+            credential_id: 5,
+            model: "m1",
+        });
+        old.cache_creation_tokens = 700;
+        store.insert(&old);
+        {
+            let conn = store.conn.lock();
+            conn.execute_batch("ALTER TABLE traces DROP COLUMN cache_creation_1h_tokens;").unwrap();
+            TraceStore::migrate(&conn).unwrap();
+            TraceStore::migrate(&conn).unwrap();
+        }
+        let rows = store.query(&TraceQuery { limit: 10, ..Default::default() });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cache_creation_tokens, 700);
+        assert_eq!(rows[0].cache_creation_1h_tokens, None);
+        assert_eq!(rows[0].cache_creation_5m_tokens(), None);
     }
 
     #[test]

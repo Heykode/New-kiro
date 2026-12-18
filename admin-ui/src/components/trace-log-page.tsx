@@ -441,6 +441,15 @@ function AttemptRow({ a }: { a: TraceAttempt }) {
   )
 }
 
+function creationDetail(rec: TraceRecord): string {
+  const { cacheCreation5mTokens: five, cacheCreation1hTokens: hour } = rec
+  if (!rec.cacheCreationTokens) return '无新增写入'
+  if (five == null || hour == null || five + hour !== rec.cacheCreationTokens) {
+    return '未分时长'
+  }
+  return `5 分钟 ${formatTokenFull(five)} · 1 小时 ${formatTokenFull(hour)}`
+}
+
 /**
  * Token 用量单元格，两行：
  *   `{未缓存输入} / {输出}`
@@ -470,7 +479,7 @@ function TokenCell({ rec }: { rec: TraceRecord }) {
 
   const titleText = [
     `未缓存输入: ${formatTokenFull(input)}`,
-    `缓存写入: ${formatTokenFull(cacheCreation)}`,
+    `缓存写入: ${formatTokenFull(cacheCreation)}${cacheCreation ? `（${creationDetail(rec)}）` : ''}`,
     `缓存读取: ${formatTokenFull(cacheRead)}${hitRatio != null ? `（命中率 ${hitRatio}%）` : ''}`,
     `输出: ${formatTokenFull(output)}`,
     `总计: ${formatTokenFull(total)}`,
@@ -494,7 +503,12 @@ function TokenCell({ rec }: { rec: TraceRecord }) {
       </span>
       <span>
         <span className={readClass}>缓存↓ {formatTokenFull(cacheRead)}</span>{' '}
-        <span className={writeClass}>↑ {formatTokenFull(cacheCreation)}</span>
+        <span className={writeClass}>
+          ↑ {formatTokenFull(cacheCreation)}
+          {!!rec.cacheCreation1hTokens && (
+            <span className="ml-1">{rec.cacheCreation5mTokens ? '5m+1h' : '1h'}</span>
+          )}
+        </span>
       </span>
     </span>
   )
@@ -900,7 +914,7 @@ function TokenAndCachePanel({ rec }: { rec: TraceRecord }) {
               <div
                 style={{ width: `${creationPct}%` }}
                 className="bg-amber-500 transition-all"
-                title={`缓存写入: ${formatTokenFull(cacheCreation)}`}
+                title={`缓存写入: ${formatTokenFull(cacheCreation)}（${creationDetail(rec)}）`}
               />
             )}
             {freshPct > 0 && (
@@ -953,7 +967,7 @@ function TokenAndCachePanel({ rec }: { rec: TraceRecord }) {
           <div className="font-mono text-[14px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
             {formatTokenFull(cacheCreation)}
           </div>
-          <div className="text-[10px] text-muted-foreground/80">初次断点写入</div>
+          <div className="text-[11px] text-muted-foreground tabular-nums">{creationDetail(rec)}</div>
         </div>
 
         <div className="rounded-md bg-secondary/40 p-2">

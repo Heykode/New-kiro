@@ -3,6 +3,55 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use super::cache_metering::CacheCreation;
+use crate::kiro::model::events::{MeteringEvent, TokenUsage};
+
+/// Messages 终态用量。普通请求、模型搜索的 JSON 和 SSE 共用同一套字段。
+#[derive(Clone, Copy, Default)]
+pub(super) struct MessageUsage {
+    pub tokens: TokenUsage,
+    pub creation: Option<CacheCreation>,
+}
+
+impl MessageUsage {
+    pub fn add_round(&mut self, other: Self) {
+        let tokens = other.tokens.sanitized();
+        self.creation = CacheCreation::merge(
+            self.creation,
+            self.tokens.cache_write_input_tokens,
+            other.creation,
+            tokens.cache_write_input_tokens,
+        );
+        self.tokens = self.tokens.saturating_add(tokens);
+    }
+
+    pub fn to_json(self, metering: Option<&MeteringEvent>) -> serde_json::Value {
+        use serde_json::json;
+        let tokens = self.tokens.sanitized();
+        let mut usage = json!({
+            "input_tokens": tokens.uncached_input_tokens,
+            "output_tokens": tokens.output_tokens,
+            "cache_creation_input_tokens": tokens.cache_write_input_tokens,
+            "cache_read_input_tokens": tokens.cache_read_input_tokens,
+        });
+        if let Some(creation) = self.creation {
+            usage["cache_creation"] = json!(creation);
+        }
+        if let Some(m) = metering {
+            usage["credit_usage"] = json!(m.usage);
+            usage["credit_unit"] = json!(m.unit);
+            usage["credit_unit_plural"] = json!(m.unit_plural);
+        }
+        usage
+    }
+}
+
+impl From<TokenUsage> for MessageUsage {
+    fn from(tokens: TokenUsage) -> Self {
+        Self { tokens, creation: None }
+    }
+}
+
 // === 错误响应 ===
 
 /// API 错误响应

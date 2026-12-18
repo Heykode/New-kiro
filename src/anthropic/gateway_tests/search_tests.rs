@@ -429,6 +429,50 @@ async fn search_first_content_ignores_metadata_and_includes_buffered_output() {
 }
 
 #[tokio::test]
+async fn cache_creation_ttl_search_keeps_first_round_and_counts_only_new_writes() {
+    use crate::anthropic::cache_metering::CacheMeter;
+    for stream in [false, true] {
+        let mut f = fixture(Mode::SearchSigned).await;
+        let store = Arc::new(TraceStore::open_in_memory().unwrap());
+        let meter = Arc::new(CacheMeter::new(None));
+        f.state = f.state.clone()
+            .with_cache_meter(Some(meter.clone()))
+            .with_trace_store(Some(store.clone()));
+        let mut raw = search(true, stream);
+        raw["system"] = json!([{"type":"text","text":"Long-lived system. ".repeat(160),
+            "cache_control":{"type":"ephemeral","ttl":"1h"}}]);
+        // 1h 系统段在第二轮会被读取，5m 自动断点则随搜索结果向后移动。
+        raw["messages"] = json!([
+            {"role":"user","content":"previous request"},
+            {"role":"assistant","content":"recent answer. ".repeat(40)},
+            {"role":"user","content":"rust"}
+        ]);
+        raw["cache_control"] = json!({"type":"ephemeral","ttl":"5m"});
+        let response = send(&f, stream, false, raw).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_string(response).await;
+        let usage = if stream {
+            let events = parse_sse(&text);
+            events.iter().find(|(e, _)| e == "message_delta").unwrap().1["usage"].clone()
+        } else {
+            serde_json::from_str::<Value>(&text).unwrap()["usage"].take()
+        };
+        assert_eq!(f.calls.load(Ordering::Relaxed), 3);
+        assert_eq!(usage["server_tool_use"]["web_search_requests"], 1);
+        let five = usage["cache_creation"]["ephemeral_5m_input_tokens"].as_u64().unwrap();
+        let hour = usage["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap();
+        assert!(five > 0 && hour > 0, "{usage}");
+        assert_eq!(usage["cache_creation_input_tokens"], five + hour);
+        assert!(usage["cache_read_input_tokens"].as_u64().unwrap() > 0);
+        let (rows, count) = store.query_paged(&TraceQuery { limit: 2, ..Default::default() });
+        assert_eq!(count, 1);
+        assert_eq!(rows[0].cache_creation_1h_tokens, Some(hour));
+        assert_eq!(rows[0].cache_creation_5m_tokens(), Some(five));
+        assert_eq!(rows[0].cache_creation_tokens, five + hour);
+    }
+}
+
+#[tokio::test]
 async fn cache_search_rounds_are_private_until_the_entire_search_succeeds() {
     use crate::anthropic::cache_metering::CacheMeter;
 

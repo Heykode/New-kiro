@@ -48,7 +48,8 @@ use super::types::{
     OutputConfig, Thinking,
 };
 use super::websearch;
-use super::cache_metering::CachePlan;
+use super::cache_metering::{CacheCreation, CachePlan};
+use super::types::MessageUsage;
 
 /// 请求结束时记录用量的钩子
 ///
@@ -210,12 +211,26 @@ pub(crate) struct TraceUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_creation_tokens: u64,
+    pub creation: Option<CacheCreation>,
     pub cache_read_tokens: u64,
     pub credits: f64,
     pub source: UsageSource,
 }
 
 impl TraceUsage {
+    pub(super) fn from_message(usage: MessageUsage, credits: f64, source: UsageSource) -> Self {
+        let tokens = usage.tokens.sanitized();
+        Self {
+            input_tokens: tokens.uncached_input_tokens as u64,
+            output_tokens: tokens.output_tokens as u64,
+            cache_creation_tokens: tokens.cache_write_input_tokens as u64,
+            creation: usage.creation,
+            cache_read_tokens: tokens.cache_read_input_tokens as u64,
+            credits: if credits.is_finite() && credits > 0.0 { credits } else { 0.0 },
+            source,
+        }
+    }
+
     /// 错误早退等无用量场景
     pub fn zero() -> Self {
         Self::default()
@@ -453,6 +468,7 @@ impl RequestTracer {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cache_creation_tokens: usage.cache_creation_tokens,
+            cache_creation_1h_tokens: usage.creation.map(|c| c.ephemeral_1h_input_tokens as u64),
             cache_read_tokens: usage.cache_read_tokens,
             credits: usage.credits,
             first_token_ms,
@@ -2165,19 +2181,11 @@ impl Drop for StreamSettlement {
 
 /// 从 StreamContext 提取用量，转成 trace 行用量（与 record_stream_usage 同源）
 fn stream_trace_usage(ctx: &StreamContext) -> TraceUsage {
-    let (input, cache_creation, cache_read) = ctx.resolved_usage();
-    TraceUsage {
-        input_tokens: input.max(0) as u64,
-        output_tokens: ctx.resolved_output_tokens() as u64,
-        cache_creation_tokens: cache_creation.max(0) as u64,
-        cache_read_tokens: cache_read.max(0) as u64,
-        source: UsageSource::resolve(ctx.provider_token_usage.is_some(), &ctx.cache_usage),
-        credits: if ctx.credits.is_finite() && ctx.credits > 0.0 {
-            ctx.credits
-        } else {
-            0.0
-        },
-    }
+    TraceUsage::from_message(
+        ctx.message_usage(),
+        ctx.credits,
+        UsageSource::resolve(ctx.provider_token_usage.is_some(), &ctx.cache_usage),
+    )
 }
 
 pub(crate) enum NonStreamExecutionError {
@@ -2776,18 +2784,7 @@ async fn execute_non_stream_request_inner(
             let message = err.message();
             if let Some(usage) = provider_token_usage {
                 let usage = usage.sanitized();
-                let trace_usage = TraceUsage {
-                    input_tokens: usage.uncached_input_tokens as u64,
-                    output_tokens: usage.output_tokens as u64,
-                    cache_creation_tokens: usage.cache_write_input_tokens as u64,
-                    cache_read_tokens: usage.cache_read_input_tokens as u64,
-                    credits: if credits.is_finite() && credits > 0.0 {
-                        credits
-                    } else {
-                        0.0
-                    },
-                    source: UsageSource::Provider,
-                };
+                let trace_usage = TraceUsage::from_message(usage.into(), credits, UsageSource::Provider);
                 hook.record(
                     credential_id,
                     usage.uncached_input_tokens,
@@ -2860,17 +2857,15 @@ async fn execute_non_stream_request_inner(
                 provider_token_usage,
             );
 
-        let mut usage_json = json!({
-            "input_tokens": final_input_tokens,
-            "output_tokens": output_tokens,
-            "cache_creation_input_tokens": cache_creation_tokens,
-            "cache_read_input_tokens": cache_read_tokens
-        });
-        if let Some(m) = &metering {
-            usage_json["credit_usage"] = json!(m.usage);
-            usage_json["credit_unit"] = json!(m.unit);
-            usage_json["credit_unit_plural"] = json!(m.unit_plural);
-        }
+        let message_usage = MessageUsage {
+            tokens: TokenUsage {
+                uncached_input_tokens: final_input_tokens,
+                output_tokens,
+                cache_write_input_tokens: cache_creation_tokens,
+                cache_read_input_tokens: cache_read_tokens,
+            },
+            creation: cache_usage.creation_breakdown(cache_creation_tokens, provider_token_usage.is_some()),
+        };
         let mut response_body = json!({
             "id": format!("msg_{}", Uuid::new_v4().to_string().replace('-', "")),
             "type": "message",
@@ -2879,7 +2874,7 @@ async fn execute_non_stream_request_inner(
             "model": model,
             "stop_reason": stop_reason,
             "stop_sequence": null,
-            "usage": usage_json
+            "usage": message_usage.to_json(metering.as_ref())
         });
         if let Some(ref info) = refusal_info {
             tracer.set_refusal_detail(
@@ -2933,18 +2928,11 @@ async fn execute_non_stream_request_inner(
             violation.then_some(if missing_call { outcome::STREAM_INTERRUPTED } else { outcome::BAD_REQUEST }),
             problem,
             None,
-            TraceUsage {
-                input_tokens: final_input_tokens.max(0) as u64,
-                output_tokens: output_tokens.max(0) as u64,
-                cache_creation_tokens: cache_creation_tokens.max(0) as u64,
-                cache_read_tokens: cache_read_tokens.max(0) as u64,
-                credits: if credits.is_finite() && credits > 0.0 {
-                    credits
-                } else {
-                    0.0
-                },
-                source: UsageSource::resolve(provider_token_usage.is_some(), &cache_usage),
-            },
+            TraceUsage::from_message(
+                message_usage,
+                credits,
+                UsageSource::resolve(provider_token_usage.is_some(), &cache_usage),
+            ),
         );
         if let Some(message) = problem {
             return Err(NonStreamExecutionError::Response((StatusCode::BAD_GATEWAY,
@@ -3875,6 +3863,10 @@ mod tests {
                 input_tokens: 101,
                 output_tokens: 23,
                 cache_creation_tokens: 7,
+                creation: Some(CacheCreation {
+                    ephemeral_5m_input_tokens: 2,
+                    ephemeral_1h_input_tokens: 5,
+                }),
                 cache_read_tokens: 89,
                 credits: 0.25,
                 source: UsageSource::Simulated,
@@ -3902,6 +3894,8 @@ mod tests {
         assert_eq!(record.input_tokens, 101);
         assert_eq!(record.output_tokens, 23);
         assert_eq!(record.cache_creation_tokens, 7);
+        assert_eq!(record.cache_creation_1h_tokens, Some(5));
+        assert_eq!(record.cache_creation_5m_tokens(), Some(2));
         assert_eq!(record.cache_read_tokens, 89);
         assert_eq!(record.credits, 0.25);
     }
@@ -4643,6 +4637,7 @@ mod tests {
             cache_read: 25,
             cache_covered_est: 50,
             prompt_total_est: 100,
+            covered_1h_est: 0,
         };
         let provider = TokenUsage {
             uncached_input_tokens: 3,
@@ -4663,6 +4658,7 @@ mod tests {
             cache_read: 25,
             cache_covered_est: 50,
             prompt_total_est: 100,
+            covered_1h_est: 0,
         };
 
         // context 80 - output 9 = 71，再按 50/100 分摊：35 / 18 / 18。

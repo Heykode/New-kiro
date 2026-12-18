@@ -760,6 +760,9 @@ export interface TraceRecord {
   outputTokens?: number
   /** 缓存创建 token */
   cacheCreationTokens?: number
+  /** 创建总量的时长明细；历史记录或上游未提供拆分时为空。 */
+  cacheCreation5mTokens?: number | null
+  cacheCreation1hTokens?: number | null
   /** 缓存读取 token */
   cacheReadTokens?: number
   /** 总 token = input + output + cache_creation + cache_read */

@@ -2149,6 +2149,8 @@ pub async fn list_traces(
                 "inputTokens": r.input_tokens,
                 "outputTokens": r.output_tokens,
                 "cacheCreationTokens": r.cache_creation_tokens,
+                "cacheCreation5mTokens": r.cache_creation_5m_tokens(),
+                "cacheCreation1hTokens": r.cache_creation_1h_tokens,
                 "cacheReadTokens": r.cache_read_tokens,
                 "totalTokens": r.input_tokens + r.output_tokens + r.cache_creation_tokens + r.cache_read_tokens,
                 "credits": r.credits,

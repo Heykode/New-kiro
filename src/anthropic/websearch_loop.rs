@@ -45,7 +45,7 @@ use super::handlers::{
     map_provider_error,
 };
 use super::stream::{CompletedToolUse, REFUSAL_STOP_REASON, SseEvent};
-use super::types::{ErrorResponse, Message, MessagesRequest};
+use super::types::{ErrorResponse, Message, MessageUsage, MessagesRequest};
 use super::websearch::{self, SearchOutcome};
 use crate::model::config::ToolCompatibilityMode;
 
@@ -1027,7 +1027,7 @@ pub(super) struct WebSearchUsageSettlement {
     hook: UsageRecordHook,
     tracer: Option<Arc<RequestTracer>>,
     credential_id: u64,
-    usage: TokenUsage,
+    usage: MessageUsage,
     credits: f64,
     settled: bool,
     /// 多轮聚合后的 usage 来源：全部轮次都有上游精确值才算 provider；任一轮
@@ -1041,7 +1041,7 @@ impl WebSearchUsageSettlement {
             hook,
             tracer: Some(tracer),
             credential_id: 0,
-            usage: TokenUsage::default(),
+            usage: MessageUsage::default(),
             credits: 0.0,
             settled: false,
             source: UsageSource::Unknown,
@@ -1054,18 +1054,18 @@ impl WebSearchUsageSettlement {
             hook,
             tracer: None,
             credential_id: 0,
-            usage: TokenUsage::default(),
+            usage: MessageUsage::default(),
             credits: 0.0,
             settled: false,
             source: UsageSource::Unknown,
         }
     }
 
-    fn add(&mut self, credential_id: u64, usage: TokenUsage, credits: f64) {
+    fn add(&mut self, credential_id: u64, usage: impl Into<MessageUsage>, credits: f64) {
         if credential_id != 0 {
             self.credential_id = credential_id;
         }
-        self.usage = self.usage.saturating_add(usage);
+        self.usage.add_round(usage.into());
         if credits.is_finite() && credits > 0.0 {
             self.credits += credits;
         }
@@ -1082,10 +1082,6 @@ impl WebSearchUsageSettlement {
         };
     }
 
-    fn usage(&self) -> TokenUsage {
-        self.usage.sanitized()
-    }
-
     pub(super) fn observe_direct_event(&self, event: &SseEvent) {
         if let Some(tracer) = &self.tracer {
             tracer.mark_first_content(std::slice::from_ref(event));
@@ -1096,7 +1092,7 @@ impl WebSearchUsageSettlement {
         if let Some(tracer) = &self.tracer {
             tracer.set_stop_reason(stop_reason);
         }
-        self.usage.output_tokens = output_tokens;
+        self.usage.tokens.output_tokens = output_tokens;
         self.finish("success", "success", None, None);
     }
 
@@ -1129,19 +1125,17 @@ impl WebSearchUsageSettlement {
         record_aggregated_usage(
             &self.hook,
             self.credential_id,
-            self.usage,
+            self.usage.tokens,
             self.credits,
             usage_status,
         );
         if let Some(tracer) = &self.tracer {
-            finalize_aggregated_trace(
-                tracer,
+            tracer.finalize(
                 trace_status,
                 error_type,
                 error_message,
-                self.usage,
-                self.credits,
-                self.source,
+                None,
+                TraceUsage::from_message(self.usage, self.credits, self.source),
             );
         }
         self.settled = true;
@@ -1340,17 +1334,11 @@ impl WebSearchSseEmitter {
         content: Vec<Value>,
         stop_reason: &str,
         matched: Option<&str>,
-        token_usage: TokenUsage,
+        token_usage: MessageUsage,
         thinking: &str,
         metering: Option<&MeteringEvent>,
     ) -> bool {
-        let token_usage = token_usage.sanitized();
-        let mut usage = json!({
-            "input_tokens": token_usage.uncached_input_tokens,
-            "output_tokens": token_usage.output_tokens,
-            "cache_creation_input_tokens": token_usage.cache_write_input_tokens,
-            "cache_read_input_tokens": token_usage.cache_read_input_tokens
-        });
+        let mut usage = token_usage.to_json(metering);
         add_search_usage(&mut usage, &content);
         let content = without_web_search_presentation(content);
         let (mut events, next_index) = build_sse_content_events(&content, self.next_block_index);
@@ -1370,11 +1358,6 @@ impl WebSearchSseEmitter {
             self.send(event).await;
         }
 
-        if let Some(metering) = metering {
-            usage["credit_usage"] = json!(metering.usage);
-            usage["credit_unit"] = json!(metering.unit);
-            usage["credit_unit_plural"] = json!(metering.unit_plural);
-        }
         let mut message_delta = json!({
             "type": "message_delta",
             "delta": {"stop_reason": stop_reason, "stop_sequence": matched},
@@ -1609,40 +1592,6 @@ async fn execute_web_search(
         emitter.complete_search(pending, &result).await;
     }
     Ok(result)
-}
-
-fn aggregated_trace_usage(usage: TokenUsage, credits: f64, source: UsageSource) -> TraceUsage {
-    let usage = usage.sanitized();
-    TraceUsage {
-        input_tokens: usage.uncached_input_tokens as u64,
-        output_tokens: usage.output_tokens as u64,
-        cache_creation_tokens: usage.cache_write_input_tokens as u64,
-        cache_read_tokens: usage.cache_read_input_tokens as u64,
-        credits: if credits.is_finite() && credits > 0.0 {
-            credits
-        } else {
-            0.0
-        },
-        source,
-    }
-}
-
-fn finalize_aggregated_trace(
-    tracer: &RequestTracer,
-    status: &str,
-    error_type: Option<&str>,
-    error_message: Option<&str>,
-    usage: TokenUsage,
-    credits: f64,
-    source: UsageSource,
-) {
-    tracer.finalize(
-        status,
-        error_type,
-        error_message,
-        None,
-        aggregated_trace_usage(usage, credits, source),
-    );
 }
 
 /// web_search 循环中的拒答自动回退上下文
@@ -1924,12 +1873,21 @@ async fn run_web_search_loop_inner(
                     return failure.response;
                 }
             };
+            let cache = cache_plan.usage();
             let (round_usage, usage_source) =
-                round.resolved_token_usage(round_fallback_input_tokens, cache_plan.usage());
+                round.resolved_token_usage(round_fallback_input_tokens, cache);
+            // 各轮的前缀和命中量不同，先分时长再累加，不能拿最后一轮拆整笔写入。
+            let usage = MessageUsage {
+                tokens: round_usage,
+                creation: cache.creation_breakdown(
+                    round_usage.cache_write_input_tokens,
+                    round.provider_token_usage.is_some(),
+                ),
+            };
             if round.provider_token_usage.is_some() {
                 cache_plan.discard_attempt();
             }
-            settlement.add(credential_id, round_usage, round.credits);
+            settlement.add(credential_id, usage, round.credits);
             settlement.note_source(usage_source);
             // 跨 round 保留最近一次 meteringEvent 的单位字段；最终响应中的 usage
             // 会替换为 settlement 累计的所有模型调用费用。
@@ -2241,7 +2199,7 @@ async fn run_web_search_loop_inner(
                 }
             }
         }
-        let final_usage = settlement.usage();
+        let final_usage = settlement.usage;
         let final_metering = settlement.response_metering(latest_metering.as_ref());
         use crate::admin::trace_db::returned_thinking_mode as rtm;
         let mode = match (native_thinking_chars, thinking_output) {
@@ -2310,30 +2268,17 @@ async fn run_web_search_loop_inner(
 /// unknown top-level fields and thus never replay an unsigned thinking block
 /// upstream, while the Responses translator picks it up for codex's
 /// reasoning-summary display.
-pub(crate) fn render_json(
+pub(super) fn render_json(
     model: &str,
     content: Vec<Value>,
     stop_reason: &str,
     matched: Option<&str>,
-    token_usage: TokenUsage,
+    token_usage: impl Into<MessageUsage>,
     thinking: &str,
     metering: Option<&MeteringEvent>,
 ) -> Response {
-    let token_usage = token_usage.sanitized();
-    let mut usage = json!({
-        "input_tokens": token_usage.uncached_input_tokens,
-        "output_tokens": token_usage.output_tokens,
-        "cache_creation_input_tokens": token_usage.cache_write_input_tokens,
-        "cache_read_input_tokens": token_usage.cache_read_input_tokens
-    });
+    let mut usage = token_usage.into().to_json(metering);
     add_search_usage(&mut usage, &content);
-    // 透传上游 meteringEvent 的 credit_* 字段，让客户端拿到与 Kiro 后端口径
-    // 一致的计费元数据；只在收到过 meteringEvent 时才追加。
-    if let Some(m) = metering {
-        usage["credit_usage"] = json!(m.usage);
-        usage["credit_unit"] = json!(m.unit);
-        usage["credit_unit_plural"] = json!(m.unit_plural);
-    }
     let mut body = json!({
         "id": format!("msg_{}", Uuid::new_v4().to_string().replace('-', "")),
         "type": "message",
@@ -2690,7 +2635,8 @@ mod tests {
                     output_tokens: 5,
                     cache_read_input_tokens: 7,
                     cache_write_input_tokens: 4,
-                },
+                }
+                .into(),
                 "search reasoning",
                 Some(&metering),
             )
@@ -3821,6 +3767,7 @@ mod tests {
             cache_read: 50,
             cache_covered_est: 80,
             prompt_total_est: 100,
+            covered_1h_est: 0,
         };
         let (provider_usage, provider_source) = provider_round.resolved_token_usage(888, simulated);
         assert_eq!(provider_source, UsageSource::Provider);
@@ -3910,6 +3857,7 @@ mod tests {
             cache_read: 60,
             cache_covered_est: 80,
             prompt_total_est: 100,
+            covered_1h_est: 0,
         };
 
         let (usage, source) = round.resolved_token_usage(999, cache_usage);
@@ -4074,6 +4022,42 @@ mod tests {
     }
 
     #[test]
+    fn cache_creation_ttl_search_does_not_infer_provider_writes() {
+        let simulated = |hour, five| MessageUsage {
+            tokens: TokenUsage {
+                cache_write_input_tokens: hour + five,
+                ..Default::default()
+            },
+            creation: Some(super::super::cache_metering::CacheCreation {
+                ephemeral_1h_input_tokens: hour,
+                ephemeral_5m_input_tokens: five,
+            }),
+        };
+        let provider: MessageUsage = TokenUsage {
+            cache_write_input_tokens: 41,
+            ..Default::default()
+        }.into();
+        let mut known = MessageUsage::default();
+        known.add_round(simulated(45, 3));
+        known.add_round(TokenUsage::default().into());
+        known.add_round(simulated(0, 17));
+        assert_eq!(known.to_json(None)["cache_creation"], json!({
+            "ephemeral_1h_input_tokens": 45, "ephemeral_5m_input_tokens": 20
+        }));
+        for rounds in [[known, provider], [provider, known]] {
+            let mut total = MessageUsage::default();
+            for round in rounds {
+                total.add_round(round);
+            }
+            assert_eq!(total.tokens.cache_write_input_tokens, 106);
+            assert!(total.to_json(None).get("cache_creation").is_none());
+        }
+        known.add_round(simulated(i32::MAX, 0));
+        assert_eq!(known.tokens.cache_write_input_tokens, i32::MAX);
+        assert!(known.creation.is_none());
+    }
+
+    #[test]
     fn settlement_source_marks_any_simulated_round_as_simulated() {
         let hook = UsageRecordHook {
             routing_group: None,
@@ -4095,13 +4079,14 @@ mod tests {
 
     #[test]
     fn aggregated_trace_usage_matches_websearch_usage_and_sanitizes_values() {
-        let trace = aggregated_trace_usage(
+        let trace = TraceUsage::from_message(
             TokenUsage {
                 uncached_input_tokens: 3,
                 output_tokens: 5,
                 cache_read_input_tokens: 7,
                 cache_write_input_tokens: 4,
-            },
+            }
+            .into(),
             0.125,
             UsageSource::Provider,
         );
@@ -4112,13 +4097,14 @@ mod tests {
         assert_eq!(trace.credits, 0.125);
         assert_eq!(trace.source, UsageSource::Provider);
 
-        let sanitized = aggregated_trace_usage(
+        let sanitized = TraceUsage::from_message(
             TokenUsage {
                 uncached_input_tokens: -1,
                 output_tokens: -2,
                 cache_read_input_tokens: -3,
                 cache_write_input_tokens: -4,
-            },
+            }
+            .into(),
             f64::NAN,
             UsageSource::None,
         );
@@ -4224,7 +4210,7 @@ mod tests {
             content.clone(),
             "end_turn",
             None,
-            settlement.usage(),
+            settlement.usage,
             "",
             Some(&metering),
         );
@@ -4240,7 +4226,7 @@ mod tests {
             "gpt-5.6-sol",
             content,
             "end_turn",
-            settlement.usage(),
+            settlement.usage.tokens,
             Some(&metering),
         );
         let delta = events

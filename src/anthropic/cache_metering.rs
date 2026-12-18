@@ -120,9 +120,71 @@ pub struct CacheUsage {
     pub cache_covered_est: i32,
     /// 整个 prompt 的 estimate token 总量（比例分摊的分母）。
     pub prompt_total_est: i32,
+    /// 最深 1h 断点覆盖的前缀长度（含已命中部分），与 cache_read 使用相同口径。
+    pub covered_1h_est: i32,
+}
+
+/// 仅对已知时长的创建量提供明细。两项是创建总量的子集，不另计入总输入。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct CacheCreation {
+    pub ephemeral_5m_input_tokens: i32,
+    pub ephemeral_1h_input_tokens: i32,
+}
+
+impl CacheCreation {
+    /// 搜索按轮累计；任何一轮的正数写入缺少时长或总量溢出，都不能给出完整拆分。
+    pub(super) fn merge(
+        left: Option<Self>,
+        left_total: i32,
+        right: Option<Self>,
+        right_total: i32,
+    ) -> Option<Self> {
+        if left_total == 0 && right_total == 0 {
+            return left.or(right);
+        }
+        if left_total == 0 {
+            return right;
+        }
+        if right_total == 0 {
+            return left;
+        }
+        let total = left_total.checked_add(right_total)?;
+        let one_hour = left?.ephemeral_1h_input_tokens + right?.ephemeral_1h_input_tokens;
+        Some(Self {
+            ephemeral_5m_input_tokens: total - one_hour,
+            ephemeral_1h_input_tokens: one_hour,
+        })
+    }
 }
 
 impl CacheUsage {
+    /// 只拆分本地估计出的最终写入量。上游 tokenUsage 只有总数，不能套用本地 TTL。
+    pub(super) fn creation_breakdown(
+        &self,
+        creation: i32,
+        provider_supplied: bool,
+    ) -> Option<CacheCreation> {
+        if provider_supplied || self.cache_covered_est <= 0 {
+            return None;
+        }
+        if creation <= 0 {
+            return Some(CacheCreation::default());
+        }
+        // resolve_breakpoints 已保证所有 1h 段都排在 5m 之前。扣除最长命中前缀后，
+        // 取最深 1h 断点即可得到逐段累加的结果，不会把已读前缀再当成新写入。
+        let written = i64::from(self.cache_covered_est) - i64::from(self.cache_read);
+        if written <= 0 {
+            return None;
+        }
+        let hour = (i64::from(self.covered_1h_est) - i64::from(self.cache_read)).clamp(0, written);
+        // 只对一档做整数四舍五入，另一档取余，包含保留 1 个普通输入 token 后的修正。
+        let five = ((i64::from(creation) * (written - hour) + written / 2) / written) as i32;
+        Some(CacheCreation {
+            ephemeral_5m_input_tokens: five,
+            ephemeral_1h_input_tokens: creation - five,
+        })
+    }
+
     /// 按真实 total 口径把 prompt 拆成三个互斥的部分，返回
     /// `(input_tokens, cache_creation, cache_read)`，相加严格 == `total_real`。
     ///
@@ -1513,6 +1575,9 @@ impl CacheProfile {
         let now = now_secs();
         let inner = cache.inner.lock();
         for (range, tokens, ttl) in &self.ranges {
+            if *ttl == MAX_TTL_SECS {
+                attempt.usage.covered_1h_est = (*tokens).min(i32::MAX as u32) as i32;
+            }
             let window = &hashes[range.clone()];
             let mut outcome = LookupOutcome::Absent;
             // 同一请求内，只有已接受的前一轮可供下一轮读取；本轮的不同断点彼此不可见。
@@ -2090,6 +2155,7 @@ mod tests {
             cache_read: 30,
             cache_covered_est: 80,
             prompt_total_est: 100,
+            covered_1h_est: 0,
         };
         let (input, creation, read) = u.split_against_total(1000);
         assert_eq!(input + creation + read, 1000);
@@ -2105,6 +2171,7 @@ mod tests {
             cache_read: 0,
             cache_covered_est: 100,
             prompt_total_est: 100,
+            covered_1h_est: 0,
         };
         let (input, creation, read) = u.split_against_total(94_000);
         assert_eq!(input, 1);
@@ -2114,6 +2181,7 @@ mod tests {
             cache_read: 100,
             cache_covered_est: 100,
             prompt_total_est: 100,
+            covered_1h_est: 0,
         };
         let (input, creation, read) = hit.split_against_total(94_000);
         assert_eq!(input, 1);
@@ -2130,6 +2198,7 @@ mod tests {
             cache_read: 0,
             cache_covered_est: 0,
             prompt_total_est: 100,
+            covered_1h_est: 0,
         };
         assert_eq!(u.split_against_total(500), (500, 0, 0));
     }
@@ -2837,6 +2906,30 @@ mod tests {
     }
 
     #[test]
+    fn cache_creation_split_only_counts_new_segments_after_scaling() {
+        let mut usage = CacheUsage {
+            cache_covered_est: 100,
+            prompt_total_est: 100,
+            covered_1h_est: 60,
+            cache_read: 20,
+        };
+        // 命中前 20，新增 1h 和 5m 各 40。换算后还有为普通输入留 1 的修正。
+        for total in [1, 2, 3, 77, 108, 999, i32::MAX] {
+            let (input, write, read) = usage.split_against_total(total);
+            let detail = usage.creation_breakdown(write, false).unwrap();
+            assert_eq!(detail.ephemeral_1h_input_tokens, write / 2);
+            assert_eq!(detail.ephemeral_5m_input_tokens, write - write / 2);
+            assert_eq!(input + read + write, total);
+        }
+        usage.cache_read = 70;
+        let detail = usage.creation_breakdown(30, false).unwrap();
+        assert_eq!(detail.ephemeral_1h_input_tokens, 0);
+        assert_eq!(detail.ephemeral_5m_input_tokens, 30);
+        assert_eq!(usage.creation_breakdown(30, true), None);
+        assert_eq!(CacheUsage::default().creation_breakdown(0, false), None);
+    }
+
+    #[test]
     fn mixed_ttl_independent_expiry_and_renewal() {
         // 5m 与 1h 独立记录 TTL，独立过期与滑动续期
         use super::super::types::{CacheControl, Message, MessagesRequest, SystemMessage};
@@ -2876,6 +2969,9 @@ mod tests {
 
         let u1 = compute_cache_usage_sync(&cache, &req, 1);
         assert_eq!(u1.cache_read, 0);
+        let cold = u1.creation_breakdown(u1.cache_covered_est, false).unwrap();
+        assert_eq!(cold.ephemeral_1h_input_tokens, estimate_tokens(&sys_text));
+        assert_eq!(cold.ephemeral_5m_input_tokens, estimate_tokens(&u1_text));
 
         // 模拟 350 秒后：5m 断点过期（300s），1h 断点仍然有效（3600s）
         {
@@ -2888,6 +2984,9 @@ mod tests {
         // 再次请求
         let u2 = compute_cache_usage_sync(&cache, &req, 1);
         let sys_tokens = estimate_tokens(&sys_text) as i32;
+        let renewed = u2.creation_breakdown(u2.cache_covered_est - u2.cache_read, false).unwrap();
+        assert_eq!(renewed.ephemeral_1h_input_tokens, 0);
+        assert_eq!(renewed.ephemeral_5m_input_tokens, cold.ephemeral_5m_input_tokens);
         assert_eq!(
             u2.cache_read, sys_tokens,
             "350 秒后 5m 消息段过期 miss，但 1h 的 system 段必须仍命中并续期"
@@ -4318,6 +4417,7 @@ mod tests {
             cache_read: 100_000,
             cache_covered_est: 100_000,
             prompt_total_est: 101_000,
+            covered_1h_est: 0,
         };
 
         let (input, creation, read) = usage.split_against_total(101_000);

@@ -23,6 +23,66 @@ async fn send(state: AppState, cc: bool, raw: Value) -> Response {
     }
 }
 
+async fn final_usage(response: Response, stream: bool) -> Value {
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = body_string(response).await;
+    if stream {
+        let (_, mut delta) = parse_sse(&text)
+            .into_iter()
+            .find(|(event, _)| event == "message_delta")
+            .expect("missing final usage");
+        delta["usage"].take()
+    } else {
+        serde_json::from_str::<Value>(&text).unwrap()["usage"].take()
+    }
+}
+
+#[tokio::test]
+async fn cache_creation_ttl_matches_json_sse_and_trace_on_both_routes() {
+    for cc in [false, true] {
+        for stream in [false, true] {
+            let f = fixture(Mode::NoProviderUsage).await;
+            for ttl in ["5m", "1h", "mixed"] {
+                let store = Arc::new(TraceStore::open_in_memory().unwrap());
+                let state = f.state.clone()
+                    .with_cache_meter(Some(Arc::new(CacheMeter::new(None))))
+                    .with_trace_store(Some(store.clone()));
+                let mut raw = prompt(stream);
+                if ttl != "5m" {
+                    raw["system"][0]["cache_control"]["ttl"] = json!("1h");
+                }
+                if ttl == "mixed" {
+                    raw["system"].as_array_mut().unwrap().push(json!({
+                        "type":"text", "text":"New short-lived context. ".repeat(80),
+                        "cache_control":{"type":"ephemeral","ttl":"5m"}
+                    }));
+                }
+                let usage = final_usage(send(state.clone(), cc, raw.clone()).await, stream).await;
+                let write = usage["cache_creation_input_tokens"].as_u64().unwrap();
+                let split = &usage["cache_creation"];
+                let five = split["ephemeral_5m_input_tokens"].as_u64().unwrap();
+                let hour = split["ephemeral_1h_input_tokens"].as_u64().unwrap();
+                assert_eq!(five + hour, write);
+                assert_eq!(five > 0, ttl != "1h");
+                assert_eq!(hour > 0, ttl != "5m");
+                let (rows, count) = store.query_paged(&TraceQuery {
+                    limit: 2,
+                    ..Default::default()
+                });
+                assert_eq!(count, 1);
+                assert_eq!(rows[0].cache_creation_5m_tokens(), Some(five));
+                assert_eq!(rows[0].cache_creation_1h_tokens, Some(hour));
+                let warm = final_usage(send(state, cc, raw).await, stream).await;
+                assert_eq!(warm["cache_read_input_tokens"], write);
+                assert_eq!(warm["cache_creation_input_tokens"], 0);
+                assert_eq!(warm["cache_creation"], json!({
+                    "ephemeral_5m_input_tokens":0, "ephemeral_1h_input_tokens":0
+                }));
+            }
+        }
+    }
+}
+
 async fn measured(state: &AppState, cc: bool, stream: bool) -> (u64, u64, u64) {
     let store = Arc::new(TraceStore::open_in_memory().unwrap());
     let state = state.clone().with_trace_store(Some(store.clone()));
@@ -186,6 +246,11 @@ async fn cache_never_overrides_provider_measurements() {
     let state = f.state.clone().with_cache_meter(Some(meter.clone()));
     for stream in [false, true] {
         assert_eq!(measured(&state, false, stream).await, (1, 3, 2));
+        let mut raw = prompt(stream);
+        raw["system"][0]["cache_control"]["ttl"] = json!("1h");
+        let usage = final_usage(send(state.clone(), true, raw).await, stream).await;
+        assert_eq!(usage["cache_creation_input_tokens"], 2);
+        assert!(usage.get("cache_creation").is_none());
     }
     assert_eq!(meter.len(), 0);
     assert!(meter.stats_total().is_all_zero());

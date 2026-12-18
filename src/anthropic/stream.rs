@@ -8,6 +8,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::kiro::model::events::{Event, MeteringEvent, TokenUsage};
+use super::types::MessageUsage;
 
 /// 上游内容过滤拦截（`metadataEvent.stopReason = CONTENT_FILTERED`）映射到的
 /// Anthropic `stop_reason`。一经设置即为终态，后续事件不得覆盖。
@@ -1490,12 +1491,9 @@ impl SseStateManager {
     }
 
     /// 生成最终事件序列
-    pub fn generate_final_events(
+    pub(super) fn generate_final_events(
         &mut self,
-        input_tokens: i32,
-        output_tokens: i32,
-        cache_creation_input_tokens: i32,
-        cache_read_input_tokens: i32,
+        usage: MessageUsage,
         metering: Option<&MeteringEvent>,
     ) -> Vec<SseEvent> {
         let mut events = Vec::new();
@@ -1517,19 +1515,7 @@ impl SseStateManager {
         // 发送 message_delta
         if !self.message_delta_sent {
             self.message_delta_sent = true;
-            let mut usage_json = json!({
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "cache_creation_input_tokens": cache_creation_input_tokens,
-                "cache_read_input_tokens": cache_read_input_tokens
-            });
-            // 透传上游 meteringEvent 的 credit_* 字段，让客户端拿到与 Kiro
-            // 后端口径一致的计费元数据；只在收到过 meteringEvent 时才追加。
-            if let Some(m) = metering {
-                usage_json["credit_usage"] = json!(m.usage);
-                usage_json["credit_unit"] = json!(m.unit);
-                usage_json["credit_unit_plural"] = json!(m.unit_plural);
-            }
+            let usage_json = usage.to_json(metering);
             let stop_reason = self.get_stop_reason();
             let mut delta_json = json!({
                 "stop_reason": stop_reason,
@@ -1726,6 +1712,19 @@ impl StreamContext {
             .map(|usage| usage.sanitized().output_tokens)
             .unwrap_or(self.output_tokens)
             .max(0)
+    }
+
+    pub(super) fn message_usage(&self) -> MessageUsage {
+        let (input, write, read) = self.resolved_usage();
+        MessageUsage {
+            tokens: TokenUsage {
+                uncached_input_tokens: input,
+                output_tokens: self.resolved_output_tokens(),
+                cache_write_input_tokens: write,
+                cache_read_input_tokens: read,
+            },
+            creation: self.cache_usage.creation_breakdown(write, self.provider_token_usage.is_some()),
+        }
     }
 
     /// 工具调用 JSON 错误信息（非法 / 半截）。上层据此把本次请求记为 error、
@@ -2867,15 +2866,11 @@ impl StreamContext {
         }
 
         // 精确 metadata 真值优先；缺失时才使用 contextUsage/估算回退。
-        let (final_input_tokens, cache_creation, cache_read) = self.resolved_usage();
-        let final_output_tokens = self.resolved_output_tokens();
+        let usage = self.message_usage();
 
         // 生成最终事件（message_delta + message_stop）
         events.extend(self.state_manager.generate_final_events(
-            final_input_tokens,
-            final_output_tokens,
-            cache_creation,
-            cache_read,
+            usage,
             self.metering.as_ref(),
         ));
 
@@ -5854,7 +5849,9 @@ mod tests {
     fn test_generate_final_events_omits_credit_fields_without_metering() {
         // 没有 meteringEvent 时不应在 usage 里写 credit_* 字段。
         let mut manager = SseStateManager::new();
-        let events = manager.generate_final_events(10, 5, 0, 0, None);
+        let events = manager.generate_final_events(TokenUsage {
+            uncached_input_tokens: 10, output_tokens: 5, ..Default::default()
+        }.into(), None);
         let delta = events
             .iter()
             .find(|e| e.event == "message_delta")
@@ -5869,7 +5866,9 @@ mod tests {
     fn test_generate_final_events_carries_credit_fields_when_metering_present() {
         let mut manager = SseStateManager::new();
         let metering = parse_metering(r#"{"unit":"credit","unitPlural":"credits","usage":0.75}"#);
-        let events = manager.generate_final_events(10, 5, 0, 0, Some(&metering));
+        let events = manager.generate_final_events(TokenUsage {
+            uncached_input_tokens: 10, output_tokens: 5, ..Default::default()
+        }.into(), Some(&metering));
         let delta = events
             .iter()
             .find(|e| e.event == "message_delta")
@@ -5993,6 +5992,7 @@ mod tests {
             cache_read: 25,
             cache_covered_est: 50,
             prompt_total_est: 100,
+            covered_1h_est: 0,
         };
 
         let _ = ctx.process_kiro_event(&Event::Metadata(MetadataEvent {
@@ -6039,6 +6039,7 @@ mod tests {
             cache_read: 25,
             cache_covered_est: 50,
             prompt_total_est: 100,
+            covered_1h_est: 0,
         };
 
         // context 80 - output 9 = 71；按 cache_covered_est/prompt_total_est = 50/100
@@ -6073,6 +6074,7 @@ mod tests {
                 cache_read: 25,
                 cache_covered_est: 50,
                 prompt_total_est: 100,
+                covered_1h_est: 0,
             };
             ctx.resolved_usage()
         };
