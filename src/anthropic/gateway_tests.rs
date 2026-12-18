@@ -50,6 +50,7 @@ enum Mode {
     SearchAfterInvalidInput,
     SearchSigned,
     SearchGated,
+    SearchParagraphs,
     SearchToolError,
     ReviewSuspended,
     ReviewRepetition,
@@ -62,6 +63,7 @@ enum Mode {
     InvalidFrame,
     Empty,
     Tools,
+    NativeCall(&'static str, &'static str, bool),
     SignedTool,
     ToolStop(&'static str, &'static str),
     ReplayedTool(&'static str),
@@ -571,11 +573,11 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
             if let Some(value) = parsed_body.clone() { seen_bodies.lock().push(value); }
             connections.lock().insert(peer);
             if headers.get("connection").is_some_and(|v| v == "close") { close.fetch_add(1, Ordering::Relaxed); }
-            if matches!(mode, Mode::SearchSigned | Mode::SearchGated | Mode::SearchToolError) {
+            if matches!(mode, Mode::SearchSigned | Mode::SearchGated | Mode::SearchToolError | Mode::SearchParagraphs) {
                 let request = parsed_body.as_ref().unwrap();
                 if request["method"] == "tools/call" {
                     let results = json!({"results":[
-                        {"url":"https://www.example.org/a","title":"Reference","snippet":"verified evidence"},
+                        {"url":"https://www.example.org/a","title":"Reference","snippet":if matches!(mode, Mode::SearchParagraphs) {"苹果产自山东。香蕉产自海南。Rust 1.90 ships today."} else {"verified evidence"}},
                         {"url":"https://blocked.example.org/a","title":"Forbidden","snippet":"blocked evidence"},
                         {"url":"https://fakeexample.org/a","title":"Impostor","domain":"example.org"}
                     ]});
@@ -586,6 +588,13 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                     }).to_string()));
                 }
                 let first = calls.load(Ordering::Relaxed) == 1;
+                if matches!(mode, Mode::SearchParagraphs) && !first {
+                    let mut bytes = Vec::new();
+                    for text in ["海南香蕉。[来源](https://www.examp", "le.org/a)\n", "Rust ships today. [source](https://www.example.org/a)"] {
+                        bytes.extend(frame("assistantResponseEvent", json!({"content":text})));
+                    }
+                    return Response::new(Body::from(bytes));
+                }
                 if matches!(mode, Mode::SearchGated) && !first {
                     let chunks = stream::once(async {
                         Ok::<_, Infallible>(frame("assistantResponseEvent", json!({"content":"搜索答案 🌏"})))
@@ -812,6 +821,11 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                     }
                 }
                 return Response::new(Body::from(bytes));
+            }
+            if let Mode::NativeCall(name, input, stop) = mode {
+                return Response::new(Body::from(frame("toolUseEvent",json!({
+                    "name":name, "toolUseId":"fixture_native_call", "input":input, "stop":stop
+                }))));
             }
             if let Mode::ToolStop(reason, text) = mode {
                 let mut bytes = Vec::new();

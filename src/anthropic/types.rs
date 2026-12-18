@@ -186,6 +186,7 @@ pub struct Metadata {
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 pub struct MessagesRequest {
+    pub stop_sequences: Option<Vec<String>>,
     pub model: String,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: i32,

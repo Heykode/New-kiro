@@ -399,3 +399,49 @@ async fn only_explicit_verified_search_links_become_citations() {
         assert_eq!(citations[0]["cited_text"], "verified evidence");
     }
 }
+
+#[tokio::test]
+async fn search_stop_sequences_apply_only_to_the_visible_answer() {
+    for stream in [false, true] {
+        for mixed in [false, true] {
+            let f = fixture(Mode::SearchParagraphs).await;
+            let mut payload = search(mixed, stream);
+            let marker = if mixed { "Rust ships" } else { "1. **" };
+            payload["stop_sequences"] = json!([marker]);
+            let response = send(&f, false, false, payload).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_string(response).await;
+            assert!(body.contains("\"web_search_tool_result\""), "{body}");
+            assert!(body.contains("\"web_search_requests\":1"), "{body}");
+            assert!(body.contains("\"stop_reason\":\"stop_sequence\""), "{body}");
+            assert!(body.contains(&format!("\"stop_sequence\":\"{marker}\"")), "{body}");
+            let text = if stream {
+                sse_text(&parse_sse(&body))
+            } else {
+                let result: Value = serde_json::from_str(&body).unwrap();
+                result["content"].as_array().unwrap().iter()
+                    .filter_map(|v| v["text"].as_str()).collect::<String>()
+            };
+            assert!(!text.contains(marker) && !text.is_empty(), "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn search_citations_select_the_source_sentence_per_paragraph() {
+    for stream in [false, true] {
+        let f = fixture(Mode::SearchParagraphs).await;
+        let response = send(&f, false, false, search(true,stream)).await;
+        let body = body_string(response).await;
+        let (text, excerpts) = if stream {
+            let events = parse_sse(&body);
+            (sse_text(&events), events.iter().filter_map(|(_,v)| v["delta"]["citation"]["cited_text"].as_str().map(str::to_owned)).collect::<Vec<_>>())
+        } else {
+            let json: Value = serde_json::from_str(&body).unwrap();
+            let content = json["content"].as_array().unwrap();
+            (content.iter().filter_map(|v| v["text"].as_str()).collect::<String>(),content.iter().filter_map(|v| v["citations"][0]["cited_text"].as_str().map(str::to_owned)).collect())
+        };
+        assert_eq!(excerpts,["香蕉产自海南。","Rust 1.90 ships today."],"{body}");
+        assert_eq!(text,"海南香蕉。[来源](https://www.example.org/a)\nRust ships today. [source](https://www.example.org/a)");
+    }
+}

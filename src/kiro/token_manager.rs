@@ -1629,6 +1629,8 @@ pub struct MultiTokenManager {
     model_cache: Mutex<HashMap<u64, ModelCacheEntry>>,
     /// 每凭据单飞锁，避免并发模型列表请求重复访问上游。
     model_refresh_locks: Mutex<HashMap<u64, Arc<TokioMutex<()>>>>,
+    // 只限制自动查询。手动刷新、切换代理和凭据更新不受上一轮失败影响。
+    model_retry_after: Mutex<HashMap<u64, tokio::time::Instant>>,
     /// 限制同时访问 ListAvailableModels 的凭据数。
     model_refresh_semaphore: Semaphore,
     /// 凭据级缓存代数；凭据信息变化时递增，阻止在途旧请求回填缓存。
@@ -2005,6 +2007,7 @@ impl MultiTokenManager {
             stats_dirty: AtomicBool::new(false),
             model_cache: Mutex::new(HashMap::new()),
             model_refresh_locks: Mutex::new(HashMap::new()),
+            model_retry_after: Mutex::new(HashMap::new()),
             model_refresh_semaphore: Semaphore::new(4),
             model_cache_generations: Mutex::new(HashMap::new()),
             model_cache_epoch: AtomicU64::new(0),
@@ -2126,6 +2129,7 @@ impl MultiTokenManager {
         let mut generations = self.model_cache_generations.lock();
         *generations.entry(id).or_insert(0) += 1;
         self.model_cache.lock().remove(&id);
+        self.model_retry_after.lock().remove(&id);
     }
 
     fn remove_model_cache(&self, id: u64) {
@@ -2136,6 +2140,7 @@ impl MultiTokenManager {
     pub fn invalidate_all_model_caches(&self) {
         self.model_cache_epoch.fetch_add(1, Ordering::Relaxed);
         self.model_cache.lock().clear();
+        self.model_retry_after.lock().clear();
     }
 
     fn model_refresh_lock(&self, id: u64) -> Arc<TokioMutex<()>> {
@@ -2189,6 +2194,11 @@ impl MultiTokenManager {
 
         let generation = self.model_cache_generation(id);
         let epoch = self.model_cache_epoch.load(Ordering::Relaxed);
+        if !force && self.model_retry_after.lock().get(&id)
+            .is_some_and(|until| *until > tokio::time::Instant::now())
+        {
+            bail!("该账号模型列表刷新失败，稍后自动重试");
+        }
         let _permit = self.model_refresh_semaphore.acquire().await?;
         // Re-check after waiting for a permit. The account may have been paused meanwhile.
         {
@@ -2209,11 +2219,15 @@ impl MultiTokenManager {
                     }
                 } else {
                     let generations = self.model_cache_generations.lock();
-                    if generation == generations.get(&id).copied().unwrap_or(0)
-                        && let Some(entry) = self.model_cache.lock().get_mut(&id)
-                        && epoch == self.model_cache_epoch.load(Ordering::Relaxed)
-                    {
-                        entry.refresh_failed = true;
+                    if generation == generations.get(&id).copied().unwrap_or(0) {
+                        let mut cache = self.model_cache.lock();
+                        let mut retry = self.model_retry_after.lock();
+                        if epoch == self.model_cache_epoch.load(Ordering::Relaxed) {
+                            if let Some(entry) = cache.get_mut(&id) {
+                                entry.refresh_failed = true;
+                            }
+                            retry.insert(id, tokio::time::Instant::now() + StdDuration::from_secs(60));
+                        }
                     }
                 }
                 return Err(error);
@@ -2225,6 +2239,7 @@ impl MultiTokenManager {
             let mut cache = self.model_cache.lock();
             if epoch == self.model_cache_epoch.load(Ordering::Relaxed) {
                 let previous_ids = cache.get(&id).map(|old| catalog_ids(&old.response));
+                self.model_retry_after.lock().remove(&id);
                 cache.insert(
                     id,
                     ModelCacheEntry {
@@ -9842,6 +9857,28 @@ mod tests {
         let response = manager.cached_or_refresh_models_for(1).await.unwrap();
         assert_eq!(response.models[0].model_id, "deepseek-3.2");
         assert!(manager.cached_model_response(1, false).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_discovery_is_coalesced_per_account_and_manual_retry_is_immediate() {
+        let manager = balanced_manager(vec![grouped_cred("a", &[]), grouped_cred("b", &[])]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        manager.set_test_models_fetcher(test_fetcher(calls.clone(), |_| async {
+            anyhow::bail!("temporary outage")
+        }));
+        let results = futures::future::join_all((0..8).map(|_| manager.cached_or_refresh_models_for(1))).await;
+        assert!(results.iter().all(Result::is_err));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(manager.cached_or_refresh_models_for(2).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        manager.set_test_models_fetcher(test_fetcher(calls.clone(), |_| async {
+            Ok(model_response(&["glm-5"]))
+        }));
+        assert!(manager.get_available_models_for(1).await.is_ok());
+        assert!(manager.cached_or_refresh_models_for(2).await.is_err());
+        tokio::time::advance(StdDuration::from_secs(60)).await;
+        assert!(manager.cached_or_refresh_models_for(2).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     fn api_key_cred(key: &str) -> KiroCredentials {

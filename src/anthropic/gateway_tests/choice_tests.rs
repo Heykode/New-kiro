@@ -11,6 +11,62 @@ async fn send(f: &Fixture, cc: bool, req: Value) -> Response {
     }
 }
 
+#[tokio::test]
+async fn alias_restoration_is_limited_to_declared_tools_in_compatibility_mode() {
+    for mode in [ToolCompatibilityMode::Raw, ToolCompatibilityMode::ClaudeCode] {
+        for streaming in [false, true] {
+            let mut config = Config::default();
+            config.tool_compatibility_mode = mode;
+            let f = fixture_with_config(
+                Mode::NativeCall("MCP.Filesystem-ReadFile", r#"{"file":"a"}"#, true),
+                config,
+            ).await;
+            let mut req = request_body(streaming, json!({"type":"auto"}));
+            req["tools"]=json!([{"name":"mcp__filesystem__read_file","input_schema":{"type":"object"}}]);
+            let body=body_string(send(&f,false,req).await).await;
+            let expected=if mode==ToolCompatibilityMode::Raw {"MCP.Filesystem-ReadFile"} else {"mcp__filesystem__read_file"};
+            assert!(body.contains(expected),"{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_sequences_match_across_stream_chunks_and_preserve_stop_metadata() {
+    for cc in [false, true] {
+        for streaming in [false, true] {
+            let f = fixture(Mode::Reply(&["before世", "界ST", "OPafter"])).await;
+            let mut req = request_body(streaming, json!({"type":"auto"}));
+            req["tools"] = json!([]);
+            req.as_object_mut().unwrap().remove("tool_choice");
+            req["stop_sequences"] = json!(["世界STOP"]);
+            let response = send(&f, cc, req).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_string(response).await;
+            assert!(body.contains("before"));
+            assert!(!body.contains("after"));
+
+            assert!(body.contains("\"stop_sequence\":\"世界STOP\""), "{body}");
+            assert!(body.contains("\"stop_reason\":\"stop_sequence\""), "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_sequences_do_not_rewrite_tool_arguments() {
+    for cc in [false, true] {
+        for streaming in [false, true] {
+            let f = fixture(Mode::Tools).await;
+            let mut req = request_body(streaming, json!({"type":"auto"}));
+            req["stop_sequences"] = json!(["hello"]);
+            let response = send(&f, cc, req).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_string(response).await;
+            assert!(body.contains("hello") && body.contains("command"), "{body}");
+            assert!(!body.contains("\"stop_sequence\":\"hello\""), "{body}");
+        }
+    }
+}
+
 fn request_body(stream: bool, choice: Value) -> Value {
     json!({
         "model":"claude-sonnet-4-5", "max_tokens":128, "stream":stream,

@@ -38,6 +38,8 @@ fn unavailable_server_tool(tool: &Tool) -> bool {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ToolChoice {
+    pub(super) stops: super::stop_sequence::Stops,
+    restore_aliases: bool,
     disabled: bool,
     named: Option<String>,
     required: bool,
@@ -92,9 +94,20 @@ impl ToolChoice {
         Ok(choice)
     }
 
+    pub fn for_messages(
+        req: &mut MessagesRequest,
+        mode: crate::model::config::ToolCompatibilityMode,
+    ) -> Result<Self, &'static str> {
+        let mut choice = Self::prepare(req)?;
+        choice.restore_aliases = mode == crate::model::config::ToolCompatibilityMode::ClaudeCode;
+        Ok(choice)
+    }
+
     // 在判断纯搜索 / 混合搜索之前先筛选，禁用时不能触发 MCP。
     pub fn prepare(req: &mut MessagesRequest) -> Result<Self, &'static str> {
         let mut policy = Self::parse(req)?;
+        policy.stops =
+            super::stop_sequence::Stops::new(req.stop_sequences.as_deref().unwrap_or_default())?;
         if policy.disabled {
             req.tools = None;
         } else if let Some(tools) = &mut req.tools {
@@ -157,6 +170,61 @@ impl ToolChoice {
     }
 
     // 按还原后的客户端名称判断。历史占位定义即使出现在上游 tools 中也不可执行。
+    /// 仅对原生工具帧做唯一匹配；历史工具、被筛掉的工具和服务端工具不能借别名触发。
+    pub fn resolve_name<'a>(
+        &self,
+        name: &str,
+        declared: &'a super::stream::InvokeToolSchemas,
+        mapped: &std::collections::HashMap<String, String>,
+    ) -> Option<&'a str> {
+        fn normalized(name: &str) -> Option<String> {
+            if name.is_empty()
+                || name.len() > 256
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return None;
+            }
+            let key: String = name
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            (!key.is_empty()).then_some(key)
+        }
+        if !self.restore_aliases
+            || declared.contains_key(name)
+            || mapped.contains_key(name)
+            || mapped.values().any(|n| n == name)
+        {
+            return None;
+        }
+        let wanted = normalized(name)?;
+        if matches!(
+            wanted.as_str(),
+            "websearch"
+                | "webfetch"
+                | "codeexecution"
+                | "bashcodeexecution"
+                | "texteditorcodeexecution"
+        ) || self
+            .excluded
+            .iter()
+            .any(|n| normalized(n).as_ref() == Some(&wanted))
+        {
+            return None;
+        }
+        let mut found = declared.keys().filter(|key| {
+            normalized(key).as_ref() == Some(&wanted)
+                || mapped
+                    .get(*key)
+                    .is_some_and(|orig| normalized(orig).as_ref() == Some(&wanted))
+        });
+        let candidate = found.next()?;
+        found.next().is_none().then_some(candidate.as_str())
+    }
+
     pub fn accepts(&self, name: &str, already_called: bool) -> bool {
         !self.disabled
             && self.named.as_deref().is_none_or(|n| n == name)
@@ -198,5 +266,39 @@ impl ToolChoice {
                 value["disable_parallel_tool_use"] = json!(true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn restores_only_unique_declared_tool_name_variants() {
+        let choice = ToolChoice {
+            restore_aliases: true,
+            ..Default::default()
+        };
+        let mut declared = HashMap::new();
+        declared.insert("mcp__filesystem__read_file".into(), json!({}));
+        let mapped = HashMap::new();
+        assert_eq!(
+            choice.resolve_name("MCP.Filesystem-ReadFile", &declared, &mapped),
+            Some("mcp__filesystem__read_file")
+        );
+
+        declared.insert("mcp-filesystem-read-file".into(), json!({}));
+        assert_eq!(
+            choice.resolve_name("MCP.Filesystem-ReadFile", &declared, &mapped),
+            None,
+            "ambiguous aliases must not guess"
+        );
+        declared.insert("code_execution".into(), json!({}));
+        assert_eq!(
+            choice.resolve_name("code-execution", &declared, &mapped),
+            None,
+            "a server tool must not be manufactured from a similar name"
+        );
     }
 }

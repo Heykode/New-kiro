@@ -353,13 +353,25 @@ fn remove_sent_text(content: &mut Vec<Value>, sent: &str) {
     }
 }
 
+// Keep a long list or code sample from creating an unbounded number of SSE blocks.
+const MAX_CITATION_BLOCKS: usize = 256;
+
+struct SearchProgress<'a> {
+    out: &'a mut WebSearchSseEmitter,
+    mode: ThinkingOutput,
+    policy: &'a super::search_policy::SearchPolicy,
+    sources: &'a [Value],
+}
+
 /// Decode one round of the upstream streaming response
 async fn decode_round(
     response: reqwest::Response,
     cost_meter: Option<crate::admin::costs::CallMeter>,
     model: &str,
     tool_name_map: &std::collections::HashMap<String, String>,
-    mut progress: Option<(&mut WebSearchSseEmitter, ThinkingOutput)>,
+    choice: &super::tool_choice::ToolChoice,
+    declared: &super::stream::InvokeToolSchemas,
+    mut progress: Option<SearchProgress<'_>>,
 ) -> RoundOutcome {
     let mut prefix = TextPrefix::default();
     let mut body_stream = response.bytes_stream();
@@ -417,12 +429,29 @@ async fn decode_round(
                     if !resp.content.is_empty() {
                         reasoning.close(&thinking);
                         text.push_str(&resp.content);
-                        if let Some((out, mode)) = progress.as_mut() {
+                        if let Some(SearchProgress { out, mode, policy, sources }) = progress.as_mut() {
                             let delta = prefix.take(&text);
                             if !delta.is_empty() {
                                 // Stable visible text rules out an empty-turn retry.
                                 out.send_reasoning(&mut reasoning, *mode).await;
-                                out.text_delta(delta).await;
+                                if sources.is_empty() || out.paragraphs >= MAX_CITATION_BLOCKS - 1 {
+                                    out.text_delta(delta).await;
+                                } else {
+                                    let mut end = prefix.sent - delta.len();
+                                    for line in delta.split_inclusive('\n') {
+                                        if out.paragraphs >= MAX_CITATION_BLOCKS - 1 {
+                                            out.text_delta(&text[end..prefix.sent]).await;
+                                            break;
+                                        }
+                                        out.text_delta(line).await;
+                                        end += line.len();
+                                        if line.ends_with('\n') {
+                                            out.cite_and_close(&text[out.paragraph_start..end], policy, sources).await;
+                                            out.paragraph_start = end;
+                                            out.paragraphs += 1;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -543,7 +572,8 @@ async fn decode_round(
                 }
             };
             // 统一还原入口（名字 + 入参），与流式 / 非流式路径同口径。
-            tool_uses.push(CompletedToolUse::from_kiro(id, &name, input, tool_name_map));
+            let name = choice.resolve_name(&name, declared, tool_name_map).unwrap_or(&name);
+            tool_uses.push(CompletedToolUse::from_kiro(id, name, input, tool_name_map));
         }
     }
 
@@ -600,7 +630,7 @@ async fn run_round(
     group: Option<&str>,
     tool_compatibility_mode: ToolCompatibilityMode,
     choice: &super::tool_choice::ToolChoice,
-    progress: Option<(&mut WebSearchSseEmitter, ThinkingOutput)>,
+    progress: Option<SearchProgress<'_>>,
 ) -> Result<(RoundOutcome, u64), RoundFailure> {
     let conversion = match convert_with_choice(payload, tool_compatibility_mode, ConversionPurpose::Generate, choice, None) {
         Ok(c) => c,
@@ -700,6 +730,8 @@ async fn run_round(
         call_result.cost_meter,
         &payload.model,
         &conversion.tool_name_map,
+        choice,
+        &invoke_tool_schemas,
         progress,
     )
     .await;
@@ -1105,6 +1137,8 @@ struct WebSearchSseEmitter {
     next_block_index: i32,
     active_blocks: BTreeSet<i32>,
     text_block: Option<i32>,
+    paragraph_start: usize,
+    paragraphs: usize,
     terminal: bool,
 }
 
@@ -1116,6 +1150,8 @@ impl WebSearchSseEmitter {
             next_block_index: 0,
             active_blocks: BTreeSet::new(),
             text_block: None,
+            paragraph_start: 0,
+            paragraphs: 0,
             terminal: false,
         }
     }
@@ -1163,6 +1199,15 @@ impl WebSearchSseEmitter {
         self.send(SseEvent::new("content_block_delta", json!({
             "type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}
         }))).await;
+    }
+
+    async fn cite_and_close(&mut self, text: &str, policy: &super::search_policy::SearchPolicy, sources: &[Value]) {
+        if let Some(index) = self.text_block {
+            for citation in policy.citations(text, sources) {
+                self.send(citation_event(index, citation)).await;
+            }
+        }
+        self.close_text().await;
     }
 
     async fn close_text(&mut self) {
@@ -1252,6 +1297,7 @@ impl WebSearchSseEmitter {
         &mut self,
         content: Vec<Value>,
         stop_reason: &str,
+        matched: Option<&str>,
         token_usage: TokenUsage,
         thinking: &str,
         metering: Option<&MeteringEvent>,
@@ -1289,7 +1335,7 @@ impl WebSearchSseEmitter {
         }
         let mut message_delta = json!({
             "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+            "delta": {"stop_reason": stop_reason, "stop_sequence": matched},
             "usage": usage
         });
         if !reasoning_attached_to_content && !thinking.is_empty() {
@@ -1731,8 +1777,10 @@ async fn run_web_search_loop_inner(
                 tool_compatibility_mode,
                 &choice,
                 // Once text has left the gateway a fallback cannot retract it.
-                if options.messages && options.structured_schema.is_none() && refusal_fallback.is_none() {
-                    emitter.as_deref_mut().map(|out| (out, thinking_output))
+                if options.messages && options.structured_schema.is_none() && !choice.stops.enabled() && refusal_fallback.is_none() {
+                    emitter.as_deref_mut().map(|out| SearchProgress {
+                        out, mode: thinking_output, policy: &options.policy, sources: &presentation,
+                    })
                 } else {
                     None
                 },
@@ -1884,12 +1932,13 @@ async fn run_web_search_loop_inner(
         let cite_answer = options.messages && options.structured_schema.is_none()
             && round.stop_reason_override.is_none() && round.tool_uses.is_empty();
         if let Some(out) = emitter.as_deref_mut() {
-            if cite_answer && let Some(index) = out.text_block {
-                for citation in options.policy.citations(&round.text[..round.streamed_bytes], &presentation) {
-                    out.send(citation_event(index, citation)).await;
-                }
+            if cite_answer {
+                out.cite_and_close(&round.text[out.paragraph_start..round.streamed_bytes], &options.policy, &presentation).await;
+            } else {
+                out.close_text().await;
             }
-            out.close_text().await;
+            out.paragraph_start = 0;
+            out.paragraphs = 0;
         }
         if options.messages {
             if let Some(emitter) = emitter.as_deref_mut() {
@@ -1910,6 +1959,14 @@ async fn run_web_search_loop_inner(
             // the recovery table also prevents text leaks from becoming calls.
             round.tool_uses.clear();
             round.invoke_tool_schemas.clear();
+        }
+
+        // 在 MCP 调用前检查已收到的可见正文，排除可恢复为工具参数的内容。
+        if choice.stops.enabled() && !is_refusal(&round.stop_reason_override) && !round.tool_uses.is_empty()
+            && choice.stops.find(&round.text).is_some()
+        {
+            round.stop_reason_override = Some("stop_sequence".into());
+            round.tool_uses.clear();
         }
 
         // 拒答是终态：即便本轮带了 web_search，也不再续跑搜索轮次，直接带 refusal 收尾。
@@ -2012,7 +2069,7 @@ async fn run_web_search_loop_inner(
         // round.tool_uses: the <invoke> fault tolerance can reclaim a structured tool_use
         // out of the assistant text (the common leak case where the model emits the call as
         // text and round.tool_uses is empty). See resolve_flush_stop_reason for the rules.
-        let stop_reason = resolve_flush_stop_reason(
+        let mut stop_reason = resolve_flush_stop_reason(
             round.stop_reason_override.as_deref(),
             client_uses.is_empty(),
             &content,
@@ -2040,17 +2097,32 @@ async fn run_web_search_loop_inner(
             return (StatusCode::BAD_GATEWAY, Json(ErrorResponse::new("api_error", message))).into_response();
         }
 
+        let matched = if stop_reason != REFUSAL_STOP_REASON {
+            choice.stops.truncate(&mut content)
+        } else { None };
+        if matched.is_some() { stop_reason = "stop_sequence".into(); }
         if round.streamed_bytes > 0 {
             remove_sent_text(&mut content, &round.text[..round.streamed_bytes]);
         }
-        if cite_answer && stop_reason == "end_turn" {
-            let (sources, answer) = content.split_at_mut(answer_start);
+        if cite_answer && stop_reason == "end_turn" && content[..answer_start].iter()
+            .any(|block| block["type"] == "web_search_tool_result")
+        {
+            let answer = content.split_off(answer_start);
             for block in answer {
                 if let Some(text) = block["text"].as_str() {
-                    let citations = options.policy.citations(text, sources);
-                    if !citations.is_empty() {
-                        block["citations"] = Value::Array(citations);
+                    let mut offset = 0;
+                    for (i, line) in text.split_inclusive('\n').enumerate() {
+                        let last = i == MAX_CITATION_BLOCKS - 1;
+                        let line = if last { &text[offset..] } else { line };
+                        let mut part = json!({"type":"text", "text":line});
+                        let citations = options.policy.citations(line, &content[..answer_start]);
+                        if !citations.is_empty() { part["citations"] = Value::Array(citations); }
+                        content.push(part);
+                        if last { break; }
+                        offset += line.len();
                     }
+                } else {
+                    content.push(block);
                 }
             }
         }
@@ -2069,6 +2141,7 @@ async fn run_web_search_loop_inner(
                 .finish(
                     content,
                     &stop_reason,
+                    matched.as_deref(),
                     final_usage,
                     &all_thinking,
                     final_metering.as_ref(),
@@ -2080,6 +2153,7 @@ async fn run_web_search_loop_inner(
                 &payload.model,
                 content,
                 &stop_reason,
+                matched.as_deref(),
                 final_usage,
                 &all_thinking,
                 final_metering.as_ref(),
@@ -2118,6 +2192,7 @@ pub(crate) fn render_json(
     model: &str,
     content: Vec<Value>,
     stop_reason: &str,
+    matched: Option<&str>,
     token_usage: TokenUsage,
     thinking: &str,
     metering: Option<&MeteringEvent>,
@@ -2144,7 +2219,7 @@ pub(crate) fn render_json(
         "content": content,
         "model": model,
         "stop_reason": stop_reason,
-        "stop_sequence": null,
+        "stop_sequence": matched,
         "usage": usage
     });
     if !thinking.is_empty() {
@@ -2487,6 +2562,7 @@ mod tests {
                     }),
                 ],
                 "tool_use",
+                None,
                 TokenUsage {
                     uncached_input_tokens: 3,
                     output_tokens: 5,
@@ -2814,6 +2890,7 @@ mod tests {
 
     fn payload_with_last_block(block: Value) -> MessagesRequest {
         MessagesRequest {
+            stop_sequences: None,
             model: "gpt-5.6-terra".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
@@ -3942,6 +4019,7 @@ mod tests {
             "claude-opus-4-7",
             content.clone(),
             "end_turn",
+            None,
             expected,
             "",
             None,
@@ -4022,6 +4100,7 @@ mod tests {
             "gpt-5.6-sol",
             content.clone(),
             "end_turn",
+            None,
             settlement.usage(),
             "",
             Some(&metering),
@@ -4087,6 +4166,7 @@ mod tests {
             "claude-opus-4-7",
             content,
             "end_turn",
+            None,
             token_usage(10, 5),
             "",
             Some(&metering),
@@ -4113,6 +4193,7 @@ mod tests {
             "claude-opus-4-7",
             content,
             "end_turn",
+            None,
             token_usage(10, 5),
             "",
             None,

@@ -287,12 +287,13 @@ fn create_websearch_sse_stream(
     tool_use_id: String,
     search_results: SearchOutcome,
     input_tokens: i32,
+    stops: super::stop_sequence::Stops,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> {
     let events =
         generate_websearch_events(&model, &query, &tool_use_id, search_results, input_tokens);
 
     stream::iter(
-        events
+        super::stop_sequence::Filter::new(stops).apply(events)
             .into_iter()
             .map(|e| Ok(Bytes::from(e.to_sse_string()))),
     )
@@ -598,10 +599,11 @@ fn render_websearch_response(
     tool_use_id: String,
     search_results: SearchOutcome,
     input_tokens: i32,
+    stops: super::stop_sequence::Stops,
 ) -> Response {
     if stream_response {
         let stream =
-            create_websearch_sse_stream(model, query, tool_use_id, search_results, input_tokens);
+            create_websearch_sse_stream(model, query, tool_use_id, search_results, input_tokens, stops);
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
@@ -611,14 +613,16 @@ fn render_websearch_response(
             .body(Body::from_stream(stream))
             .unwrap()
     } else {
-        let content = build_websearch_content(&query, &tool_use_id, &search_results);
+        let mut content = build_websearch_content(&query, &tool_use_id, &search_results);
         let summary = content.last().and_then(|block| block["text"].as_str()).unwrap_or("");
         let output_tokens = (summary.len() as i32 + 3) / 4;
         // 本地 WebSearch 不走上游，不会收到 meteringEvent，因此也不带 credit_* 字段。
+        let matched = stops.truncate(&mut content);
         super::websearch_loop::render_json(
             &model,
             content,
-            "end_turn",
+            if matched.is_some() { "stop_sequence" } else { "end_turn" },
+            matched.as_deref(),
             crate::kiro::model::events::TokenUsage {
                 uncached_input_tokens: input_tokens,
                 output_tokens,
@@ -638,6 +642,7 @@ pub async fn handle_websearch_request(
     input_tokens: i32,
     policy: &super::search_policy::SearchPolicy,
     group: Option<&str>,
+    stops: super::stop_sequence::Stops,
 ) -> Response {
     // 1. 提取搜索查询
     let query = match extract_search_query(payload) {
@@ -682,6 +687,7 @@ pub async fn handle_websearch_request(
         tool_use_id,
         search_results,
         input_tokens,
+        stops,
     )
 }
 
@@ -793,6 +799,7 @@ mod tests {
             "srvtoolu_test".to_string(),
             Ok(None),
             12,
+            Default::default(),
         );
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -859,6 +866,7 @@ mod tests {
         use crate::anthropic::types::{Message, Tool};
 
         let req = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
@@ -893,6 +901,7 @@ mod tests {
         use crate::anthropic::types::{Message, Tool};
 
         let req = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
@@ -941,6 +950,7 @@ mod tests {
         use crate::anthropic::types::{Message, Tool};
 
         let req = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
@@ -1059,6 +1069,7 @@ mod tests {
         use crate::anthropic::types::Message;
 
         let req = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
@@ -1089,6 +1100,7 @@ mod tests {
         use crate::anthropic::types::Message;
 
         let req = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4".to_string(),
             max_tokens: 1024,
             messages: vec![Message {

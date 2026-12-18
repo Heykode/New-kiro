@@ -32,6 +32,7 @@ mod pdf;
 mod responses;
 mod search_policy;
 mod signature;
+mod stop_sequence;
 pub(crate) mod router;
 mod structured_output;
 mod structured_rewrite;

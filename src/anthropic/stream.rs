@@ -1976,50 +1976,25 @@ impl StreamContext {
         })
     }
 
-    /// 生成初始事件序列 (message_start + 文本块 start)
-    ///
-    /// 当 thinking 启用时，不在初始化时创建文本块，而是等到实际收到内容时再创建。
-    /// 这样可以确保 thinking 块（索引 0）在文本块（索引 1）之前。
+    /// 先发 message_start，收到真实内容才开块，避免纯工具轮留下空文本。
     pub fn generate_initial_events(&mut self) -> Vec<SseEvent> {
-        let mut events = Vec::new();
-
-        // message_start
-        let msg_start = self.create_message_start_event();
-        if let Some(event) = self.state_manager.handle_message_start(msg_start) {
-            events.push(event);
-        }
-
-        // 如果启用了 thinking，不在这里创建文本块
-        // thinking 块和文本块会在 process_content_with_thinking 中按正确顺序创建
-        if self.thinking_enabled {
-            return events;
-        }
-
-        // 创建初始文本块（仅在未启用 thinking 时）
-        let text_block_index = self.state_manager.next_block_index();
-        self.text_block_index = Some(text_block_index);
-        let text_block_events = self.state_manager.handle_content_block_start(
-            text_block_index,
-            "text",
-            json!({
-                "type": "content_block_start",
-                "index": text_block_index,
-                "content_block": {
-                    "type": "text",
-                    "text": ""
-                }
-            }),
-        );
-        events.extend(text_block_events);
-
-        events
+        let start = self.create_message_start_event();
+        self.state_manager.handle_message_start(start).into_iter().collect()
     }
 
     /// 处理 Kiro 事件并转换为 Anthropic SSE 事件
     pub fn process_kiro_event(&mut self, event: &Event) -> Vec<SseEvent> {
         match event {
             Event::AssistantResponse(resp) => self.process_assistant_response(&resp.content),
-            Event::ToolUse(tool_use) => self.process_tool_use(tool_use),
+            Event::ToolUse(tool_use) => {
+                if let Some(name) = self.choice.resolve_name(&tool_use.name, &self.invoke_tool_schemas, &self.tool_name_map) {
+                    let mut resolved = tool_use.clone();
+                    resolved.name = name.to_owned();
+                    self.process_tool_use(&resolved)
+                } else {
+                    self.process_tool_use(tool_use)
+                }
+            },
             Event::ReasoningContent(reasoning) => self.process_reasoning_content(reasoning),
             Event::Metadata(metadata) => {
                 // 只补充上游报告的截断原因，不覆盖网关已确定的结束原因
@@ -3537,12 +3512,11 @@ mod tests {
         .with_invoke_tool_schemas(test_tool_schemas());
 
         let initial_events = ctx.generate_initial_events();
-        assert!(
-            initial_events
-                .iter()
-                .any(|e| e.event == "content_block_start"
-                    && e.data["content_block"]["type"] == "text")
-        );
+        assert_eq!(initial_events.len(), 1);
+        assert_eq!(initial_events[0].event, "message_start");
+        assert!(ctx.text_block_index.is_none());
+        let first = ctx.process_assistant_response("before");
+        assert!(first.iter().any(|e| e.event == "content_block_start"));
 
         let initial_text_index = ctx
             .text_block_index

@@ -104,6 +104,51 @@ pub(super) fn citation(url: &str, title: &str, index: &str, snippet: &str) -> Op
     }))
 }
 
+// 参考 2ue 的分句匹配：仅从已验证的摘要取原句，不扩展来源，也不生成引用正文。
+fn overlap(text: &str) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        if word.is_ascii() {
+            if word.len() >= 3 { tokens.insert(word.to_ascii_lowercase()); }
+        } else {
+            let mut chars = word.chars();
+            if let Some(mut last) = chars.next() {
+                for c in chars { tokens.insert(format!("{last}{c}")); last = c; }
+            }
+        }
+    }
+    tokens
+}
+
+fn best_sentence<'a>(snippet: &'a str, terms: &HashSet<String>) -> &'a str {
+    let mut best = snippet;
+    let mut score = 0;
+    let mut start = 0;
+    for (i, c) in snippet.char_indices() {
+        let end = i + c.len_utf8();
+        if end == snippet.len() || "。！？\n".contains(c)
+            || (".!?".contains(c) && snippet[end..].starts_with(char::is_whitespace)) {
+            let sentence = snippet[start..end].trim();
+            let count = overlap(sentence).intersection(terms).count();
+            if count > score { best = sentence; score = count; }
+            start = end;
+        }
+    }
+    best
+}
+
+fn cited_span(text: &str, url: &str) -> String {
+    let Some((prefix, _)) = text.split_once(&format!("]({url})")) else {
+        return String::new();
+    };
+    let (before, caption) = prefix.rsplit_once('[').unwrap_or((prefix,""));
+    let before = before.trim_end_matches([' ', '\t', '.', '!', '?', '。', '！', '？']);
+    let start = before.char_indices().rev()
+        .find(|(_, c)| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '\n'))
+        .map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+    format!("{} {}", &before[start..], caption)
+}
+
 impl SearchPolicy {
     pub(super) fn new(
         tools: Option<&[Tool]>,
@@ -212,12 +257,13 @@ impl SearchPolicy {
                 if !links.contains(url) || !found.insert(url) {
                     continue;
                 }
+                let terms = overlap(&cited_span(text, url));
                 if let Some(doc) = self.lookup(item, MAX_DOCUMENT)
                     && let Some(source) = citation(
                         url,
                         doc["title"].as_str().unwrap_or_default(),
                         item["encrypted_content"].as_str().unwrap_or_default(),
-                        doc["snippet"].as_str().unwrap_or_default(),
+                        best_sentence(doc["snippet"].as_str().unwrap_or_default(), &terms),
                     )
                 {
                     citations.push(source);

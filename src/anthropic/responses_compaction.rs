@@ -1238,6 +1238,7 @@ mod tests {
     #[test]
     fn compact_rejects_orphaned_current_tool_result() {
         let request = MessagesRequest {
+            stop_sequences: None,
             model: "gpt-5.6-sol".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
@@ -1460,6 +1461,7 @@ mod tests {
     #[test]
     fn generate_wrapper_keeps_the_existing_conversion_behavior() {
         let request = MessagesRequest {
+            stop_sequences: None,
             model: "gpt-5.6-sol".to_string(),
             max_tokens: 1024,
             messages: vec![Message {

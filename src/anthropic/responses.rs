@@ -516,6 +516,7 @@ fn responses_to_anthropic(
 
     Ok((
         MessagesRequest {
+            stop_sequences: None,
             model: req.model,
             max_tokens,
             messages,

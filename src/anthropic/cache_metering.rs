@@ -1899,6 +1899,7 @@ mod tests {
     fn build_request_with_system_breakpoint() -> MessagesRequest {
         use super::super::types::{CacheControl, Message, SystemMessage};
         MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
@@ -2037,6 +2038,7 @@ mod tests {
         use super::super::types::{Message, MessagesRequest};
         let cache = CacheMeter::new(None);
         let req1 = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![
@@ -2314,6 +2316,7 @@ mod tests {
 
         // Turn 1: 单条 User 消息，开启顶层 auto-caching
         let turn1 = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 64,
             messages: vec![Message {
@@ -2338,6 +2341,7 @@ mod tests {
 
         // Turn 2: [User 1, Assistant 1, User 2]，开启顶层 auto-caching
         let turn2 = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 64,
             messages: vec![
@@ -2393,6 +2397,7 @@ mod tests {
         let u2_text = "Analyze module B. ".repeat(30);
 
         let req1 = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 64,
             messages: vec![
@@ -2439,6 +2444,7 @@ mod tests {
 
         // 第二轮：在 u2 上打显式断点
         let req2 = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 64,
             messages: vec![
@@ -2498,6 +2504,7 @@ mod tests {
 
         // Turn 1: 仅在 Block 0 写入断点
         let turn1 = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
@@ -2554,6 +2561,7 @@ mod tests {
         }
 
         let req_within_20 = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: msgs_within_20,
@@ -2607,6 +2615,7 @@ mod tests {
         }
 
         let req_exceeded = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: msgs_exceeded,
@@ -2631,6 +2640,7 @@ mod tests {
         use super::super::types::{Message, MessagesRequest};
 
         let first_request = || MessagesRequest {
+            stop_sequences: None,
             model: "model-a".to_string(),
             max_tokens: 32,
             messages: vec![Message {
@@ -2675,6 +2685,7 @@ mod tests {
                 })
                 .collect();
             let next_request = MessagesRequest {
+                stop_sequences: None,
                 model: "model-a".to_string(),
                 max_tokens: 32,
                 messages: vec![
@@ -2733,6 +2744,7 @@ mod tests {
         let u1_text = "User Question 5m ephemeral ".repeat(40);
 
         let req = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
@@ -2787,6 +2799,7 @@ mod tests {
         let cache = CacheMeter::new(None);
 
         let req = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
@@ -2840,6 +2853,7 @@ mod tests {
         }
 
         let req = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: msgs,
@@ -2865,6 +2879,7 @@ mod tests {
 
         let make =
             |name: &str, id: &str, path: &str, result: &str, is_error: bool| MessagesRequest {
+                stop_sequences: None,
                 model: "claude-sonnet-4-5-20250929".to_string(),
                 max_tokens: 32,
                 messages: vec![
@@ -3006,6 +3021,7 @@ mod tests {
                     tool_choice: Option<serde_json::Value>,
                     budget_tokens: Option<i32>,
                     effort: Option<&str>| MessagesRequest {
+            stop_sequences: None,
             model: model.to_string(),
             max_tokens: 32,
             messages: vec![Message {
@@ -3092,6 +3108,7 @@ mod tests {
         use super::super::types::{CacheControl, Message, MessagesRequest};
 
         let make = || MessagesRequest {
+            stop_sequences: None,
             model: "model-a".to_string(),
             max_tokens: 32,
             messages: vec![
@@ -3137,6 +3154,7 @@ mod tests {
 
         // 全部 block 都不合格时，不模拟缓存
         let all_ineligible = MessagesRequest {
+            stop_sequences: None,
             model: "model-a".to_string(),
             max_tokens: 32,
             messages: vec![
@@ -3182,6 +3200,7 @@ mod tests {
 
         let request =
             |content: serde_json::Value, top_cache_control: Option<CacheControl>| MessagesRequest {
+                stop_sequences: None,
                 model: "model-a".to_string(),
                 max_tokens: 32,
                 messages: vec![Message {
@@ -3366,6 +3385,7 @@ mod tests {
 
         // Turn 1 请求
         let turn1 = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 1024,
             messages: vec![Message {
@@ -3392,6 +3412,7 @@ mod tests {
 
         // Turn 2 请求（累积历史）
         let turn2 = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 1024,
             messages: vec![
@@ -3428,6 +3449,7 @@ mod tests {
 
         // Turn 3 请求（热缓存代表性测试）：拥有完整的工具定义、系统提示词、前两轮完整历史和新一轮输入
         let turn3 = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 1024,
             messages: vec![
@@ -3504,6 +3526,7 @@ mod tests {
         let cache = CacheMeter::new(None);
         let body = "shared system prompt and history ".repeat(20);
         let make_req = || MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![
@@ -3558,6 +3581,7 @@ mod tests {
         let body = "conversation prefix that stays stable ".repeat(20);
         let make = |session: &str| {
             MessagesRequest {
+            stop_sequences: None,
             model: "claude-opus-4-8".to_string(),
             max_tokens: 64,
             messages: vec![
@@ -3619,6 +3643,7 @@ mod tests {
         use super::super::types::{CacheControl, Message, MessagesRequest, Metadata};
         let body = "conversation prefix that stays stable ".repeat(20);
         let make = |session: &str| MessagesRequest {
+            stop_sequences: None,
             model: "claude-opus-4-8".to_string(),
             max_tokens: 64,
             messages: vec![
@@ -3670,6 +3695,7 @@ mod tests {
         let cache = CacheMeter::new(None);
         let body = "shared master-key prompt without any session ".repeat(20);
         let make_req = |first: &str| MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![
@@ -3764,6 +3790,7 @@ mod tests {
             ]),
         };
         let make = |messages: Vec<Message>| MessagesRequest {
+            stop_sequences: None,
             model: "m".to_string(),
             max_tokens: 8,
             messages,
@@ -3857,6 +3884,7 @@ mod tests {
         use super::super::types::{CacheControl, Message, MessagesRequest, Metadata};
         let body = "conversation prefix that stays stable ".repeat(20);
         let make = |session: &str| MessagesRequest {
+            stop_sequences: None,
             model: "gpt-5.6-sol".to_string(),
             max_tokens: 64,
             messages: vec![
@@ -3954,6 +3982,7 @@ mod tests {
         let u1_text = "User Question 5m ephemeral ".repeat(40);
 
         let req = MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
@@ -4604,6 +4633,7 @@ mod tests {
     fn build_request_without_breakpoint() -> MessagesRequest {
         use super::super::types::Message;
         MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {
@@ -4641,6 +4671,7 @@ mod tests {
         let cache = CacheMeter::new(None);
         let first = "first user message that stays the same in every round ".repeat(20);
         let make = |messages: Vec<Message>| MessagesRequest {
+            stop_sequences: None,
             model: "claude-opus-5.5".to_string(),
             max_tokens: 32,
             messages,
@@ -4736,6 +4767,7 @@ mod tests {
             serde_json::Value::Array(vec![first, second])
         };
         MessagesRequest {
+            stop_sequences: None,
             model: "claude-sonnet-4-5-20250929".to_string(),
             max_tokens: 32,
             messages: vec![Message {

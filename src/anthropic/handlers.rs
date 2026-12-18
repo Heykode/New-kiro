@@ -1289,7 +1289,7 @@ pub(super) async fn post_messages_with_native_reasoning(
     let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
 
     // 检查是否有可用凭据（无可用账号直接返回 401，避免创建 tracer 和写入日志）
-    let choice = match ToolChoice::prepare(&mut payload) {
+    let choice = match ToolChoice::for_messages(&mut payload, state.tool_compatibility_mode) {
         Ok(choice) => choice,
         Err(message) => return (StatusCode::BAD_REQUEST,
             Json(ErrorResponse::new("invalid_request_error", message))).into_response(),
@@ -1347,6 +1347,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             input_tokens,
             &policy,
             key_ctx.group.as_deref(),
+            choice.stops.clone(),
         )
         .await;
         // WebSearch 路径走 MCP 端点，没有 credential_id 上下文，统一记 0
@@ -1816,10 +1817,6 @@ fn create_sse_stream(
                                                     return Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, settlement, sent_bytes, attempt_bytes, provider, group, refusal_fallback)));
                                                 }
                                                 let generated = ctx.process_kiro_event(&event);
-                                                // 结构化模式下内容被缓冲，首字时间在流末真正发出时再记
-                                                if settlement.structured.is_none() {
-                                                    settlement.tracer.mark_first_content(&generated);
-                                                }
                                                 events.extend(generated);
                                             }
                                             Err(error) => {
@@ -1836,6 +1833,7 @@ fn create_sse_stream(
                             }
 
                             let events = settlement.hold_if_structured(events);
+                            settlement.tracer.mark_first_content(&events);
                             // 转换为 SSE 字节流
                             let bytes: Vec<Result<Bytes, Infallible>> = events
                                 .into_iter()
@@ -2027,6 +2025,7 @@ struct StreamSettlement {
     settled: bool,
     /// 结构化输出模式下的事件缓冲；None 表示按原样实时转发。
     structured: Option<StructuredCollector>,
+    stops: super::stop_sequence::Filter,
     /// 在途请求守卫：随流处理上下文存活，流结束 / 中断后自动递减并发计数
     _in_flight: Option<std::sync::Arc<crate::kiro::token_manager::InFlightGuard>>,
 }
@@ -2039,16 +2038,17 @@ impl StreamSettlement {
                 collector.hold(events);
                 Vec::new()
             }
-            None => events,
+            None => self.stops.apply(events),
         }
     }
 
     /// 流正常结束：结构化模式下把缓冲 + 结尾事件改写后一次性返回。
     fn finish_structured(&mut self, final_events: Vec<SseEvent>) -> Vec<SseEvent> {
-        match self.structured.as_mut() {
+        let events = match self.structured.as_mut() {
             Some(collector) => collector.finish(final_events),
             None => final_events,
-        }
+        };
+        self.stops.apply(events)
     }
 
     fn interrupt(
@@ -2068,6 +2068,7 @@ impl StreamSettlement {
         tracing::error!(error, error_type = failure.error_type, "Upstream response stream was interrupted");
         // M3：把上游原因归类后告诉客户端（限流 / 过载 / 输入过长 / 权限 / 可重试中断）。
         events.extend(ctx.generate_error_events(failure.error_type, &failure.message));
+        let events = self.stops.apply(events);
         self.update(ctx, bytes);
         self.finish(
             "error",
@@ -2097,6 +2098,7 @@ impl StreamSettlement {
             sent_bytes: 0,
             settled: false,
             structured: None,
+            stops: super::stop_sequence::Filter::new(ctx.choice.stops.clone()),
             _in_flight: in_flight,
         }
     }
@@ -2106,7 +2108,9 @@ impl StreamSettlement {
         self.sent_bytes = sent_bytes;
         let (mode, chars) = ctx.returned_thinking();
         self.tracer.set_returned_thinking(mode, chars);
-        self.tracer.set_stop_reason(ctx.final_stop_reason());
+        self.tracer.set_stop_reason(if self.stops.matched.is_some() && !ctx.is_refused() {
+            "stop_sequence".to_owned()
+        } else { ctx.final_stop_reason() });
     }
 
     fn finish(
@@ -2571,7 +2575,10 @@ async fn execute_non_stream_request_inner(
                         match event {
                             Event::AssistantResponse(resp) => output.text(&resp.content),
                             Event::ReasoningContent(reasoning) => output.reasoning(reasoning),
-                            Event::ToolUse(tool_use) => {
+                            Event::ToolUse(mut tool_use) => {
+                                if let Some(name) = choice.resolve_name(&tool_use.name, &current_invoke_tool_schemas, tool_name_map) {
+                                    tool_use.name = name.to_owned();
+                                }
                                 output.tool_boundary();
                                 has_tool_use = true;
                                 match tool_accumulator.push(&tool_use, tool_name_map) {
@@ -2883,6 +2890,11 @@ async fn execute_non_stream_request_inner(
         }) {
             Some(super::structured_rewrite::MISMATCH)
         } else { None };
+        if problem.is_none() && !refused && let Some(hit) = choice.stops.truncate(response_body["content"].as_array_mut().unwrap()) {
+            stop_reason = "stop_sequence".into();
+            response_body["stop_sequence"] = json!(hit);
+        }
+        response_body["stop_reason"] = json!(stop_reason);
         let violation = problem.is_some();
         let status = if violation { "error" } else { "success" };
         hook.record(
@@ -3117,7 +3129,7 @@ async fn post_messages_cc_inner(
     let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
 
     // 检查是否有可用凭据（无可用账号直接返回 401，避免创建 tracer 和写入日志）
-    let choice = match ToolChoice::prepare(&mut payload) {
+    let choice = match ToolChoice::for_messages(&mut payload, state.tool_compatibility_mode) {
         Ok(choice) => choice,
         Err(message) => return (StatusCode::BAD_REQUEST,
             Json(ErrorResponse::new("invalid_request_error", message))).into_response(),
@@ -3175,6 +3187,7 @@ async fn post_messages_cc_inner(
             input_tokens,
             &policy,
             key_ctx.group.as_deref(),
+            choice.stops.clone(),
         )
         .await;
         let status = if resp.status().is_success() {
@@ -3531,6 +3544,7 @@ mod tests {
         let body = "conversation prefix that stays stable ".repeat(20);
         let make = |headers: &HeaderMap| {
             let mut req = MessagesRequest {
+                stop_sequences: None,
                 model: "claude-opus-4-8".to_string(),
                 max_tokens: 64,
                 messages: vec![
