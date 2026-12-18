@@ -1583,6 +1583,7 @@ pub struct MultiTokenManager {
     /// 对话 / MCP 上游域名（运行时可修改）
     api_domain: Mutex<ApiDomain>,
     tool_compatibility_mode: Mutex<ToolCompatibilityMode>,
+    gateway_stream_signatures: AtomicBool,
     /// 会话粘性路由：会话 → 上一轮成功凭据 的绑定表（运行时可开关 / 改 TTL）
     session_affinity: SessionAffinity,
     /// 账号级 429 限流故障转移开关（运行时可修改）
@@ -1944,6 +1945,7 @@ impl MultiTokenManager {
         let load_balancing_mode = config.load_balancing_mode.clone();
         let api_domain = config.api_domain;
         let tool_compatibility_mode = config.tool_compatibility_mode;
+        let gateway_stream_signatures = config.gateway_stream_signatures;
         let session_affinity = SessionAffinity::new(
             config.session_affinity_enabled,
             config.session_affinity_ttl_secs,
@@ -1986,6 +1988,7 @@ impl MultiTokenManager {
             usage_stats: std::sync::OnceLock::new(),
             api_domain: Mutex::new(api_domain),
             tool_compatibility_mode: Mutex::new(tool_compatibility_mode),
+            gateway_stream_signatures: AtomicBool::new(gateway_stream_signatures),
             session_affinity,
             account_throttle_failover: AtomicBool::new(throttle_failover),
             account_throttle_cooldown_secs: AtomicU64::new(throttle_cooldown_secs),
@@ -5995,6 +5998,21 @@ impl MultiTokenManager {
         *self.tool_compatibility_mode.lock() = mode;
         tracing::info!(?mode, "工具兼容模式已保存，对后续请求生效");
         Ok(mode)
+    }
+
+    pub fn gateway_stream_signatures(&self) -> bool {
+        self.gateway_stream_signatures.load(Ordering::Relaxed)
+    }
+
+    pub fn set_gateway_stream_signatures(&self, enabled: bool) -> anyhow::Result<()> {
+        // 和其他管理端写入串行；只在原子保存成功后才让新请求看到新值。
+        let _update_guard = self.runtime_config_update_lock.lock();
+        if self.config.config_path().is_none() {
+            anyhow::bail!("配置文件路径未知，无法保存网关思考签名设置");
+        }
+        self.update_config_file(|config| config.gateway_stream_signatures = enabled)?;
+        self.gateway_stream_signatures.store(enabled, Ordering::Relaxed);
+        Ok(())
     }
 
     /// 注入分组注册表，用于解析分组级负载均衡覆盖。

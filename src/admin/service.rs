@@ -71,7 +71,7 @@ use super::types::{
     SetSessionAffinityConfigRequest,
     SetUpdateConfigRequest, StartIdcLoginRequest, StartIdcLoginResponse, StartSocialLoginRequest,
     StartSocialLoginResponse, UpdateCheckInfo, UpdateConfigResponse, UpdateCredentialRequest,
-    ToolCompatibilityConfig, UpdateRefreshTokenRequest,
+    GatewayStreamSignaturesConfig, ToolCompatibilityConfig, UpdateRefreshTokenRequest,
 };
 
 /// 余额缓存过期时间（秒），5 分钟
@@ -3631,6 +3631,22 @@ impl AdminService {
             .set_tool_compatibility_mode(req.mode)
             .map_err(|error| AdminServiceError::InternalError(error.to_string()))?;
         Ok(ToolCompatibilityConfig { mode })
+    }
+
+    pub fn get_gateway_stream_signatures(&self) -> GatewayStreamSignaturesConfig {
+        GatewayStreamSignaturesConfig {
+            enabled: self.token_manager.gateway_stream_signatures(),
+        }
+    }
+
+    pub fn set_gateway_stream_signatures(
+        &self,
+        req: GatewayStreamSignaturesConfig,
+    ) -> Result<GatewayStreamSignaturesConfig, AdminServiceError> {
+        self.token_manager
+            .set_gateway_stream_signatures(req.enabled)
+            .map_err(|error| AdminServiceError::InternalError(error.to_string()))?;
+        Ok(req)
     }
 
     /// 获取会话粘性路由配置与运行时统计

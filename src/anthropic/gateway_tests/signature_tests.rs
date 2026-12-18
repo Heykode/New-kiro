@@ -17,7 +17,7 @@ fn first_request(stream: bool, display: &str) -> Value {
     })
 }
 
-async fn send(f: &Fixture, cc: bool, key: KeyContext, req: Value) -> String {
+async fn start(f: &Fixture, cc: bool, key: KeyContext, req: Value) -> Response {
     let state = axum::extract::State(f.state.clone());
     let body = Json(serde_json::from_value(req).unwrap());
     let resp = if cc {
@@ -26,7 +26,11 @@ async fn send(f: &Fixture, cc: bool, key: KeyContext, req: Value) -> String {
         post_messages(state, Extension(key), body).await
     };
     assert_eq!(resp.status(), StatusCode::OK);
-    body_string(resp).await
+    resp
+}
+
+async fn send(f: &Fixture, cc: bool, key: KeyContext, req: Value) -> String {
+    body_string(start(f, cc, key, req).await).await
 }
 
 fn stream_block(body: &str) -> Value {
@@ -60,6 +64,104 @@ fn continuation(block: Value) -> Value {
         json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]}),
     ]);
     req
+}
+
+#[tokio::test]
+async fn admin_switch_persists_and_only_changes_new_streams() {
+    let path = std::env::temp_dir().join(format!("signatures-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&path, r#"{"region":"eu-central-1"}"#).unwrap();
+    let mut f = fixture_with_config(Mode::SignedToolSessions, Config::load(&path).unwrap()).await;
+    f.state.extract_thinking = true;
+    let (url, server) = serve_config_for(&f, "gateway-stream-signatures").await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = || client.get(&url).header("x-api-key", "fixture-admin-only");
+    let put = |v: Value| {
+        client
+            .put(&url)
+            .header("x-api-key", "fixture-admin-only")
+            .json(&v)
+    };
+    let on = json!({"enabled":true});
+    let off = json!({"enabled":false});
+    for req in [client.get(&url), client.put(&url).json(&on)] {
+        assert_eq!(req.send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+    for bad in [
+        json!({}),
+        json!({"enabled":"false"}),
+        json!({"enabled":true,"extra":1}),
+    ] {
+        assert!(put(bad).send().await.unwrap().status().is_client_error());
+    }
+    assert_eq!(
+        get().send().await.unwrap().json::<Value>().await.unwrap(),
+        off
+    );
+
+    for cc in [false, true] {
+        let first = || first_request(true, "summarized");
+        let native = start(&f, cc, key(), first()).await;
+        assert_eq!(
+            put(on.clone())
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap(),
+            on
+        );
+        assert_eq!(
+            stream_block(&body_string(native).await)["signature"],
+            "native-tail"
+        );
+        let saved = Config::load(&path).unwrap();
+        assert!(saved.gateway_stream_signatures);
+        assert_eq!(saved.region, "eu-central-1");
+
+        let wrapped = start(&f, cc, key(), first()).await;
+        assert_eq!(
+            put(off.clone())
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap(),
+            off
+        );
+        let block = stream_block(&body_string(wrapped).await);
+        assert!(
+            block["signature"]
+                .as_str()
+                .unwrap()
+                .starts_with("new-kiro:gateway:v2:")
+        );
+        assert!(!Config::load(&path).unwrap().gateway_stream_signatures);
+
+        // 两轮之间关闭：不能向上游泄漏网关签名或丢弃工具结果。
+        let result = send(&f, cc, key(), continuation(block)).await;
+        assert!(result.contains("done"));
+        let bodies = f.bodies.lock();
+        let upstream = &bodies.last().unwrap()["conversationState"];
+        assert!(!upstream.to_string().contains("new-kiro:gateway:"));
+        assert!(upstream["history"].to_string().contains("call_1"));
+        let ctx = &upstream["currentMessage"]["userInputMessage"]["userInputMessageContext"];
+        assert_eq!(ctx["toolResults"][0]["toolUseId"], "call_1");
+    }
+    std::fs::write(&path, "invalid json").unwrap();
+    assert_eq!(
+        put(on).send().await.unwrap().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        get().send().await.unwrap().json::<Value>().await.unwrap(),
+        off
+    );
+    let body = send(&f, false, key(), first_request(true, "summarized")).await;
+    assert_eq!(stream_block(&body)["signature"], "native-tail");
+    server.abort();
+    std::fs::remove_file(path).unwrap();
 }
 
 #[tokio::test]

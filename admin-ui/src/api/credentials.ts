@@ -603,6 +603,20 @@ export async function setToolCompatibilityMode(mode: ToolCompatibilityMode): Pro
   return data
 }
 
+const signaturePath = '/config/gateway-stream-signatures'
+
+export async function getGatewayStreamSignatures(): Promise<boolean> {
+  const { data } = await api.get<{ enabled: boolean }>(signaturePath)
+  if (typeof data?.enabled !== 'boolean') throw new Error('无法确认网关思考签名状态')
+  return data.enabled
+}
+
+export async function setGatewayStreamSignatures(enabled: boolean): Promise<boolean> {
+  const { data } = await api.put<{ enabled: boolean }>(signaturePath, { enabled })
+  if (data?.enabled !== enabled) throw new Error('未收到网关思考签名保存确认')
+  return data.enabled
+}
+
 // 获取上游域名
 export async function getApiDomain(): Promise<{ domain: ApiDomain }> {
   const { data } = await api.get<{ domain: ApiDomain }>('/config/api-domain')

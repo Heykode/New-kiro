@@ -68,6 +68,8 @@ enum Mode {
     Tools,
     NativeCall(&'static str, &'static str, bool),
     SignedTool,
+    /// 多个独立的工具对话共用同一网关，按工具结果区分首轮和续轮。
+    SignedToolSessions,
     ToolStop(&'static str, &'static str),
     ReplayedTool(&'static str),
     AccountLimit(Option<&'static str>, bool),
@@ -126,16 +128,12 @@ struct Fixture {
     task: tokio::task::JoinHandle<()>,
 }
 
-#[tokio::test]
-async fn tool_mode_admin_switch_updates_gateway_and_preserves_in_flight_snapshot() {
+async fn serve_config_for(fixture: &Fixture, setting: &str) -> (String, tokio::task::JoinHandle<()>) {
     use crate::admin::{
         AdminService, AdminState, ClientKeyManager, GroupManager, UsageAggregator,
         create_admin_router,
     };
 
-    let path = std::env::temp_dir().join(format!("tool-mode-api-{}.json", uuid::Uuid::new_v4()));
-    std::fs::write(&path, r#"{"toolCompatibilityMode":"claude-code"}"#).unwrap();
-    let fixture = fixture_with_config(Mode::Reply(&["ok"]), Config::load(&path).unwrap()).await;
     let manager = fixture.state.kiro_provider.as_ref().unwrap().token_manager();
     let state = AdminState::new(
         "fixture-admin-only",
@@ -147,8 +145,18 @@ async fn tool_mode_admin_switch_updates_gateway_and_preserves_in_flight_snapshot
     );
     let app = create_admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/config/tool-compatibility", listener.local_addr().unwrap());
+    let url = format!("http://{}/config/{setting}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, server)
+}
+
+#[tokio::test]
+async fn tool_mode_admin_switch_updates_gateway_and_preserves_in_flight_snapshot() {
+    let path = std::env::temp_dir().join(format!("tool-mode-api-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&path, r#"{"toolCompatibilityMode":"claude-code"}"#).unwrap();
+    let fixture = fixture_with_config(Mode::Reply(&["ok"]), Config::load(&path).unwrap()).await;
+    let manager = fixture.state.kiro_provider.as_ref().unwrap().token_manager();
+    let (url, server) = serve_config_for(&fixture, "tool-compatibility").await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     assert_eq!(client.get(&url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
@@ -863,14 +871,22 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                 bytes.extend(frame("metadataEvent", json!({"stopReason":reason})));
                 return Response::new(Body::from(bytes));
             }
-            if matches!(mode, Mode::SignedTool) && calls.load(Ordering::Relaxed) > 1 {
+            let follow_up = match mode {
+                Mode::SignedTool => call_index > 1,
+                Mode::SignedToolSessions => parsed_body.as_ref().is_some_and(|body| {
+                    body.pointer("/conversationState/currentMessage/userInputMessage/userInputMessageContext/toolResults/0").is_some()
+                }),
+                _ => false,
+            };
+            if follow_up {
                 return Response::new(Body::from(frame("assistantResponseEvent", json!({"content":"done"}))));
             }
-            if matches!(mode, Mode::Tools | Mode::SignedTool)
+            let signed_tool = matches!(mode, Mode::SignedTool | Mode::SignedToolSessions);
+            if signed_tool || matches!(mode, Mode::Tools)
                 || (matches!(mode, Mode::CompactionRetry) && calls.load(Ordering::Relaxed) == 1)
             {
                 let mut bytes = Vec::new();
-                if matches!(mode, Mode::SignedTool) {
+                if signed_tool {
                     bytes.extend(frame("reasoningContentEvent", json!({"text":"检查", "signature":"native-"})));
                     bytes.extend(frame("reasoningContentEvent", json!({"text":" tool\n"})));
                     bytes.extend(frame("reasoningContentEvent", json!({"signature":"tail"})));
@@ -955,7 +971,6 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
         second.kiro_api_key = Some("fixture-second".into());
         credentials.push(second);
     }
-    let gateway_stream_signatures = config.gateway_stream_signatures;
     let manager = Arc::new(MultiTokenManager::new(config, credentials, None, None, false).unwrap());
     let endpoints = HashMap::from([(
         "fixture".to_owned(),
@@ -963,7 +978,6 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
     )]);
     let provider = KiroProvider::new(manager, endpoints, "fixture".to_owned());
     let state = AppState::new(false, ToolCompatibilityMode::Raw)
-        .with_gateway_stream_signatures(gateway_stream_signatures)
         .with_shared_kiro_provider(Arc::new(provider));
     Fixture {
         state,

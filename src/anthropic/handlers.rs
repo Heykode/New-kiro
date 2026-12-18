@@ -1320,6 +1320,11 @@ pub(super) async fn post_messages_with_native_reasoning(
         }
     };
 
+    // 在首次异步操作前读取一次，整条流和重试使用相同的签名策略。
+    let gateway_key = (source == MessageSource::Messages
+        && provider.token_manager().gateway_stream_signatures())
+        .then_some(&key_ctx);
+
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置（须在粘性回退改写 model 之前执行）
     override_thinking_from_model_name(&mut payload);
     let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
@@ -1423,8 +1428,6 @@ pub(super) async fn post_messages_with_native_reasoning(
 
     // 转换请求
     let convert_start = Instant::now();
-    let gateway_key = (state.gateway_stream_signatures && source == MessageSource::Messages)
-        .then_some(&key_ctx);
     let conversion_result = match convert_with_choice(
         &payload, state.tool_compatibility_mode, ConversionPurpose::Generate, &choice,
         gateway_key,
@@ -3136,6 +3139,8 @@ async fn post_messages_cc_inner(
         }
     };
 
+    let gateway_key = provider.token_manager().gateway_stream_signatures().then_some(&key_ctx);
+
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置（须在粘性回退改写 model 之前执行）
     override_thinking_from_model_name(&mut payload);
     let fallback_resolution = resolve_refusal_fallback(&state, &mut payload, &original_model);
@@ -3239,7 +3244,6 @@ async fn post_messages_cc_inner(
 
     // 转换请求
     let convert_start = Instant::now();
-    let gateway_key = state.gateway_stream_signatures.then_some(&key_ctx);
     let conversion_result = match convert_with_choice(
         &payload, state.tool_compatibility_mode, ConversionPurpose::Generate, &choice,
         gateway_key,

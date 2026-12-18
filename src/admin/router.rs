@@ -24,6 +24,7 @@ use super::{
         get_refusal_fallback_config, set_refusal_fallback_config,
         get_api_domain, get_cache_metering_config, get_session_affinity_config,
         get_tool_compatibility_mode, set_tool_compatibility_mode,
+        get_gateway_stream_signatures, set_gateway_stream_signatures,
         get_load_balancing_mode, get_log_governance_config, get_model_api_retry_config,
         get_proxy_failover_config, get_proxy_pool, get_quota_reset_recovery_config,
         get_self_heal_config, rotate_credential_proxies, set_proxy_failover_config,
@@ -148,6 +149,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/config/tool-compatibility",
             get(get_tool_compatibility_mode).put(set_tool_compatibility_mode),
+        )
+        .route(
+            "/config/gateway-stream-signatures",
+            get(get_gateway_stream_signatures).put(set_gateway_stream_signatures),
         )
         .route(
             "/config/account-throttle",

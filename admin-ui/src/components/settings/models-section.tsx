@@ -15,6 +15,8 @@ import {
   useCustomModels,
   useSetCustomModels,
   useCurrentCredentialModels,
+  useGatewayStreamSignatures,
+  useSetGatewayStreamSignatures,
   useCacheMeteringConfig,
   useSetCacheMeteringConfig,
   useSessionAffinityConfig,
@@ -24,6 +26,35 @@ import { reportSaveError } from '@/components/settings/report-error'
 import { extractErrorMessage, cn, parseError } from '@/lib/utils'
 import type { CustomModelItem, AvailableModelItem } from '@/types/api'
 import { ToolCompatibilitySetting } from '@/components/settings/tool-compatibility-setting'
+
+function GatewaySignatureSetting() {
+  const query = useGatewayStreamSignatures()
+  const mutation = useSetGatewayStreamSignatures()
+  const saver = useFieldSaver(mutation.mutate, reportSaveError)
+
+  return (
+    <SettingGroup title="思考签名">
+      {query.isError ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+          读取失败：{extractErrorMessage(query.error)}
+          <Button type="button" size="sm" variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>重试</Button>
+        </div>
+      ) : query.isPending ? (
+        <p role="status" className="text-sm text-muted-foreground">正在读取签名设置…</p>
+      ) : (
+        <SettingSwitch
+          label="网关思考签名"
+          hint="开启后封装普通 Messages 流式响应的原签名，同一进程的工具续轮可校验还原。关闭后透传原签名。"
+          checked={query.data}
+          onChange={(next) => saver.save('enabled', next)}
+          pending={mutation.isPending}
+          saved={saver.isSaved('enabled') && !mutation.isError}
+          disabled={query.isFetching}
+        />
+      )}
+    </SettingGroup>
+  )
+}
 
 // ──── 厂商定义 ────────────────────────────────────────────────────────────
 
@@ -223,6 +254,7 @@ export function ModelsSection() {
   return (
     <div className="space-y-6">
       <ToolCompatibilitySetting />
+      <GatewaySignatureSetting />
       <SettingGroup
         title="Prompt Cache 提示词缓存"
         description="控制向客户端返回的用量中是否包含 Anthropic 格式的缓存计量"

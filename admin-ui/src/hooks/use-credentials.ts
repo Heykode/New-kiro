@@ -22,6 +22,8 @@ import {
   setApiDomain,
   getToolCompatibilityMode,
   setToolCompatibilityMode,
+  getGatewayStreamSignatures,
+  setGatewayStreamSignatures,
   getAccountThrottleConfig,
   setAccountThrottleConfig,
   getModelApiRetryConfig,
@@ -351,6 +353,29 @@ export function useSetApiDomain() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['apiDomain'] })
     },
+  })
+}
+
+const signatureKey = ['gatewayStreamSignatures'] as const
+
+export function useGatewayStreamSignatures() {
+  return useQuery({
+    queryKey: signatureKey,
+    queryFn: getGatewayStreamSignatures,
+    retry: false,
+  })
+}
+
+export function useSetGatewayStreamSignatures() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: setGatewayStreamSignatures,
+    onSuccess: async (enabled) => {
+      await queryClient.cancelQueries({ queryKey: signatureKey })
+      queryClient.setQueryData(signatureKey, enabled)
+    },
+    // 保存响应可能在写盘成功后丢失，重新读取实际生效值。
+    onError: () => queryClient.invalidateQueries({ queryKey: signatureKey }),
   })
 }
 
