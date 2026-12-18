@@ -413,6 +413,8 @@ async fn range_check_selects_last_valid_value_and_rejects_a_single_outlier() {
         for stream in [false, true] {
             for (reply, valid) in [
                 (&[r#"{"n":7} then {"n":99}"#][..], true),
+                (&[r#"{"n":7} then {"n":10.000000"#, "0000000001}"][..], true),
+                (&[r#"{"n":10.0000000000000001}"#][..], false),
                 (&[r#"{"n":99}"#][..], false),
                 (&["```json\n{\"n\":99}\n```"][..], false),
             ] {

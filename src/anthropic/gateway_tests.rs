@@ -2173,7 +2173,6 @@ async fn structured_output_keeps_thinking_blocks_before_json_text() {
             "content_block_start#0",
             "content_block_delta#0",
             "content_block_delta#0",
-            "content_block_delta#0",
             "content_block_stop#0",
             "content_block_start#1",
             "content_block_delta#1",
@@ -2184,7 +2183,10 @@ async fn structured_output_keeps_thinking_blocks_before_json_text() {
         "{events:?}"
     );
     assert_eq!(events[1].1["content_block"]["type"], "thinking");
-    assert_eq!(events[6].1["content_block"]["type"], "text");
+    assert_eq!(events[2].1["delta"], json!({"type":"thinking_delta","thinking":content[0]["thinking"]}));
+    assert!(content[0]["signature"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(events[3].1["delta"], json!({"type":"signature_delta","signature":content[0]["signature"]}));
+    assert_eq!(events[5].1["content_block"]["type"], "text");
     assert_goal_json(&sse_text(&events), json!({"ok": false, "reason": "file missing"}));
 }
 

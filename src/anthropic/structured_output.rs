@@ -5,6 +5,8 @@
 
 use serde_json::Value;
 
+mod precision;
+
 /// 固定标记行，便于测试/调试识别
 const MARKER: &str = "[Structured output requirement]";
 
@@ -116,8 +118,15 @@ impl Schema {
         Ok(Self { raw, validator })
     }
 
-    fn accepts(&self, value: &Value, remaining: &mut usize) -> bool {
-        conforms_with_budget(&self.raw, value, remaining) && self.validator.is_valid(value)
+    fn candidate(&self, text: &str, value: &Value, remaining: &mut usize) -> Option<String> {
+        let original = precision::rounded_numbers(text, value)?;
+        if !conforms_at(&self.raw, &self.raw, value, &original, 0, remaining)
+            || *remaining == 0
+            || !self.validator.is_valid(value)
+        {
+            return None;
+        }
+        serde_json::to_string(&precision::Exact(value, &original)).ok()
     }
 }
 
@@ -129,14 +138,16 @@ fn conforms(schema: &Value, value: &Value) -> bool {
         && Schema::compile(schema.clone()).is_ok_and(|s| s.validator.is_valid(value))
 }
 
+#[cfg(test)]
 fn conforms_with_budget(schema: &Value, value: &Value, remaining: &mut usize) -> bool {
-    conforms_at(schema, schema, value, 0, remaining) && *remaining > 0
+    conforms_at(schema, schema, value, &Value::Null, 0, remaining) && *remaining > 0
 }
 
 fn conforms_at(
     root: &Value,
     schema: &Value,
     value: &Value,
+    original: &Value,
     depth: usize,
     remaining: &mut usize,
 ) -> bool {
@@ -150,15 +161,27 @@ fn conforms_at(
         // 非 object/boolean 的 schema 视为接受一切
         _ => return true,
     };
-    let mut sub =
-        |schema: &Value, value: &Value| conforms_at(root, schema, value, depth + 1, remaining);
+    // 超长数字遇到大量 anyOf/$ref 时，重复比较也计入现有递归预算。
+    if let Some(raw) = original.as_str() {
+        *remaining = remaining.saturating_sub(raw.len() / 32);
+        if *remaining == 0 {
+            return false;
+        }
+    }
+    let mut sub = |schema: &Value, value: &Value, raw: &Value| {
+        conforms_at(root, schema, value, raw, depth + 1, remaining)
+    };
 
     // 本地 `$ref`（如 `#/$defs/X`）按 JSON Pointer 解析；远程/无法解析的引用忽略。
     if let Some(Value::String(reference)) = obj.get("$ref")
         && let Some(pointer) = reference.strip_prefix('#')
         && let Some(target) = root.pointer(pointer)
-        && !sub(target, value)
+        && !sub(target, value, original)
     {
+        return false;
+    }
+
+    if !original.is_null() && !precision::accepts(schema, original) {
         return false;
     }
 
@@ -200,7 +223,7 @@ fn conforms_at(
         if let Some(props) = props {
             for (k, ps) in props {
                 if let Some(v) = map.get(k)
-                    && !sub(ps, v)
+                    && !sub(ps, v, &original[k])
                 {
                     return false;
                 }
@@ -220,7 +243,7 @@ fn conforms_at(
             }
             Some(extra @ Value::Object(_)) => {
                 for (k, v) in map {
-                    if !props.is_some_and(|p| p.contains_key(k)) && !sub(extra, v) {
+                    if !props.is_some_and(|p| p.contains_key(k)) && !sub(extra, v, &original[k]) {
                         return false;
                     }
                 }
@@ -229,33 +252,45 @@ fn conforms_at(
         }
     }
 
-    // prefixItems 占用的前缀不受 items 约束，元组校验交给编译后的 schema。
+    // prefixItems 占用的前缀不受 items 约束。仅对有舍入风险的元组成员补做精度检查。
+    if !original.is_null()
+        && let Value::Array(arr) = value
+        && let Some(prefix) = obj.get("prefixItems").and_then(Value::as_array)
+        && !arr
+            .iter()
+            .zip(prefix)
+            .enumerate()
+            .all(|(i, (v, ps))| original[i].is_null() || sub(ps, v, &original[i]))
+    {
+        return false;
+    }
     if let Value::Array(arr) = value
         && let Some(items @ (Value::Object(_) | Value::Bool(_))) = obj.get("items")
         && !arr
             .iter()
+            .enumerate()
             .skip(
                 obj.get("prefixItems")
                     .and_then(Value::as_array)
                     .map_or(0, Vec::len),
             )
-            .all(|v| sub(items, v))
+            .all(|(i, v)| sub(items, v, &original[i]))
     {
         return false;
     }
 
     if let Some(Value::Array(list)) = obj.get("allOf")
-        && !list.iter().all(|s| sub(s, value))
+        && !list.iter().all(|s| sub(s, value, original))
     {
         return false;
     }
     if let Some(Value::Array(list)) = obj.get("anyOf")
-        && !list.iter().any(|s| sub(s, value))
+        && !list.iter().any(|s| sub(s, value, original))
     {
         return false;
     }
     if let Some(Value::Array(list)) = obj.get("oneOf")
-        && !list.iter().any(|s| sub(s, value))
+        && !list.iter().any(|s| sub(s, value, original))
     {
         return false;
     }
@@ -321,7 +356,8 @@ fn json_eq(a: &Value, b: &Value) -> bool {
 
 /// Finds the last JSON value in `text` (scanning every `{` / `[`candidate, also
 /// inside ```json fences) that parses AND conforms to `schema`; returns its compact
-/// serialization. The last one wins because models put the verdict after their
+/// serialization, preserving the original digits of decimals that would be rounded.
+/// The last one wins because models put the verdict after their
 /// reasoning, and a loose schema may also match example values quoted earlier.
 ///
 /// Every parsed candidate is skipped as a whole (scanning resumes after its end),
@@ -332,10 +368,8 @@ pub(super) fn extract_conforming_json(text: &str, schema: &Schema) -> Option<Str
     let mut remaining = MAX_VALIDATION_STEPS;
     // 整段文本（或围栏内容）本身就是一个合法值，覆盖标量根
     let whole = strip_fence(text.trim());
-    if let Ok(v) = serde_json::from_str::<Value>(whole)
-        && schema.accepts(&v, &mut remaining)
-    {
-        return serde_json::to_string(&v).ok();
+    if let Ok(v) = serde_json::from_str::<Value>(whole) {
+        return schema.candidate(whole, &v, &mut remaining);
     }
 
     let bytes = text.as_bytes();
@@ -351,10 +385,10 @@ pub(super) fn extract_conforming_json(text: &str, schema: &Schema) -> Option<Str
         let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
         match stream.next() {
             Some(Ok(v)) => {
-                if schema.accepts(&v, &mut remaining) {
-                    last = Some(v);
-                }
                 pos = start + stream.byte_offset().max(1);
+                if let Some(candidate) = schema.candidate(&text[start..pos], &v, &mut remaining) {
+                    last = Some(candidate);
+                }
             }
             _ => {
                 failed += 1;
@@ -365,7 +399,7 @@ pub(super) fn extract_conforming_json(text: &str, schema: &Schema) -> Option<Str
             }
         }
     }
-    last.and_then(|v| serde_json::to_string(&v).ok())
+    last
 }
 
 /// 去掉最外层 ``` / ```json 围栏（若存在）
@@ -443,6 +477,87 @@ mod tests {
         ));
         assert!(json_eq(&json!(1), &json!(1.0)));
         assert!(json_eq(&json!(1.5), &json!(1.5)));
+    }
+
+    #[test]
+    fn numeric_candidates_must_not_round_into_valid_answers() {
+        for (input, schema) in [
+            ("9007199254740992.5", json!({"type":"integer"})),
+            ("10.0000000000000001", json!({"maximum":10})),
+            ("-10.0000000000000001", json!({"minimum":-10})),
+            ("1e-999999", json!({"const":0})),
+            ("1e-999999", json!({"type":["integer","null"]})),
+            (
+                "[9007199254740992.5]",
+                json!({"prefixItems":[{"type":"integer"}]}),
+            ),
+            ("10.0000000000000001", json!({"multipleOf":0.01})),
+            (r#"{"n":1.0000000000000001}"#, json!({"enum":[{"n":1}]})),
+            (
+                r#"{"n":[100000000000000001e-16]}"#,
+                json!({"properties":{"n":{"items":{"$ref":"#/$defs/n"}}},"$defs":{"n":{"maximum":10}}}),
+            ),
+        ] {
+            assert_eq!(extract_conforming_json(input, &schema), None, "{input}");
+        }
+        let schema = json!({"items":{"type":"integer"}});
+        assert_eq!(
+            extract_conforming_json("first [7] then [9007199254740992.5]", &schema).as_deref(),
+            Some("[7]")
+        );
+    }
+
+    #[test]
+    fn valid_decimal_candidates_survive_without_mutation() {
+        let schema = json!({"type":"object","properties":{"n":{"type":"array","items":{
+            "type":"number","minimum":-11,"maximum":11}}}});
+        let raw =
+            r#"{"a":"1.0000000000000001","n":[1,10.0000000000000001,-10.0000000000000001,0.125]}"#;
+        assert_eq!(extract_conforming_json(raw, &schema).as_deref(), Some(raw));
+        let text = format!("first {raw} then {{\"n\":[11.0000000000000001]}}");
+        assert_eq!(
+            extract_conforming_json(&text, &schema).as_deref(),
+            Some(raw)
+        );
+        for text in ["-0.0", "10e-1", "1.00000000000000000000"] {
+            assert!(extract_conforming_json(text, &json!({"type":"integer"})).is_some());
+        }
+        assert_eq!(
+            extract_conforming_json(r#"{"n":0, "n": [ 1.0000000000000001 ]}"#, &schema).as_deref(),
+            Some(r#"{"n":[1.0000000000000001]}"#)
+        );
+    }
+
+    #[test]
+    fn numeric_candidates_keep_distinct_large_integers() {
+        for (keyword, bound, first, last) in [
+            (
+                "maximum",
+                9007199254740992u64,
+                "9007199254740992",
+                "9007199254740993",
+            ),
+            (
+                "minimum",
+                9007199254740993u64,
+                "9007199254740993",
+                "9007199254740992",
+            ),
+            (
+                "exclusiveMinimum",
+                9007199254740992u64,
+                "9007199254740993",
+                "9007199254740992",
+            ),
+        ] {
+            let schema = json!({"items":{keyword:bound}});
+            let text = format!("first [{first}] then [{last}]");
+            assert_eq!(
+                extract_conforming_json(&text, &schema),
+                Some(format!("[{first}]")),
+                "{keyword}"
+            );
+        }
     }
 
     fn goal_schema() -> Value {
