@@ -2487,7 +2487,7 @@ mod tests {
                 "model": "claude-sonnet-4.5",
                 "messages": [
                     {"role": "user", "content": [{
-                        "type": "text", "text": "Question",
+                        "type": "text", "text": "Question".repeat(512),
                         "cache_control": {"type": "ephemeral", "ttl": "5m"}
                     }]},
                     {"role": "assistant", "content": [
@@ -3139,7 +3139,7 @@ mod tests {
                 role: "user".to_string(),
                 content: serde_json::json!([{
                     "type": "text",
-                    "text": format!("Message {i} with cc").repeat(60),
+                    "text": format!("Message {i} with cc").repeat(64),
                     "cache_control": {"type": "ephemeral"}
                 }]),
             });
@@ -3164,6 +3164,12 @@ mod tests {
         assert_eq!(usage.cache_covered_est, 0);
         assert_eq!(usage.cache_read, 0);
         assert_eq!(cache.len(), 0, "超过 4 个断点时不得模拟部分成功");
+
+        // 前三个断点过短，也要占用名额；只保留前四个时，第四个应当达标。
+        let mut valid = req;
+        valid.messages.truncate(MAX_BREAKPOINTS);
+        assert!(compute_cache_usage_sync(&cache, &valid, 1).cache_covered_est > 0);
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]
@@ -3456,7 +3462,7 @@ mod tests {
                     clear_at: None,
                     role: "assistant".to_string(),
                     content: serde_json::json!([
-                        {"type":"thinking","thinking":"cannot cache"},
+                        {"type":"thinking","thinking":"cannot cache".repeat(350)},
                         {"type":"redacted_thinking","data":"redacted"},
                         {"type":"text","text":"   "}
                     ]),
@@ -3493,14 +3499,21 @@ mod tests {
         use super::super::types::{CacheControl, Message, MessagesRequest};
 
         let request =
-            |content: serde_json::Value, top_cache_control: Option<CacheControl>| MessagesRequest {
+            |mut content: serde_json::Value, top_cache_control: Option<CacheControl>| MessagesRequest {
                 stop_sequences: None,
                 model: "model-a".to_string(),
                 max_tokens: 32,
                 messages: vec![Message {
                     clear_at: None,
                     role: "user".to_string(),
-                    content,
+                    content: {
+                        // 让待校验的块之前就已达到长度门槛，避免短前缀掩盖非法断点。
+                        content.as_array_mut().unwrap().insert(
+                            0,
+                            serde_json::json!({"type":"text","text":"abcd".repeat(1024)}),
+                        );
+                        content
+                    },
                 }],
                 stream: false,
                 system: None,
@@ -3606,7 +3619,7 @@ mod tests {
             &request(
                 serde_json::json!([{
                     "type":"text",
-                    "text":"hello world".repeat(400),
+                    "text":"hello world",
                     "cache_control":{"type":"ephemeral","ttl":"5m"}
                 }]),
                 Some(CacheControl {
