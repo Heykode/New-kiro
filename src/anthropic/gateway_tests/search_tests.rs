@@ -153,6 +153,81 @@ async fn search_shortcut_and_opt_in_model_respect_hidden_thinking() {
 }
 
 #[tokio::test]
+async fn direct_search_cites_only_listed_sources_without_a_model_call() {
+    for cc in [false, true] {
+        for stream in [false, true] {
+            let f = fixture(Mode::SearchSigned).await;
+            let mut payload = search(false, stream);
+            if cc {
+                payload["messages"][0]["content"] = json!([
+                    {"type":"text","text":"Use WebSearch first."},
+                    {"type":"text","text":"Perform a web search for the query: rust"}
+                ]);
+            }
+            let response = send(&f, cc, false, payload).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_string(response).await;
+            assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                f.bodies.lock()[0]["params"]["arguments"]["query"],
+                "rust site:example.org"
+            );
+            assert!(!body.contains("Forbidden") && !body.contains("Impostor"));
+            let (item, text, citations, usage) = if stream {
+                let events = parse_sse(&body);
+                let item = events
+                    .iter()
+                    .find(|(_, v)| v["content_block"]["type"] == "web_search_tool_result")
+                    .unwrap()
+                    .1["content_block"]["content"][0]
+                    .clone();
+                let deltas: Vec<_> = events
+                    .iter()
+                    .filter(|(_, v)| v["index"] == 2)
+                    .map(|(_, v)| v)
+                    .collect();
+                let (stop, blocks) = deltas.split_last().unwrap();
+                assert_eq!(stop["type"], "content_block_stop");
+                assert_eq!(blocks.last().unwrap()["delta"]["type"], "citations_delta");
+                let citations = blocks
+                    .iter()
+                    .filter_map(|v| v["delta"].get("citation").cloned())
+                    .collect();
+                let usage =
+                    events.iter().find(|(e, _)| e == "message_delta").unwrap().1["usage"].clone();
+                (item, sse_text(&events), Value::Array(citations), usage)
+            } else {
+                let reply: Value = serde_json::from_str(&body).unwrap();
+                let blocks = &reply["content"];
+                (
+                    blocks[1]["content"][0].clone(),
+                    blocks[2]["text"].as_str().unwrap().to_owned(),
+                    blocks[2]["citations"].clone(),
+                    reply["usage"].clone(),
+                )
+            };
+            assert_eq!(usage["server_tool_use"]["web_search_requests"], 1);
+            assert!(
+                text.contains("verified evidence") && text.contains("https://www.example.org/a")
+            );
+            assert!(
+                item["encrypted_content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("nk1_")
+            );
+            assert_eq!(
+                citations,
+                json!([{
+                    "type":"web_search_result_location","url":"https://www.example.org/a",
+                    "title":"Reference","cited_text":"verified evidence","encrypted_index":item["encrypted_content"]
+                }])
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn search_first_content_ignores_metadata_and_includes_buffered_output() {
     for cc in [true, false] {
         for structured in [false, true] {

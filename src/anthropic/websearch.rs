@@ -181,32 +181,31 @@ pub(crate) fn has_web_search_among_tools(req: &MessagesRequest) -> bool {
 
 /// 从消息中提取搜索查询
 ///
-/// 读取最后一条 user 消息里的第一个文本块（多轮对话里要搜的是最新的问题，不是第一条），
-/// 并去除 "Perform a web search for the query: " 前缀
+/// Claude Code 可能在查询前后附带独立的指令块。只认最后一条 user 消息中
+/// 以固定前缀开头的显式查询；普通请求仍取第一个有效文本块。
 pub fn extract_search_query(req: &MessagesRequest) -> Option<String> {
+    const PREFIX: &str = "Perform a web search for the query:";
     let last_user = req.messages.iter().rev().find(|m| m.role == "user")?;
-
-    // 提取文本内容
     let text = match &last_user.content {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-            .and_then(|b| b.get("text"))
-            .and_then(|t| t.as_str())?
-            .to_string(),
+        Value::String(s) => s.trim(),
+        Value::Array(blocks) => {
+            let mut texts = blocks
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .filter_map(|b| b["text"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let first = texts.next()?;
+            if first.starts_with(PREFIX) {
+                first
+            } else {
+                texts.find(|s| s.starts_with(PREFIX)).unwrap_or(first)
+            }
+        }
         _ => return None,
     };
-
-    // 去除前缀 "Perform a web search for the query: "
-    const PREFIX: &str = "Perform a web search for the query: ";
-    let query = if text.starts_with(PREFIX) {
-        text[PREFIX.len()..].to_string()
-    } else {
-        text
-    };
-
-    if query.is_empty() { None } else { Some(query) }
+    let query = text.strip_prefix(PREFIX).unwrap_or(text).trim();
+    (!query.is_empty()).then(|| query.to_owned())
 }
 
 /// 生成22位大小写字母和数字的随机字符串
@@ -421,8 +420,12 @@ fn generate_websearch_events(
         // 7. content_block_delta (text_delta) - 搜索结果列表
         // 分块发送文本
         let chunk_size = 100;
-        for chunk in summary.chars().collect::<Vec<_>>().chunks(chunk_size) {
-            let text: String = chunk.iter().collect();
+        let mut chars = summary.chars();
+        loop {
+            let text: String = chars.by_ref().take(chunk_size).collect();
+            if text.is_empty() {
+                break;
+            }
             events.push(SseEvent::new(
                 "content_block_delta",
                 json!({
@@ -434,6 +437,9 @@ fn generate_websearch_events(
                     }
                 }),
             ));
+        }
+        for citation in listing_citations(&search_results) {
+            events.push(super::websearch_loop::citation_event(2, citation));
         }
 
         // 8. content_block_stop (text)
@@ -526,6 +532,23 @@ fn websearch_result_content(search_results: &Option<WebSearchResults>) -> Vec<Va
         .unwrap_or_default()
 }
 
+/// 直连 MCP 的正文逐条列出了过滤后的结果。只引用实际展示的摘要，
+/// 并使用本轮 SearchPolicy 创建的记录标识，不把原始片段当作索引。
+fn listing_citations(outcome: &SearchOutcome) -> Vec<Value> {
+    let Ok(Some(results)) = outcome else {
+        return Vec::new();
+    };
+    results
+        .results
+        .iter()
+        .filter_map(|item| {
+            let index = item.context.as_deref()?;
+            let snippet = item.snippet.as_deref()?;
+            super::search_policy::citation(&item.url, &item.title, index, snippet)
+        })
+        .collect()
+}
+
 fn build_websearch_content(
     query: &str,
     tool_use_id: &str,
@@ -545,7 +568,12 @@ fn build_websearch_content(
         }),
     ];
     if let Ok(results) = search_results {
-        blocks.push(json!({"type": "text", "text": generate_search_summary(query, results)}));
+        let mut text = json!({"type": "text", "text": generate_search_summary(query, results)});
+        let citations = listing_citations(search_results);
+        if !citations.is_empty() {
+            text["citations"] = Value::Array(citations);
+        }
+        blocks.push(text);
     }
     blocks
 }
@@ -955,6 +983,75 @@ mod tests {
         // Anthropic's native web search tool has type=web_search_*.
         assert!(!has_web_search_tool(&req));
         assert!(!has_web_search_among_tools(&req));
+    }
+
+    #[test]
+    fn direct_search_uses_explicit_query_inside_latest_user_turn() {
+        let query = |content: Value| {
+            let req = serde_json::from_value(json!({
+                "model":"test","max_tokens":256,
+                "messages":[
+                    {"role":"user","content":"Perform a web search for the query: old"},
+                    {"role":"assistant","content":"previous answer"},
+                    {"role":"user","content":content}
+                ]
+            }))
+            .unwrap();
+            extract_search_query(&req)
+        };
+        assert_eq!(
+            query(json!([
+                {"type":"text","text":"Use the search tool."},
+                {"type":"tool_result","content":"Perform a web search for the query: ignored"},
+                {"type":"text","text":"  Perform a web search for the query:上海 天气  "},
+                {"type":"text","text":"Show sources."}
+            ]))
+            .as_deref(),
+            Some("上海 天气")
+        );
+        assert_eq!(
+            query(json!("  Perform a web search for the query:   ")),
+            None
+        );
+        assert_eq!(
+            query(json!([{"type":"text","text":"  "},{"type":"image"}])),
+            None
+        );
+        assert_eq!(
+            query(json!([
+                {"type":"text","text":"ordinary query"}, {"type":"text","text":"other text"}
+            ]))
+            .as_deref(),
+            Some("ordinary query")
+        );
+    }
+
+    #[test]
+    fn direct_search_skips_uncitable_hits_and_keeps_unicode_text_intact() {
+        use super::super::search_policy::{SearchHistory, SearchPolicy};
+
+        let snippet = "中文🌏".repeat(80);
+        let mut results: WebSearchResults = serde_json::from_value(json!({"results":[
+            {"title":"Valid","url":"https://example.org/a","snippet":snippet},
+            {"title":"Empty","url":"https://example.org/b","snippet":"  "},
+            {"title":"Missing","url":"https://example.org/c"},
+            {"title":"Invalid","url":"not a URL","snippet":"not a source"}
+        ]}))
+        .unwrap();
+        let policy = SearchPolicy::new(None, &SearchHistory::default(), 1, None).unwrap();
+        policy.process("query", &mut results);
+        let result = Ok(Some(results));
+        let blocks = build_websearch_content("query", "id", &result);
+        let citations = blocks[2]["citations"].as_array().unwrap();
+        assert_eq!(citations.len(), 1);
+        assert_eq!(citations[0]["cited_text"], "中文🌏".repeat(50));
+        let events = generate_websearch_events("m", "query", "id", result, 1);
+        let text: String = events
+            .iter()
+            .filter_map(|e| e.data["delta"]["text"].as_str())
+            .collect();
+        assert_eq!(blocks[2]["text"], text);
+        assert!(text.contains(citations[0]["cited_text"].as_str().unwrap()));
     }
 
     #[test]

@@ -2207,7 +2207,7 @@ fn build_sse_events(
     events
 }
 
-fn citation_event(index: i32, citation: Value) -> SseEvent {
+pub(super) fn citation_event(index: i32, citation: Value) -> SseEvent {
     SseEvent::new("content_block_delta", json!({
         "type":"content_block_delta", "index":index,
         "delta":{"type":"citations_delta","citation":citation}

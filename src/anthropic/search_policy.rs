@@ -92,6 +92,18 @@ pub(super) struct SearchPolicy {
     group: Option<String>,
 }
 
+pub(super) fn citation(url: &str, title: &str, index: &str, snippet: &str) -> Option<Value> {
+    host(url)?;
+    let excerpt: String = snippet.chars().take(150).collect();
+    if excerpt.trim().is_empty() {
+        return None;
+    }
+    Some(json!({
+        "type":"web_search_result_location", "url":url, "title":title,
+        "encrypted_index":index, "cited_text":excerpt
+    }))
+}
+
 impl SearchPolicy {
     pub(super) fn new(
         tools: Option<&[Tool]>,
@@ -200,17 +212,15 @@ impl SearchPolicy {
                 if !links.contains(url) || !found.insert(url) {
                     continue;
                 }
-                if let Some(doc) = self.lookup(item, MAX_DOCUMENT) {
-                    let excerpt: String = doc["snippet"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(150)
-                        .collect();
-                    if !excerpt.is_empty() {
-                        citations.push(json!({"type":"web_search_result_location","url":url,
-                            "title":doc["title"],"encrypted_index":item["encrypted_content"],"cited_text":excerpt}));
-                    }
+                if let Some(doc) = self.lookup(item, MAX_DOCUMENT)
+                    && let Some(source) = citation(
+                        url,
+                        doc["title"].as_str().unwrap_or_default(),
+                        item["encrypted_content"].as_str().unwrap_or_default(),
+                        doc["snippet"].as_str().unwrap_or_default(),
+                    )
+                {
+                    citations.push(source);
                 }
             }
         }
