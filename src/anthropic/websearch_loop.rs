@@ -602,7 +602,7 @@ async fn run_round(
     choice: &super::tool_choice::ToolChoice,
     progress: Option<(&mut WebSearchSseEmitter, ThinkingOutput)>,
 ) -> Result<(RoundOutcome, u64), RoundFailure> {
-    let conversion = match convert_with_choice(payload, tool_compatibility_mode, ConversionPurpose::Generate, choice) {
+    let conversion = match convert_with_choice(payload, tool_compatibility_mode, ConversionPurpose::Generate, choice, None) {
         Ok(c) => c,
         Err(e) => {
             let (et, msg) = match &e {

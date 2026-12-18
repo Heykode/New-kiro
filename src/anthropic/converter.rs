@@ -19,6 +19,7 @@ use crate::kiro::model::requests::tool::{
 };
 use crate::model::config::ToolCompatibilityMode;
 
+use super::signature::GatewayScope;
 use super::types::{ContentBlock, ImageSource, MessagesRequest};
 
 use crate::image_resize::{ResizeConfig, maybe_shrink_image_cached};
@@ -858,6 +859,7 @@ pub(crate) fn compute_thinking_match(
 /// 转换结果
 #[derive(Debug)]
 pub struct ConversionResult {
+    pub(super) gateway_scope: Option<GatewayScope>,
     /// 转换后的 Kiro 请求
     pub conversation_state: ConversationState,
     /// 工具名称映射（短名称 → 原始名称），仅当存在超长工具名时非空
@@ -1084,7 +1086,7 @@ pub(crate) fn convert_request_with_purpose(
     } else {
         Default::default()
     };
-    convert_with_choice(req, tool_compatibility_mode, purpose, &choice)
+    convert_with_choice(req, tool_compatibility_mode, purpose, &choice, None)
 }
 
 pub(super) fn convert_with_choice(
@@ -1092,6 +1094,7 @@ pub(super) fn convert_with_choice(
     tool_compatibility_mode: ToolCompatibilityMode,
     purpose: ConversionPurpose,
     choice: &super::tool_choice::ToolChoice,
+    gateway_key: Option<&super::middleware::KeyContext>,
 ) -> Result<ConversionResult, ConversionError> {
     // 1. 映射模型
     let model_id = map_model(&req.model).ok_or_else(|| {
@@ -1155,6 +1158,9 @@ pub(super) fn convert_with_choice(
     // 没有会话 id 时按内容派生稳定 id（系统提示 + 第一条 user 消息），不再每次随机：
     // 随机 id 让按会话固定凭据的粘性路由永远不命中。
     let conversation_id = resolve_conversation_id(req);
+    let gateway_scope = gateway_key.map(|key| {
+        GatewayScope::new(key, &conversation_id, &req.model, &model_id)
+    });
     // agentContinuationId 从 conversationId 确定性派生，让同一会话的请求体在会话 id 之外
     // 完全一致。实测上游 prompt cache 按内容前缀匹配、与会话 id 无关，所以这一步对缓存
     // 没有直接收益；保留确定性只是为了请求可复现、便于排查。
@@ -1198,6 +1204,7 @@ pub(super) fn convert_with_choice(
         tool_compatibility_mode,
         purpose,
         &mut attachments,
+        gateway_scope.as_ref(),
     )?;
     if purpose == ConversionPurpose::Generate {
         filter_historical_tool_results(&mut history);
@@ -1361,6 +1368,7 @@ pub(super) fn convert_with_choice(
     );
 
     Ok(ConversionResult {
+        gateway_scope,
         conversation_state,
         tool_name_map,
         known_tool_names,
@@ -2721,6 +2729,7 @@ fn finished_assistant_turns(messages: &[super::types::Message]) -> usize {
 ///   注意：该切片与 `req.messages` 可能不同（prefill 时会截断末尾的 assistant 消息），
 ///   调用方应始终使用此参数而非 `req.messages`。
 /// * `model_id` - 已映射的 Kiro 模型 ID
+#[allow(clippy::too_many_arguments)]
 fn build_history(
     req: &MessagesRequest,
     messages: &[super::types::Message],
@@ -2729,6 +2738,7 @@ fn build_history(
     mode: ToolCompatibilityMode,
     purpose: ConversionPurpose,
     attachments: &mut Attachments,
+    gateway: Option<&GatewayScope>,
 ) -> Result<Vec<Message>, ConversionError> {
     let mut history = Vec::new();
 
@@ -2811,6 +2821,7 @@ fn build_history(
                     mode,
                     purpose,
                     buffer_keeps_thinking,
+                    gateway,
                 )?;
                 history.push(Message::Assistant(merged));
                 assistant_buffer.clear();
@@ -2841,6 +2852,7 @@ fn build_history(
             mode,
             purpose,
             buffer_keeps_thinking,
+            gateway,
         )?;
         history.push(Message::Assistant(merged));
     }
@@ -2910,6 +2922,7 @@ fn history_reasoning_content(
     messages: &[&super::types::Message],
     purpose: ConversionPurpose,
     keep_thinking: bool,
+    gateway: Option<&GatewayScope>,
 ) -> Option<KiroReasoningContent> {
     if !keep_thinking || purpose != ConversionPurpose::Generate {
         return None;
@@ -2925,13 +2938,16 @@ fn history_reasoning_content(
         "thinking" => {
             let text = block.get("thinking")?.as_str()?;
             let signature = block.get("signature")?.as_str()?;
-            if text.is_empty() || signature.trim().is_empty()
-                || super::signature::is_local(signature)
-            {
+            if text.is_empty() || signature.trim().is_empty() {
                 return None;
             }
+            let signature = if super::signature::is_local(signature) {
+                gateway?.restore(signature, text)?
+            } else {
+                signature.to_owned()
+            };
             Some(KiroReasoningContent::ReasoningText {
-                text: text.to_owned(), signature: Some(signature.to_owned()),
+                text: text.to_owned(), signature: Some(signature),
             })
         }
         "redacted_thinking" => {
@@ -2951,7 +2967,6 @@ fn convert_assistant_message(
     tool_name_map: &mut HashMap<String, String>,
     mode: ToolCompatibilityMode,
     purpose: ConversionPurpose,
-    keep_thinking: bool,
 ) -> Result<HistoryAssistantMessage, ConversionError> {
     // Keep text segments in order; native reasoning is carried separately.
     let mut segments: Vec<String> = Vec::new();
@@ -3040,7 +3055,6 @@ fn convert_assistant_message(
     };
 
     let mut assistant = AssistantMessage::new(final_content);
-    assistant.reasoning_content = history_reasoning_content(&[msg], purpose, keep_thinking);
     if !tool_uses.is_empty() {
         assistant = assistant.with_tool_uses(tool_uses);
     }
@@ -3058,10 +3072,15 @@ fn merge_assistant_messages(
     mode: ToolCompatibilityMode,
     purpose: ConversionPurpose,
     keep_thinking: bool,
+    gateway: Option<&GatewayScope>,
 ) -> Result<HistoryAssistantMessage, ConversionError> {
     assert!(!messages.is_empty());
+    // 先对整轮做单块检查，再决定能否还原；不要逐条解封后拼接。
+    let reasoning = history_reasoning_content(messages, purpose, keep_thinking, gateway);
     if messages.len() == 1 {
-        return convert_assistant_message(messages[0], tool_name_map, mode, purpose, keep_thinking);
+        let mut message = convert_assistant_message(messages[0], tool_name_map, mode, purpose)?;
+        message.assistant_response_message.reasoning_content = reasoning;
+        return Ok(message);
     }
 
     let mut all_tool_uses: Vec<ToolUseEntry> = Vec::new();
@@ -3069,7 +3088,7 @@ fn merge_assistant_messages(
 
     for msg in messages {
         let converted =
-            convert_assistant_message(msg, tool_name_map, mode, purpose, keep_thinking)?;
+            convert_assistant_message(msg, tool_name_map, mode, purpose)?;
         let am = converted.assistant_response_message;
         if !am.content.trim().is_empty() {
             content_parts.push(am.content);
@@ -3086,7 +3105,7 @@ fn merge_assistant_messages(
     };
 
     let mut assistant = AssistantMessage::new(content);
-    assistant.reasoning_content = history_reasoning_content(messages, purpose, keep_thinking);
+    assistant.reasoning_content = reasoning;
     if !all_tool_uses.is_empty() {
         assistant = assistant.with_tool_uses(all_tool_uses);
     }
@@ -4239,7 +4258,6 @@ mod tests {
                 &mut map,
                 ToolCompatibilityMode::ClaudeCode,
                 ConversionPurpose::Generate,
-                true,
             )
             .unwrap_or_else(|e| panic!("pages={pages} 的历史 Read 应能转换: {e}"));
 
@@ -4999,7 +5017,6 @@ mod tests {
             &mut HashMap::new(),
             ToolCompatibilityMode::Raw,
             ConversionPurpose::Generate,
-            true,
         )
         .expect("应该成功转换");
 
@@ -5042,7 +5059,6 @@ mod tests {
             &mut HashMap::new(),
             ToolCompatibilityMode::Raw,
             ConversionPurpose::Generate,
-            true,
         )
         .expect("应该成功转换");
 
@@ -5170,6 +5186,7 @@ mod tests {
             ToolCompatibilityMode::Raw,
             ConversionPurpose::Generate,
             true,
+            None,
         )
         .expect("合并应成功");
 
@@ -6513,7 +6530,7 @@ mod native_history_reasoning_tests {
     }
 
     fn convert(messages: &[&super::super::types::Message], purpose: ConversionPurpose, keep: bool) -> AssistantMessage {
-        merge_assistant_messages(messages, &mut HashMap::new(), ToolCompatibilityMode::Raw, purpose, keep)
+        merge_assistant_messages(messages, &mut HashMap::new(), ToolCompatibilityMode::Raw, purpose, keep, None)
             .unwrap().assistant_response_message
     }
 

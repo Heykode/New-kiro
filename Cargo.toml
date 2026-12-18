@@ -32,6 +32,7 @@ uuid = { version = "1.10", features = ["v1", "v4", "v5", "fast-rng"] }
 fastrand = "2"
 sha2 = "0.10"
 hmac = "0.12"
+ring = "0.17"
 hex = "0.4"
 crc = "3"           # CRC32C 计算
 crc32fast = "1"     # Event Stream CRC32（硬件加速）

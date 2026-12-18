@@ -1087,6 +1087,7 @@ enum RefusalFallbackResolution {
 
 /// 持有原始请求的回退计划（按移动语义接管 `MessagesRequest`，正常路径零克隆）。
 struct RefusalFallbackPlan {
+    gateway_key: Option<KeyContext>,
     manager: crate::model::refusal_fallback::RefusalFallbackManager,
     original_model: String,
     target_model: String,
@@ -1096,6 +1097,7 @@ struct RefusalFallbackPlan {
 }
 
 struct PreparedFallbackRequest {
+    gateway_scope: Option<super::signature::GatewayScope>,
     request_body: String,
     tool_name_map: std::collections::HashMap<String, String>,
     known_tool_names: std::collections::HashSet<String>,
@@ -1106,7 +1108,10 @@ struct PreparedFallbackRequest {
 impl RefusalFallbackPlan {
     fn prepare(&mut self, choice: &ToolChoice) -> Result<PreparedFallbackRequest, String> {
         self.payload.model = self.target_model.clone();
-        let conversion = convert_with_choice(&self.payload, self.tool_compatibility_mode, ConversionPurpose::Generate, choice)
+        let conversion = convert_with_choice(
+            &self.payload, self.tool_compatibility_mode, ConversionPurpose::Generate, choice,
+            self.gateway_key.as_ref(),
+        )
             .map_err(|e| format!("回退模型转换请求失败: {e}"))?;
         let invoke_tool_schemas = super::stream::invoke_tool_schemas_from_state(
             &conversion.conversation_state,
@@ -1121,6 +1126,7 @@ impl RefusalFallbackPlan {
         let request_body = serde_json::to_string(&kiro_request)
             .map_err(|e| format!("回退模型序列化请求失败: {e}"))?;
         Ok(PreparedFallbackRequest {
+            gateway_scope: conversion.gateway_scope,
             request_body,
             tool_name_map: conversion.tool_name_map,
             known_tool_names: conversion.known_tool_names,
@@ -1416,8 +1422,11 @@ pub(super) async fn post_messages_with_native_reasoning(
 
     // 转换请求
     let convert_start = Instant::now();
+    let gateway_key = (state.gateway_stream_signatures && source == MessageSource::Messages)
+        .then_some(&key_ctx);
     let conversion_result = match convert_with_choice(
         &payload, state.tool_compatibility_mode, ConversionPurpose::Generate, &choice,
+        gateway_key,
     )
     {
         Ok(result) => result,
@@ -1544,6 +1553,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             target_model,
             conversation_id,
         } => Some(RefusalFallbackPlan {
+            gateway_key: gateway_key.cloned(),
             manager,
             original_model,
             target_model,
@@ -1564,6 +1574,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             // L7：流式与非流式一致，遵守 extractThinking 配置。
             extract_thinking,
             matches!(source, MessageSource::Chat { stream_native_reasoning: true }),
+            conversion_result.gateway_scope,
             tool_name_map,
             known_tool_names,
             invoke_tool_schemas,
@@ -1609,6 +1620,7 @@ async fn handle_stream_request(
     input_tokens: i32,
     thinking_enabled: ThinkingOutput,
     stream_native_reasoning: bool,
+    gateway_scope: Option<super::signature::GatewayScope>,
     tool_name_map: std::collections::HashMap<String, String>,
     known_tool_names: std::collections::HashSet<String>,
     invoke_tool_schemas: super::stream::InvokeToolSchemas,
@@ -1662,6 +1674,7 @@ async fn handle_stream_request(
         known_tool_names,
     );
     ctx.choice = choice;
+    ctx.gateway_scope = gateway_scope;
     ctx.omit_thinking_text = thinking_enabled == ThinkingOutput::Omitted;
     ctx.set_stream_native_reasoning(stream_native_reasoning);
     ctx.set_invoke_tool_schemas(invoke_tool_schemas);
@@ -1889,6 +1902,7 @@ fn create_sse_stream(
                                                         prepared.tool_name_map,
                                                         prepared.known_tool_names,
                                                         prepared.invoke_tool_schemas,
+                                                        prepared.gateway_scope,
                                                     );
                                                     let close_events = settlement.hold_if_structured(close_events);
                                                     let bytes: Vec<Result<Bytes, Infallible>> = close_events
@@ -3231,8 +3245,10 @@ async fn post_messages_cc_inner(
 
     // 转换请求
     let convert_start = Instant::now();
+    let gateway_key = state.gateway_stream_signatures.then_some(&key_ctx);
     let conversion_result = match convert_with_choice(
         &payload, state.tool_compatibility_mode, ConversionPurpose::Generate, &choice,
+        gateway_key,
     )
     {
         Ok(result) => result,
@@ -3358,6 +3374,7 @@ async fn post_messages_cc_inner(
             target_model,
             conversation_id,
         } => Some(RefusalFallbackPlan {
+            gateway_key: gateway_key.cloned(),
             manager,
             original_model,
             target_model,
@@ -3376,6 +3393,7 @@ async fn post_messages_cc_inner(
             &effective_model,
             // L7：流式与非流式一致，遵守 extractThinking 配置。
             extract_thinking,
+            conversion_result.gateway_scope,
             tool_name_map,
             known_tool_names,
             invoke_tool_schemas,
@@ -3422,6 +3440,7 @@ async fn handle_cc_stream_request(
     request_body: &str,
     model: &str,
     thinking_enabled: ThinkingOutput,
+    gateway_scope: Option<super::signature::GatewayScope>,
     tool_name_map: std::collections::HashMap<String, String>,
     known_tool_names: std::collections::HashSet<String>,
     invoke_tool_schemas: super::stream::InvokeToolSchemas,
@@ -3442,6 +3461,7 @@ async fn handle_cc_stream_request(
         fallback_input_tokens,
         thinking_enabled,
         false,
+        gateway_scope,
         tool_name_map,
         known_tool_names,
         invoke_tool_schemas,
@@ -4302,6 +4322,7 @@ mod tests {
     #[test]
     fn fallback_identity_is_rebuilt_from_target_route() {
         let mut plan = RefusalFallbackPlan {
+            gateway_key: None,
             manager: crate::model::refusal_fallback::RefusalFallbackManager::new(Default::default()),
             original_model: "claude-opus-5.5".into(),
             target_model: "claude-sonnet-4-6".into(),

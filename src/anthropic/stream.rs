@@ -1647,6 +1647,7 @@ pub struct StreamContext {
     pub thinking_block_index: Option<i32>,
     /// 当前块的原生签名分片及兼容签名状态
     pending_thinking_signature: super::signature::BlockSignature,
+    pub(super) gateway_scope: Option<super::signature::GatewayScope>,
     /// 当前块已向客户端发过正文，关闭时不再补空增量。
     sent_thinking_text: bool,
     /// 文本块索引（thinking 启用时动态分配）
@@ -1775,6 +1776,7 @@ impl StreamContext {
             thinking_extracted: false,
             thinking_block_index: None,
             pending_thinking_signature: Default::default(),
+            gateway_scope: None,
             sent_thinking_text: false,
             text_block_index: None,
             strip_thinking_leading_newline: false,
@@ -1872,16 +1874,19 @@ impl StreamContext {
     /// 为同一条 SSE 流切换到回退模型做准备：
     /// - 若前一次尝试已打开 thinking 块，先补发 `signature_delta` 与 `content_block_stop` 合法闭合；
     /// - 清空单次尝试状态，保留 `message_start`、`next_block_index`（单调递增）以及已打开的空文本块。
-    pub fn prepare_for_refusal_fallback(
+    pub(super) fn prepare_for_refusal_fallback(
         &mut self,
         fallback_model: String,
         tool_name_map: HashMap<String, String>,
         known_tool_names: std::collections::HashSet<String>,
         invoke_tool_schemas: InvokeToolSchemas,
+        gateway_scope: Option<super::signature::GatewayScope>,
     ) -> Vec<SseEvent> {
+        // 旧块必须用原模型的签名范围闭合。
         let events = self.finish_thinking_at_boundary();
 
         self.model = fallback_model;
+        self.gateway_scope = gateway_scope;
         self.tool_name_map = tool_name_map;
         self.known_tool_names = known_tool_names;
         self.set_invoke_tool_schemas(invoke_tool_schemas);
@@ -2631,7 +2636,8 @@ impl StreamContext {
 
     // Python/TS SDK 对 signature_delta 赋值而非追加，完整拼接后再发送一次。
     fn create_signature_delta_event(&mut self, index: i32) -> SseEvent {
-        let signature = std::mem::take(&mut self.pending_thinking_signature).finish(&self.model);
+        let signature = std::mem::take(&mut self.pending_thinking_signature)
+            .finish(&self.model, self.gateway_scope.as_ref());
         SseEvent::new(
             "content_block_delta",
             json!({
@@ -5636,7 +5642,7 @@ mod tests {
             ..Default::default()
         }));
         events.extend(ctx.prepare_for_refusal_fallback(
-            "target".into(), Default::default(), Default::default(), Default::default(),
+            "target".into(), Default::default(), Default::default(), Default::default(), None,
         ));
         events.extend(ctx.process_reasoning_content(&crate::kiro::model::events::ReasoningContentEvent {
             text: Some("new".into()),

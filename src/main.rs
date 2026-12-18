@@ -408,6 +408,7 @@ async fn main() {
         config.extract_thinking,
         config.tool_compatibility_mode,
     )
+    .with_gateway_stream_signatures(config.gateway_stream_signatures)
     .with_shared_kiro_provider(kiro_provider.clone())
     .with_usage(
         Some(client_key_manager.clone()),

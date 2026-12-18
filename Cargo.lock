@@ -1631,6 +1631,7 @@ dependencies = [
  "pdf-extract",
  "redis",
  "reqwest",
+ "ring",
  "rusqlite",
  "rust-embed",
  "rust_decimal",

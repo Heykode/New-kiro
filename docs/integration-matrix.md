@@ -52,6 +52,13 @@
 - 余额与统计：余额和采集时间来自同一份数据，列表清空余额后不再显示旧查询值。概览预设使用服务端 `range` 参数，按现有小时或天粒度汇总；自定义日期仍使用 `startDate`、`endDate`。
 - 上游核对：正式版仍为 [v0.9.11](https://github.com/ZyphrZero/kiro.rs/releases/tag/v0.9.11)，[master `01856e13`](https://github.com/ZyphrZero/kiro.rs/commit/01856e138bdee57bb0b724f571a565c3163407d9) 与上次核对相同，较正式版多 11 笔提交（含合并）。已部分移植 #190 和 #194；[#192](https://github.com/ZyphrZero/kiro.rs/pull/192) 将纯工具调用等没有正文的历史助手消息占位从空格改为空字符串，本次未合并。
 
+## 流式思考签名（2026-12-18，相对 `9441847`）
+
+| 依据 | New kiro 的适配范围 |
+|---|---|
+| 2ue/kiro.rs [流式分支](https://github.com/2ue/kiro.rs/blob/90e6f5b0571fa2714a332275be8dbe71120d833c/src/anthropic/stream.rs#L4553-L4575)、[换签测试](https://github.com/2ue/kiro.rs/blob/90e6f5b0571fa2714a332275be8dbe71120d833c/src/anthropic/stream.rs#L6978-L7014)、[非流式分支](https://github.com/2ue/kiro.rs/blob/90e6f5b0571fa2714a332275be8dbe71120d833c/src/anthropic/handlers.rs#L16108-L16124) | 采纳默认关闭、仅普通 Messages 流式可替换已有原签名、非流式优先保留原签名的策略。使用自有 `new-kiro:gateway:` 标识。未照搬签名布局或提前发出思考块的时机；[原提交](https://github.com/2ue/kiro.rs/commit/9c6db7bf1327106b1f89ae4e153f484ffc5272c8)同时更改多项行为，不能单独推算换签对评分的影响。 |
+| [2ue 历史过滤](https://github.com/2ue/kiro.rs/blob/90e6f5b0571fa2714a332275be8dbe71120d833c/src/anthropic/converter/history.rs#L375-L384)、[pleaseai/shunt 回传隔离](https://github.com/pleaseai/shunt/commit/dedb858919222e887fab5125a655add2cc7da9fa) | 2ue 排除自产签名。这里另参考 shunt 封装、核验来源后恢复的做法，用进程内临时密钥认证加密原签名。模拟上游验证两个入口的工具续轮、分片拼接、隐藏正文、改动内容、切换路由和 Key 隔离。见 `src/anthropic/gateway_tests/signature_tests.rs` 及 `src/anthropic/signature.rs`。 |
+
 ## 本轮依据和验证（相对 `9601f7d`）
 
 - 取用上游 ZyphrZero `01856e13`（组织登录和模型字段）、`9b56eba4`、`4390d575`（图片）；zc-zhangchen `b97d07ce`、`cef3eb32`（并发）、`1240b5f3`、`2e6220e3`（仅 Key 持久化）；claywong `d2126f2a`（优先级）。

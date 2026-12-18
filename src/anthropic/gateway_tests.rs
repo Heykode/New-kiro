@@ -33,6 +33,7 @@ use serde_json::json;
 mod chat_stream_tests;
 mod search_tests;
 mod choice_tests;
+mod signature_tests;
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
@@ -61,6 +62,7 @@ enum Mode {
     InvalidFrame,
     Empty,
     Tools,
+    SignedTool,
     ToolStop(&'static str, &'static str),
     ReplayedTool(&'static str),
     AccountLimit(Option<&'static str>, bool),
@@ -819,10 +821,18 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                 bytes.extend(frame("metadataEvent", json!({"stopReason":reason})));
                 return Response::new(Body::from(bytes));
             }
-            if matches!(mode, Mode::Tools)
+            if matches!(mode, Mode::SignedTool) && calls.load(Ordering::Relaxed) > 1 {
+                return Response::new(Body::from(frame("assistantResponseEvent", json!({"content":"done"}))));
+            }
+            if matches!(mode, Mode::Tools | Mode::SignedTool)
                 || (matches!(mode, Mode::CompactionRetry) && calls.load(Ordering::Relaxed) == 1)
             {
                 let mut bytes = Vec::new();
+                if matches!(mode, Mode::SignedTool) {
+                    bytes.extend(frame("reasoningContentEvent", json!({"text":"检查", "signature":"native-"})));
+                    bytes.extend(frame("reasoningContentEvent", json!({"text":" tool\n"})));
+                    bytes.extend(frame("reasoningContentEvent", json!({"signature":"tail"})));
+                }
                 for part in [
                     frame("toolUseEvent", json!({"name":"run", "toolUseId":"call_1", "input":"{\"command\":", "stop":false})),
                     frame("toolUseEvent", json!({"name":"run", "toolUseId":"call_1", "input":"\"hello\"}", "stop":true})),
@@ -896,6 +906,7 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
         second.kiro_api_key = Some("fixture-second".into());
         credentials.push(second);
     }
+    let gateway_stream_signatures = config.gateway_stream_signatures;
     let manager = Arc::new(MultiTokenManager::new(config, credentials, None, None, false).unwrap());
     let endpoints = HashMap::from([(
         "fixture".to_owned(),
@@ -903,6 +914,7 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
     )]);
     let provider = KiroProvider::new(manager, endpoints, "fixture".to_owned());
     let state = AppState::new(false, ToolCompatibilityMode::Raw)
+        .with_gateway_stream_signatures(gateway_stream_signatures)
         .with_shared_kiro_provider(Arc::new(provider));
     Fixture {
         state,

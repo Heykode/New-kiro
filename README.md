@@ -393,6 +393,7 @@ Admin API 鉴权同样支持：
 | `selfHealMaxConsecutiveRounds` | `5` | 连续自愈且无成功的最大轮数（`0`=不限），超限即停并提示人工介入 |
 | `modelCacheTtlSecs` | `3600` | 每个凭据的上游可用模型缓存 TTL（秒） |
 | `extractThinking` | `true` | 非流式响应是否把旧 `<thinking>` 文本提取成 thinking block |
+| `gatewayStreamSignatures` | `false` | 普通 Messages 流式响应是否用本机网关签名封装上游思考签名。修改后重启生效 |
 | `cacheMeteringCapacity` | `262144` | prompt cache 计量条目上限，钳到 `[1024, 8388608]`；见下方「计量容量选型」 |
 | `cacheMeteringPersistEnabled` | `false` | 是否把计量快照落到 `cache_metering.json`（**0.9.x 起默认关闭**） |
 | `cacheMeteringFlushIntervalSecs` | `300` | 快照落盘间隔（秒），钳到 `[10, 3600]`，仅在落盘开启时有意义 |
@@ -713,12 +714,16 @@ Adaptive thinking：
 Kiro 上游可能返回原生 `reasoningContentEvent`。`kiro-rs` 会把它转换为 Anthropic 兼容内容：
 
 - `text` → 流式 `thinking_delta`，非流式 `thinking` block。
-- 同一块的上游签名分片会按顺序拼接。流式在 `content_block_stop` 之前发送一次完整的 `signature_delta`，非流式在 `thinking.signature` 返回。即使思考正文为空，也保留上游签名。
-- 仅在已产生思考块但上游未签名时，网关用当前进程的临时密钥为模型名和正文生成带 `new-kiro:gateway:v1:` 前缀的兼容签名。它不证明上游模型身份。回传历史时会排除网关签名、旧占位符和空正文块。
+- 同一块的上游签名分片会按顺序拼接。流式在 `content_block_stop` 之前发送一次完整的 `signature_delta`，非流式在 `thinking.signature` 返回。默认透传原签名，即使思考正文为空。
+- 已产生思考块但上游未签名时，网关用当前进程的临时密钥为模型名和正文生成带 `new-kiro:gateway:v1:` 前缀的兼容签名。该签名只用于展示。
 - `redactedContent` → `redacted_thinking` block。
 - Anthropic Messages 请求关闭思考输出时，网关会隐藏原生思考、签名和加密内容。
 
 非流式响应优先使用原生 reasoning 事件；只有没有原生 reasoning 时，才回退到旧的 `<thinking>...</thinking>` 文本提取路径。
+
+可选的流式换签：在 `config.json` 设置 `"gatewayStreamSignatures": true` 并重启。`/v1/messages` 和 `/cc/v1/messages` 普通流式响应使用 `new-kiro:gateway:v2:` 封装上游原签名。非流式输出、独立 WebSearch 流程和 OpenAI 适配层不换签。两种网关签名都不能证明模型身份。
+
+客户端应原样回传 `thinking` 块。普通 Messages 续轮（含非流式）在同一进程中校验入口 Key、分组、会话、请求模型、目标模型和正文。仅对原本允许回放的单个完整块还原原签名。进程重启、跨副本、校验失败、正文为空或同轮有多个思考块时，跳过这段思考历史，保留工具调用和工具结果。网关签名本身不会传给 Kiro。多副本未配置会话粘性时建议保留默认值；关闭开关并重启后恢复透传。
 
 结束原因优先采用上游 `metadataEvent.stopReason`。只有 thinking 的响应不会被自动改写成 `max_tokens`，也不会补造空格正文；真实的输出上限仍按上游事件报告。
 

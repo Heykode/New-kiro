@@ -41,6 +41,7 @@ pub struct AppState {
     pub kiro_provider: Option<Arc<KiroProvider>>,
     /// 是否开启非流式响应的 thinking 块提取
     pub extract_thinking: bool,
+    pub(super) gateway_stream_signatures: bool,
     /// 工具兼容模式（ClaudeCode 内置工具名/入参双向适配 / Raw 透传）
     pub tool_compatibility_mode: crate::model::config::ToolCompatibilityMode,
     /// 客户端 Key 管理器（可选，未启用 Admin 时为 None）
@@ -77,6 +78,7 @@ impl AppState {
             search_history: Default::default(),
             kiro_provider: None,
             extract_thinking,
+            gateway_stream_signatures: false,
             tool_compatibility_mode,
             client_keys: None,
             usage_recorder: None,
@@ -86,6 +88,11 @@ impl AppState {
             custom_headers: None,
             refusal_fallback: None,
         }
+    }
+
+    pub fn with_gateway_stream_signatures(mut self, enabled: bool) -> Self {
+        self.gateway_stream_signatures = enabled;
+        self
     }
 
     /// 注入可与 Admin 控制面共享的 KiroProvider。

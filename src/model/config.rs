@@ -379,6 +379,10 @@ pub struct Config {
     #[serde(default = "default_extract_thinking")]
     pub extract_thinking: bool,
 
+    /// 普通 Messages 流式响应使用可验证还原的本机网关签名，默认透传上游签名。
+    #[serde(default)]
+    pub gateway_stream_signatures: bool,
+
     /// 工具兼容模式。默认 `raw` 保留客户端工具定义与参数；`claude-code` 显式启用旧映射。
     #[serde(default = "default_tool_compatibility_mode")]
     pub tool_compatibility_mode: ToolCompatibilityMode,
@@ -694,6 +698,7 @@ impl Default for Config {
             proxy_direct_fallback_enabled: false,
             model_cache_ttl_secs: default_model_cache_ttl_secs(),
             extract_thinking: default_extract_thinking(),
+            gateway_stream_signatures: false,
             tool_compatibility_mode: default_tool_compatibility_mode(),
             default_endpoint: default_endpoint(),
             api_domain: ApiDomain::default(),
