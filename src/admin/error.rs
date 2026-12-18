@@ -19,6 +19,8 @@ pub enum AdminServiceError {
     /// 上游服务调用失败（网络、API 错误等）
     UpstreamError(String),
 
+    ModelAccessRestricted,
+
     BuilderBalanceProfileRejected,
 
     InvalidBalance { id: u64 },
@@ -42,6 +44,7 @@ impl fmt::Display for AdminServiceError {
                 write!(f, "凭据不存在: {}", id)
             }
             AdminServiceError::UpstreamError(_) => write!(f, "上游服务请求失败"),
+            AdminServiceError::ModelAccessRestricted => write!(f, "当前账号无权使用该模型"),
             AdminServiceError::BuilderBalanceProfileRejected => {
                 write!(f, "{}", crate::kiro::token_manager::BuilderBalanceProfileRejected)
             }
@@ -69,6 +72,7 @@ impl AdminServiceError {
         match self {
             AdminServiceError::NotFound { .. } => StatusCode::NOT_FOUND,
             AdminServiceError::UpstreamError(_) => StatusCode::BAD_GATEWAY,
+            AdminServiceError::ModelAccessRestricted => StatusCode::FORBIDDEN,
             AdminServiceError::BuilderBalanceProfileRejected => StatusCode::BAD_GATEWAY,
             AdminServiceError::InvalidBalance { .. } => StatusCode::BAD_GATEWAY,
             AdminServiceError::BalanceInvalidated => StatusCode::CONFLICT,
@@ -83,6 +87,9 @@ impl AdminServiceError {
         match &self {
             AdminServiceError::NotFound { .. } => AdminErrorResponse::not_found(self.to_string()),
             AdminServiceError::UpstreamError(_) => AdminErrorResponse::api_error(self.to_string()),
+            AdminServiceError::ModelAccessRestricted => {
+                AdminErrorResponse::new("permission_error", self.to_string())
+            }
             AdminServiceError::InvalidBalance { .. } => {
                 AdminErrorResponse::api_error(self.to_string())
             }

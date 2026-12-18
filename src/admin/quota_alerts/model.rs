@@ -59,6 +59,8 @@ impl Default for AlertMode {
 pub struct AlertSettings {
     pub account: AlertMode,
     pub pool: AlertMode,
+    #[serde(default)]
+    pub no_claude_enabled: bool,
     pub pool_cooldown_secs: u64,
     pub max_data_age_secs: u64,
 }
@@ -68,6 +70,7 @@ impl Default for AlertSettings {
         Self {
             account: AlertMode::default(),
             pool: AlertMode::default(),
+            no_claude_enabled: false,
             pool_cooldown_secs: 3600,
             max_data_age_secs: 900,
         }

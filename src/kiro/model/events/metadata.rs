@@ -104,6 +104,19 @@ pub struct MetadataEvent {
 }
 
 impl MetadataEvent {
+    /// 上游也用 CONTENT_FILTERED 表达模型权限不足。带安全类别的事件仍是内容拒答。
+    pub fn is_model_access_restricted(&self) -> bool {
+        let Some(refusal) = self.stop_details.as_ref().and_then(|d| d.refusal.as_ref()) else {
+            return false;
+        };
+        self.stop_reason.as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(CONTENT_FILTERED_STOP_REASON))
+            && refusal.category.as_deref().is_none_or(|s| s.trim().is_empty())
+            && refusal.explanation.as_deref().is_some_and(|s| {
+                s.to_ascii_lowercase().contains("access to this model is restricted")
+            })
+    }
+
     /// 上游内容过滤拦截时返回可读的拒答说明（`category: explanation`），否则 `None`。
     ///
     /// 拦截后上游只下发 reasoning、不下发正文和 meteringEvent；不识别这一信号会把

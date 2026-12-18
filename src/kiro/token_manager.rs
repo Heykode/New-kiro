@@ -1627,6 +1627,8 @@ pub struct MultiTokenManager {
     stats_dirty: AtomicBool,
     /// 每个凭据最后一次成功加载的完整模型列表。
     model_cache: Mutex<HashMap<u64, ModelCacheEntry>>,
+    /// 只唤醒观察者，不在模型刷新路径等待告警投递。
+    model_changes: tokio::sync::watch::Sender<()>,
     /// 每凭据单飞锁，避免并发模型列表请求重复访问上游。
     model_refresh_locks: Mutex<HashMap<u64, Arc<TokioMutex<()>>>>,
     // 只限制自动查询。手动刷新、切换代理和凭据更新不受上一轮失败影响。
@@ -2006,6 +2008,7 @@ impl MultiTokenManager {
             last_stats_save_at: Mutex::new(None),
             stats_dirty: AtomicBool::new(false),
             model_cache: Mutex::new(HashMap::new()),
+            model_changes: tokio::sync::watch::Sender::new(()),
             model_refresh_locks: Mutex::new(HashMap::new()),
             model_retry_after: Mutex::new(HashMap::new()),
             model_refresh_semaphore: Semaphore::new(4),
@@ -2088,6 +2091,34 @@ impl MultiTokenManager {
         StdDuration::from_secs(self.config.model_cache_ttl_secs)
     }
 
+    pub(crate) fn subscribe_model_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        let mut changes = self.model_changes.subscribe();
+        // 启动预热可能早于告警服务，首次也检查已缓存的目录。
+        changes.mark_changed();
+        changes
+    }
+
+    pub(crate) fn notify_model_changes(&self) {
+        self.model_changes.send_replace(());
+    }
+
+    /// 卡片和告警共用判定；未查询、过期、失败或没有有效 ID 都是未知。
+    pub(crate) fn claude_model_statuses(&self) -> HashMap<u64, (bool, Instant)> {
+        let ttl = self.model_cache_ttl();
+        self.model_cache.lock().iter().filter_map(|(&id, entry)| {
+            if entry.refresh_failed || entry.refreshed_at.elapsed() >= ttl {
+                return None;
+            }
+            let mut ids = entry.response.models.iter()
+                .map(|model| model.model_id.trim())
+                .filter(|id| !id.is_empty())
+                .peekable();
+            ids.peek()?;
+            let has_claude = ids.any(|id| id.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("claude")));
+            Some((id, (has_claude, entry.refreshed_at)))
+        }).collect()
+    }
+
     /// Only inspect the existing catalog; opening the admin console must not send requests.
     pub(crate) fn model_catalog_snapshot(&self, id: u64, details: bool) -> Option<CatalogSnapshot> {
         let cache = self.model_cache.lock();
@@ -2135,6 +2166,7 @@ impl MultiTokenManager {
     fn remove_model_cache(&self, id: u64) {
         self.invalidate_model_cache(id);
         self.model_refresh_locks.lock().remove(&id);
+        self.notify_model_changes();
     }
 
     pub fn invalidate_all_model_caches(&self) {
@@ -2249,6 +2281,7 @@ impl MultiTokenManager {
                         refreshed_at: Instant::now(),
                     },
                 );
+                self.notify_model_changes();
             }
         }
         Ok(response)
@@ -2406,19 +2439,24 @@ impl MultiTokenManager {
     /// 业务请求不会写模型缓存，运行时新增的凭据若不主动拉取会一直是 Unknown：
     /// 它其实不支持的模型也不会被标记为 Unsupported，选号时照样会分到这些
     /// 模型的请求并返回 400。拉取失败时保持 Unknown，与改动前行为一致。
-    fn warm_model_cache_for(self: &Arc<Self>, id: u64) {
+    pub(crate) fn warm_model_cache_for(self: &Arc<Self>, id: u64) {
+        if self.model_cache.lock().get(&id)
+            .is_some_and(|entry| entry.refreshed_at.elapsed() < self.model_cache_ttl())
+        {
+            return;
+        }
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             match manager.refresh_model_cache_for(id, false).await {
                 Ok(response) => tracing::info!(
                     credential_id = id,
                     models = response.models.len(),
-                    "新增凭据模型缓存预热完成"
+                    "凭据模型缓存预热完成"
                 ),
                 Err(error) => tracing::warn!(
                     credential_id = id,
                     error = %error,
-                    "新增凭据模型缓存预热失败，暂按 Unknown 参与调度"
+                    "凭据模型缓存预热失败，沿用已有模型缓存（若有）"
                 ),
             }
         });
@@ -4430,12 +4468,12 @@ impl MultiTokenManager {
     /// 管理员对同一账号的登录、停用和重置必须按写盘顺序生效。
     /// 只在副本上准备变更；保存期间释放 entries，成功后仅重放本次修改的字段。
     /// `apply` 只能修改条目本身，不能产生额外副作用。
-    fn commit_admin_edit(
+    fn commit_admin_edit<R>(
         &self,
         id: u64,
         validate: impl FnOnce(&[CredentialEntry], usize) -> anyhow::Result<()>,
-        apply: impl Fn(&mut CredentialEntry),
-    ) -> anyhow::Result<()> {
+        apply: impl Fn(&mut CredentialEntry) -> R,
+    ) -> anyhow::Result<R> {
         let _write = self.persist_lock.lock();
         let mut entries = self.entries.lock();
         let idx = entries
@@ -4445,8 +4483,7 @@ impl MultiTokenManager {
         entries[idx].ensure_not_pending()?;
         validate(&entries, idx)?;
         if self.credentials_path.is_none() {
-            apply(&mut entries[idx]);
-            return Ok(());
+            return Ok(apply(&mut entries[idx]));
         }
         let mut candidate = entries[idx].clone();
         apply(&mut candidate);
@@ -4457,16 +4494,16 @@ impl MultiTokenManager {
         drop(entries);
         self.persist_credentials_snapshot(&snapshot)?;
         // 增删也由 persist_lock 串行化，索引在发布前不会变化。
-        apply(&mut self.entries.lock()[idx]);
-        Ok(())
+        Ok(apply(&mut self.entries.lock()[idx]))
     }
 
-    /// 设置凭据禁用状态（Admin API）
-    pub fn set_disabled(&self, id: u64, disabled: bool) -> anyhow::Result<()> {
+    /// 仅在实际发布了「停用 → 启用」时返回 true，避免重复预热或写盘失败后查询。
+    pub fn set_disabled(&self, id: u64, disabled: bool) -> anyhow::Result<bool> {
         self.commit_admin_edit(
             id,
             |_, _| Ok(()),
             |entry| {
+                let reenabled = entry.disabled && !disabled;
                 entry.disabled = disabled;
                 entry.quota_exceeded_at = None;
                 if !disabled {
@@ -4479,6 +4516,7 @@ impl MultiTokenManager {
                     entry.disabled_reason = Some(DisabledReason::Manual);
                 }
                 entry.clear_self_heal_streak();
+                reenabled
             },
         )
     }
@@ -4736,8 +4774,8 @@ impl MultiTokenManager {
         Ok(())
     }
 
-    /// 重置凭据失败计数并重新启用（Admin API）
-    pub fn reset_and_enable(&self, id: u64) -> anyhow::Result<()> {
+    /// 重置凭据失败计数并返回是否从停用恢复。
+    pub fn reset_and_enable(&self, id: u64) -> anyhow::Result<bool> {
         self.commit_admin_edit(
             id,
             |entries, idx| {
@@ -4746,7 +4784,11 @@ impl MultiTokenManager {
                 }
                 Ok(())
             },
-            CredentialEntry::reset_health,
+            |entry| {
+                let reenabled = entry.disabled;
+                entry.reset_health();
+                reenabled
+            },
         )
     }
 
@@ -9843,6 +9885,38 @@ mod tests {
         assert!(!model_account_suspended(429, suspended));
         assert!(!model_account_suspended(403, "Permission denied"));
         assert!(!model_account_suspended(400, "Invalid profileArn"));
+    }
+
+    #[tokio::test]
+    async fn reenable_refreshes_only_stale_or_missing_models_and_updates_routing() {
+        let manager = Arc::new(balanced_manager(vec![grouped_cred("fixture", &[])]));
+        let service = crate::admin::AdminService::new(manager.clone(), vec![]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        manager.set_test_models_fetcher(test_fetcher(calls.clone(), |_| async {
+            Ok(model_response(&["available-now"]))
+        }));
+        seed_model_cache(&manager, 1, &["previous-model"]);
+        manager.model_cache.lock().get_mut(&1).unwrap().refreshed_at =
+            Instant::now() - manager.model_cache_ttl() - StdDuration::from_secs(1);
+        service.set_disabled(1, false).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        service.set_disabled(1, true).unwrap();
+        service.set_disabled(1, false).unwrap();
+        wait_until(|| manager.cached_model_response(1, true).is_some()).await;
+        assert!(manager.select_next_credential(Some("previous-model"), None).is_none());
+        assert!(manager.select_next_credential(Some("available-now"), None).is_some());
+        service.set_disabled(1, true).unwrap();
+        service.reset_and_enable(1).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        service.set_disabled(1, true).unwrap();
+        manager.invalidate_model_cache(1);
+        service.reset_and_enable(1).unwrap();
+        wait_until(|| manager.cached_model_response(1, true).is_some()).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ use tokio::time::sleep;
 
 use crate::admin::trace_db::{TraceAttempt, TraceRoute, TraceSink, outcome, truncate_snippet};
 use crate::http_client::{ProxyConfig, build_client_with_timeouts};
-use crate::kiro::endpoint::{KiroEndpoint, RequestContext};
+use crate::kiro::endpoint::{KiroEndpoint, RequestContext, has_error_reason};
 use crate::kiro::error::{
     NoAvailableCredentialsError, UpstreamContextOverflowError, UpstreamModelUnavailableError,
     UpstreamRateLimitError, UpstreamTimeoutError,
@@ -107,13 +107,53 @@ impl ClientCache {
     }
 }
 
+/// 每次选定实际凭据、即将发送时取计量快照。重试须替换上一次的快照。
+pub(crate) trait AttemptMeter: Send {
+    fn before_send(&mut self, credential_id: u64) -> futures::future::BoxFuture<'_, ()>;
+}
+
 /// API 调用结果，附带本次实际命中的上游凭据 ID（用于用量统计）
 pub struct KiroCallResult {
     pub response: reqwest::Response,
     pub credential_id: u64,
+    pub(crate) acceptance: Option<ModelAcceptance>,
     pub(crate) cost_meter: Option<crate::admin::costs::CallMeter>,
     /// 在途请求守卫，随响应流一起存活，流结束后自动递减并发计数
     pub _in_flight: Option<Arc<InFlightGuard>>,
+}
+
+/// HTTP 200 仍可能是模型权限错误。复用正常解码路径，在首个有效事件确认成功，
+/// 不在响应头与 message_start 之间额外等待或重复解析响应体。
+pub(crate) struct ModelAcceptance {
+    manager: Arc<MultiTokenManager>,
+    id: u64,
+    model: Option<String>,
+    session: Option<String>,
+}
+
+impl ModelAcceptance {
+    pub(crate) fn observe(pending: &mut Option<Self>, event: &crate::kiro::model::events::Event) {
+        use crate::kiro::model::events::Event;
+        if pending.is_none() {
+            return;
+        }
+        match event {
+            Event::Metering(_) | Event::ContextUsage(_) => return,
+            Event::Metadata(meta) if meta.stop_reason.is_none() => return,
+            Event::Metadata(meta) if meta.is_model_access_restricted() => {
+                *pending = None;
+                return;
+            }
+            Event::Error { .. } | Event::Exception { .. } => return,
+            _ => {}
+        }
+        if let Some(call) = pending.take() {
+            call.manager.report_success_for_request(call.id, call.model.as_deref());
+            if let Some(session) = call.session {
+                call.manager.bind_session(&session, call.id);
+            }
+        }
+    }
 }
 
 /// A successful MCP HTTP response whose trace attempt is finalized after body validation.
@@ -310,7 +350,7 @@ impl KiroProvider {
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
     ) -> anyhow::Result<KiroCallResult> {
-        self.call_api_with_retry(request_body, false, sink, group, None).await
+        self.call_api_with_retry(request_body, false, sink, group, None, None).await
     }
 
     pub(crate) async fn test_credential_model(
@@ -318,17 +358,30 @@ impl KiroProvider {
         request_body: &str,
         credential_id: u64,
     ) -> anyhow::Result<KiroCallResult> {
-        self.call_api_with_retry(request_body, false, None, None, Some(credential_id)).await
+        self.call_api_with_retry(request_body, false, None, None, Some(credential_id), None).await
+    }
+
+    /// 普通消息和各轮搜索使用相同的选路与重试机制，管理测试不参与缓存计量。
+    pub(crate) async fn call_api_metered(
+        &self,
+        request_body: &str,
+        is_stream: bool,
+        sink: &dyn TraceSink,
+        group: Option<&str>,
+        meter: &mut dyn AttemptMeter,
+    ) -> anyhow::Result<KiroCallResult> {
+        self.call_api_with_retry(request_body, is_stream, Some(sink), group, None, Some(meter)).await
     }
 
     /// 发送流式 API 请求
+    #[cfg(test)]
     pub async fn call_api_stream(
         &self,
         request_body: &str,
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
     ) -> anyhow::Result<KiroCallResult> {
-        self.call_api_with_retry(request_body, true, sink, group, None).await
+        self.call_api_with_retry(request_body, true, sink, group, None, None).await
     }
 
     /// 发送 MCP API 请求（WebSearch 等工具调用）
@@ -344,6 +397,7 @@ impl KiroProvider {
         Ok(KiroCallResult {
             response: result.response,
             credential_id: result.credential_id,
+            acceptance: None,
             cost_meter: None,
             _in_flight: result.in_flight,
         })
@@ -908,6 +962,7 @@ impl KiroProvider {
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
         diagnostic_id: Option<u64>,
+        mut meter: Option<&mut dyn AttemptMeter>,
     ) -> anyhow::Result<KiroCallResult> {
         // 重试预算按当前请求所属分组的账号数计算，避免小分组按全局账号数获得过多无效重试
         let total_credentials = self.token_manager.total_count_in_group(group).max(1);
@@ -1044,6 +1099,9 @@ impl KiroProvider {
                     tracing::debug!("  header {}", k);
                 }
             }
+            if let Some(meter) = meter.as_deref_mut() {
+                meter.before_send(ctx.id).await;
+            }
             let cost_meter = if let Some(store) = &self.cost_store {
                 let kind = if sink.is_some() { "api" } else { "admin_test" };
                 Some(store.start_call(ctx.id, model.as_deref().unwrap_or(""), endpoint_name,
@@ -1120,15 +1178,15 @@ impl KiroProvider {
                     sink, attempt, ctx.id, endpoint_name, Some(status.as_u16()),
                     outcome::SUCCESS, None, attempt_start,
                 );
-                self.token_manager
-                    .report_success_for_request(ctx.id, model.as_deref());
-                // 上游接受了请求才把会话钉到这个凭据，失败的凭据不会被绑定
-                if diagnostic_id.is_none() && let Some(session) = session_id.as_deref() {
-                    self.token_manager.bind_session(session, ctx.id);
-                }
                 return Ok(KiroCallResult {
                     response,
                     credential_id: ctx.id,
+                    acceptance: Some(ModelAcceptance {
+                        manager: self.token_manager.clone(),
+                        id: ctx.id,
+                        model,
+                        session: if diagnostic_id.is_none() { session_id } else { None },
+                    }),
                     cost_meter,
                     _in_flight: ctx._in_flight.clone(),
                 });
@@ -1154,16 +1212,7 @@ impl KiroProvider {
             };
 
             if status.is_server_error()
-                && serde_json::from_str::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .get("reason")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_owned)
-                    })
-                    .as_deref()
-                    == Some("MODEL_TEMPORARILY_UNAVAILABLE")
+                && has_error_reason(&body, "MODEL_TEMPORARILY_UNAVAILABLE")
             {
                 Self::emit_attempt(
                     sink,
@@ -1332,6 +1381,14 @@ impl KiroProvider {
             }
 
             if status.as_u16() == 429 {
+                // 图片数量是请求本身的限制，重试或冷却账号都无法解决。
+                if has_error_reason(&body, "IMAGE_COUNT_EXCEEDED") {
+                    Self::emit_attempt(
+                        sink, attempt, ctx.id, endpoint_name, Some(429),
+                        outcome::BAD_REQUEST, Some("IMAGE_COUNT_EXCEEDED"), attempt_start,
+                    );
+                    return Err(crate::kiro::error::ImageCountExceeded.into());
+                }
                 let account_rate_limited = endpoint.is_account_rate_limited(&body);
                 match model_api_429_action(
                     account_rate_limited,
@@ -2152,7 +2209,7 @@ mod history_reasoning_retry_tests {
         let mut request = request_body().to_string();
         if !include_reasoning { request = strip_history_reasoning_content(&request).unwrap(); }
         let result = tokio::time::timeout(Duration::from_secs(5),
-            provider.call_api_with_retry(&request, is_stream, Some(&sink), None, None)).await.unwrap();
+            provider.call_api_with_retry(&request, is_stream, Some(&sink), None, None, None)).await.unwrap();
         let success = result.is_ok();
         drop(result);
         server.abort();

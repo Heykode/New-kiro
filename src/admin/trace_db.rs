@@ -246,6 +246,7 @@ pub mod outcome {
     /// 403 + 明确封禁文案：账号被上游封禁/停用，禁用凭据且不参与自愈
     pub const ACCOUNT_SUSPENDED: &str = "account_suspended";
     pub const AUTH_FAILED: &str = "auth_failed";
+    pub const MODEL_RESTRICTED: &str = "model_restricted";
     pub const TRANSIENT: &str = "transient";
     /// 网关自己的单账号 RPM 限流打满：请求没有发到上游，客户端照样收到 429 + Retry-After
     pub const LOCAL_RATE_LIMITED: &str = "local_rate_limited";

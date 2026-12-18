@@ -108,6 +108,7 @@ export function outcomeTone(outcome: string): RailTone {
     case 'success':
       return 'ok'
     case 'quota_exhausted':
+    case 'model_restricted':
     case 'stream_interrupted':
     case 'abandoned_before_headers':
       return 'warn'

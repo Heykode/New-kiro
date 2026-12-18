@@ -15,13 +15,15 @@
 //!      处写入缓存 entry。
 //!    - **无 cache_control**：若无顶层且无任何 block 级 cache_control，则不模拟任何缓存，
 //!      全部计入 uncached input。
+//!    - **隔离与提交**：保留客户端、会话、模型与请求参数隔离，叠加实际选中的凭据 ID。
+//!      重试重新探测，只有成功使用本地模拟的轮次才写入；上游精确用量始终优先。
 //! 2. **20-Block Lookback 回溯查找**：
 //!    - 读取匹配时，从每个断点向后（回溯）最多检查 20 个 block，寻找此前真正写入过的
 //!      最长前缀断点。只能命中此前实际写入过的断点，未声明断点的中间 block 不会写入或命中。
 //!    - 连续的 `tool_use` block 或连续的 `tool_result` block 各按一个回溯位置计算。
 //! 3. **TTL 与滑动续期**：
 //!    - 默认 ephemeral TTL 为 300 秒（5 分钟）；显式 `ttl=\"1h\"` 为 3600 秒（1 小时）。
-//!    - 每个 entry 独立保存自身 TTL。命中时按该 entry 自身的 TTL 从请求时间起滑动续期。
+//!    - 每个 entry 独立保存自身 TTL。仅请求成功后才按该 entry 自身的 TTL 滑动续期。
 //!    - 混合 TTL 规则：1h 断点必须出现在 5m 断点之前；非法顺序不模拟缓存。
 //! 4. **断点上限与守恒**：
 //!    - 请求最多支持 4 个断点；超限请求不模拟缓存。
@@ -78,11 +80,27 @@ pub struct CacheEntry {
     pub last_hit_at: i64,
 }
 
+impl CacheEntry {
+    fn renewed(tokens: u32, ttl_secs: i64, now: i64, previous: Option<&Self>) -> Self {
+        // 并发冷请求可能乱序完成，短 TTL 的后到结果不能缩短仍然有效的 1h 条目。
+        let ttl_secs = previous
+            .filter(|entry| entry.expires_at > now)
+            .map_or(ttl_secs, |entry| entry.ttl_secs.max(ttl_secs))
+            .clamp(60, MAX_TTL_SECS);
+        Self {
+            tokens,
+            ttl_secs,
+            expires_at: now + ttl_secs,
+            last_hit_at: now,
+        }
+    }
+}
+
 fn default_entry_ttl() -> i64 {
     DEFAULT_TTL_SECS
 }
 
-/// `compute_cache_usage` 的结果：缓存覆盖量 + 比例分摊所需的 estimate 口径基准。
+/// `CachePlan` 的单次探测结果：缓存覆盖量 + 比例分摊所需的 estimate 口径基准。
 ///
 /// `cache_creation` / `cache_read` 是按 `estimate_tokens` 口径算出的「被缓存覆盖
 /// 前缀」的拆分；但最终上报要换算到**真实 total 口径**（contextUsage 真值或
@@ -154,8 +172,8 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T
 
 /// 远端/共享 Prompt Cache 存储抽象（用于 Redis 共享后端及单元测试 Mock）
 pub trait RemoteCacheStore: Send + Sync {
-    /// 按哈希查找并按 entry 自身 TTL 滑动续期。成功命中返回 Some(tokens)，未命中或失败返回 None
-    fn lookup_and_renew<'a>(&'a self, hash: u64) -> BoxFuture<'a, Option<u32>>;
+    /// 只读快照；失败返回空表，按原顺序降级查询本地。不得在探测时续期或回填。
+    fn lookup_many<'a>(&'a self, hashes: &'a [u64]) -> BoxFuture<'a, HashMap<u64, CacheEntry>>;
 
     /// 按哈希写入断点条目并设置 TTL
     fn record_entry<'a>(&'a self, hash: u64, tokens: u32, ttl_secs: i64) -> BoxFuture<'a, ()>;
@@ -266,39 +284,34 @@ impl RedisCacheStore {
 }
 
 impl RemoteCacheStore for RedisCacheStore {
-    fn lookup_and_renew<'a>(&'a self, hash: u64) -> BoxFuture<'a, Option<u32>> {
+    fn lookup_many<'a>(&'a self, hashes: &'a [u64]) -> BoxFuture<'a, HashMap<u64, CacheEntry>> {
         Box::pin(async move {
-            let key = redis_entry_key(hash);
+            if hashes.is_empty() {
+                return HashMap::new();
+            }
+            // 所有断点和回溯共用一次往返、一次超时预算，避免故障时逐块等待。
+            let keys: Vec<_> = hashes.iter().copied().map(redis_entry_key).collect();
             let mut conn = self.manager.clone();
-            let fut = async {
-                let raw: Option<String> =
-                    redis::cmd("GET").arg(&key).query_async(&mut conn).await?;
-                if let Some(s) = raw {
-                    if let Ok(entry) = serde_json::from_str::<CacheEntry>(&s) {
-                        let now = now_secs();
-                        if entry.expires_at > now {
-                            let ttl = entry.ttl_secs.clamp(60, MAX_TTL_SECS);
-                            let _: redis::RedisResult<()> = redis::cmd("EXPIRE")
-                                .arg(&key)
-                                .arg(ttl)
-                                .query_async(&mut conn)
-                                .await;
-                            return Ok::<Option<u32>, redis::RedisError>(Some(entry.tokens));
-                        }
-                    }
-                }
-                Ok(None)
-            };
-
-            match tokio::time::timeout(self.timeout_duration, fut).await {
-                Ok(Ok(tokens)) => tokens,
+            let mut cmd = redis::cmd("MGET");
+            cmd.arg(&keys);
+            let result = cmd.query_async::<Vec<Option<String>>>(&mut conn);
+            match tokio::time::timeout(self.timeout_duration, result).await {
+                Ok(Ok(rows)) => hashes
+                    .iter()
+                    .copied()
+                    .zip(rows)
+                    .filter_map(|(hash, row)| {
+                        let entry = serde_json::from_str::<CacheEntry>(&row?).ok()?;
+                        Some((hash, entry))
+                    })
+                    .collect(),
                 Ok(Err(e)) => {
                     self.logger.warn("lookup", &e);
-                    None
+                    HashMap::new()
                 }
                 Err(_) => {
                     self.logger.warn("lookup", &"命令超时 (降级本地)");
-                    None
+                    HashMap::new()
                 }
             }
         })
@@ -306,14 +319,7 @@ impl RemoteCacheStore for RedisCacheStore {
 
     fn record_entry<'a>(&'a self, hash: u64, tokens: u32, ttl_secs: i64) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let ttl = ttl_secs.clamp(60, MAX_TTL_SECS);
-            let now = now_secs();
-            let entry = CacheEntry {
-                tokens,
-                ttl_secs: ttl,
-                expires_at: now + ttl,
-                last_hit_at: now,
-            };
+            let entry = CacheEntry::renewed(tokens, ttl_secs, now_secs(), None);
             let json = match serde_json::to_string(&entry) {
                 Ok(j) => j,
                 Err(e) => {
@@ -328,7 +334,7 @@ impl RemoteCacheStore for RedisCacheStore {
                     .arg(&key)
                     .arg(&json)
                     .arg("EX")
-                    .arg(ttl)
+                    .arg(entry.ttl_secs)
                     .query_async(&mut conn)
                     .await
             };
@@ -384,22 +390,16 @@ pub struct FakeRemoteStore {
 }
 
 impl RemoteCacheStore for FakeRemoteStore {
-    fn lookup_and_renew<'a>(&'a self, hash: u64) -> BoxFuture<'a, Option<u32>> {
+    fn lookup_many<'a>(&'a self, hashes: &'a [u64]) -> BoxFuture<'a, HashMap<u64, CacheEntry>> {
         Box::pin(async move {
             if self.fail_lookups.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
+                return HashMap::new();
             }
-            let now = now_secs();
-            let mut map = self.entries.lock();
-            if let Some(entry) = map.get_mut(&hash) {
-                if entry.expires_at > now {
-                    let ttl = entry.ttl_secs.clamp(60, MAX_TTL_SECS);
-                    entry.last_hit_at = now;
-                    entry.expires_at = now + ttl;
-                    return Some(entry.tokens);
-                }
-            }
-            None
+            let map = self.entries.lock();
+            hashes
+                .iter()
+                .filter_map(|h| Some((*h, map.get(h)?.clone())))
+                .collect()
         })
     }
 
@@ -410,18 +410,9 @@ impl RemoteCacheStore for FakeRemoteStore {
             }
             self.record_count
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let ttl = ttl_secs.clamp(60, MAX_TTL_SECS);
-            let now = now_secs();
             let mut map = self.entries.lock();
-            map.insert(
-                hash,
-                CacheEntry {
-                    tokens,
-                    ttl_secs: ttl,
-                    expires_at: now + ttl,
-                    last_hit_at: now,
-                },
-            );
+            let entry = CacheEntry::renewed(tokens, ttl_secs, now_secs(), map.get(&hash));
+            map.insert(hash, entry);
         })
     }
 
@@ -447,7 +438,7 @@ pub struct CacheMeter {
     persist_path: Option<PathBuf>,
     remote: Option<Arc<dyn RemoteCacheStore>>,
     /// 计量模拟总开关（运行时可由 Admin API 切换，无需重启）。
-    /// 关闭时 `compute_cache_usage` 直接返回全量 input、零缓存，且不读写任何缓存态。
+    /// 关闭时 `CachePlan` 直接返回全量 input、零缓存，且不读写任何缓存态。
     enabled: std::sync::atomic::AtomicBool,
     /// 生效条目上限，构造后不变（改容量 = 改 config.json + 重启）
     capacity: usize,
@@ -460,7 +451,11 @@ pub struct CacheMeter {
 /// 单次查找的结果与 miss 归因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LookupOutcome {
-    /// 命中且已滑动续期
+    /// 请求没有合法断点。
+    NoBreakpoint,
+    /// 缺少隔离种子。
+    NoSeed,
+    /// 命中；模拟计量路径在成功结算时续期
     Hit(u32),
     /// 条目还在表里但已过期，或命中 `Expired` 墓碑
     Expired,
@@ -761,43 +756,22 @@ impl CacheMeter {
         Self::with_remote(persist_path, remote)
     }
 
-    /// 探测单个哈希，返回命中结果与 miss 归因。命中时按 entry 自身 TTL 滑动续期。
-    ///
-    /// **不碰任何计数器**：lookback 一个断点要探测多达 20 个 hash，
-    /// 逐个记账会把「一次成功命中」记成「多条 miss + 一条 hit」。
-    /// 业务计数统一由调用方在断点结束后调一次 `note_lookup`。
-    fn probe_outcome(&self, hash: u64) -> LookupOutcome {
-        let now = now_secs();
-        let mut inner = self.inner.lock();
-
-        // 先结束对 entries 的可变借用，再去碰 tombstones / stats
-        let probe = inner.entries.get_mut(&hash).map(|entry| {
-            if entry.expires_at > now {
-                let ttl = entry.ttl_secs.clamp(60, MAX_TTL_SECS);
-                entry.ttl_secs = ttl;
-                entry.last_hit_at = now;
-                entry.expires_at = now + ttl;
-                Some(entry.tokens)
-            } else {
-                None
+    /// 不续期、不回填、不计数。一次回溯只按最深命中（或断点的 miss 原因）记账。
+    fn peek(inner: &Inner, hash: u64, now: i64) -> (LookupOutcome, i64) {
+        match inner.entries.get(&hash) {
+            Some(entry) if entry.expires_at > now => {
+                (LookupOutcome::Hit(entry.tokens), entry.ttl_secs)
             }
-        });
-
-        let outcome = match probe {
-            Some(Some(tokens)) => LookupOutcome::Hit(tokens),
-            Some(None) => LookupOutcome::Expired,
-            None => match inner.tombstones.get(&hash) {
-                Some(TombstoneKind::Expired) => LookupOutcome::Expired,
-                Some(TombstoneKind::Evicted) => LookupOutcome::Evicted,
-                None => LookupOutcome::Absent,
-            },
-        };
-
-        if matches!(outcome, LookupOutcome::Hit(_)) {
-            inner.dirty = true;
+            Some(_) => (LookupOutcome::Expired, 0),
+            None => (
+                match inner.tombstones.get(&hash) {
+                    Some(TombstoneKind::Expired) => LookupOutcome::Expired,
+                    Some(TombstoneKind::Evicted) => LookupOutcome::Evicted,
+                    None => LookupOutcome::Absent,
+                },
+                0,
+            ),
         }
-
-        outcome
     }
 
     /// 给**一次业务查找**记一次账：命中记 1 次 `hits`，未命中按原因记 1 次
@@ -806,6 +780,14 @@ impl CacheMeter {
         let mut inner = self.inner.lock();
         match outcome {
             LookupOutcome::Hit(_) => inner.stats.add(|s| &mut s.hits, 1),
+            LookupOutcome::NoBreakpoint => {
+                inner.stats.add(|s| &mut s.misses, 1);
+                inner.stats.add(|s| &mut s.miss_no_breakpoint, 1);
+            }
+            LookupOutcome::NoSeed => {
+                inner.stats.add(|s| &mut s.misses, 1);
+                inner.stats.add(|s| &mut s.miss_no_seed, 1);
+            }
             LookupOutcome::Expired => {
                 inner.stats.add(|s| &mut s.misses, 1);
                 inner.stats.add(|s| &mut s.miss_expired, 1);
@@ -822,10 +804,24 @@ impl CacheMeter {
     }
 
     /// 查一个哈希并记一次账。单 hash 查找（含 `lookup_and_renew`）走这里；
-    /// 多 hash 回溯探测请用 `probe_outcome` + 末尾一次 `note_lookup`。
+    /// 多 hash 回溯使用只读 `peek`，在请求成功后统一更新。
     #[allow(dead_code)]
     pub fn lookup_outcome(&self, hash: u64) -> LookupOutcome {
-        let outcome = self.probe_outcome(hash);
+        let outcome = {
+            let mut inner = self.inner.lock();
+            let now = now_secs();
+            let (outcome, ttl) = Self::peek(&inner, hash, now);
+            if let LookupOutcome::Hit(_) = outcome {
+                let entry = inner
+                    .entries
+                    .get_mut(&hash)
+                    .expect("hit under the same lock");
+                entry.last_hit_at = now;
+                entry.expires_at = now + ttl.clamp(60, MAX_TTL_SECS);
+                inner.dirty = true;
+            }
+            outcome
+        };
         self.note_lookup(outcome);
         outcome
     }
@@ -851,40 +847,13 @@ impl CacheMeter {
         self.inner.lock().stats.take_delta()
     }
 
-    /// 请求没有任何可用断点（无 cache_control / 超 MAX_BREAKPOINTS / 混合 TTL 顺序非法）。
-    pub fn note_miss_no_breakpoint(&self) {
-        {
-            let mut inner = self.inner.lock();
-            inner.stats.add(|s| &mut s.misses, 1);
-            inner.stats.add(|s| &mut s.miss_no_breakpoint, 1);
-        }
-        tracing::debug!("cache_meter miss reason=no_breakpoint");
-    }
-
-    /// 请求拿不到会话隔离种子（无 metadata.user_id 且 key_id == 0）。
-    pub fn note_miss_no_seed(&self) {
-        {
-            let mut inner = self.inner.lock();
-            inner.stats.add(|s| &mut s.misses, 1);
-            inner.stats.add(|s| &mut s.miss_no_seed, 1);
-        }
-        tracing::debug!("cache_meter miss reason=no_seed");
-    }
-
     /// 写入单个断点条目，按指定的 ttl_secs 设置过期时间
-    pub fn record_entry(&self, hash: u64, tokens: u32, ttl_secs: i64) {
-        let ttl = ttl_secs.clamp(60, MAX_TTL_SECS);
+    pub fn record_entry(&self, hash: u64, tokens: u32, ttl_secs: i64) -> i64 {
         let now = now_secs();
         let mut inner = self.inner.lock();
-        inner.entries.insert(
-            hash,
-            CacheEntry {
-                tokens,
-                ttl_secs: ttl,
-                expires_at: now + ttl,
-                last_hit_at: now,
-            },
-        );
+        let entry = CacheEntry::renewed(tokens, ttl_secs, now, inner.entries.get(&hash));
+        let ttl = entry.ttl_secs;
+        inner.entries.insert(hash, entry);
         inner.tombstones.remove(&hash);
         inner.dirty = true;
         // 「先过期、后容量」：过期条目必须记成 Expired/expired_total，
@@ -895,6 +864,7 @@ impl CacheMeter {
                 self.shrink_to_watermark(&mut inner);
             }
         }
+        ttl
     }
 
     /// 把表清到 `0.9 * capacity` 水位。单次 `O(n)`：用
@@ -1395,263 +1365,277 @@ fn resolve_breakpoints(
     breakpoints
 }
 
-/// 异步调用 CacheMeter 计算本次请求的缓存覆盖情况（优先查询共享 Redis，失败降级本地），并把断点记录回 cache、刷新 TTL。
-/// 返回 [`CacheUsage`]，由调用方在拿到真实 total 后做互斥分摊。
-pub async fn compute_cache_usage(
-    cache: &CacheMeter,
-    req: &MessagesRequest,
-    key_id: u64,
-) -> CacheUsage {
-    // 总开关关闭：不查不写，全量 prompt 计入 input（缓存两项为 0）。
-    if !cache.is_enabled() {
-        return CacheUsage::default();
+/// 只保留回溯需要的前缀摘要。正文和账号凭据都不进入计划或缓存存储。
+#[derive(Default)]
+struct CacheProfile {
+    prefixes: Vec<[u8; 32]>,
+    ranges: Vec<(std::ops::Range<usize>, u32, i64)>,
+    skipped: Option<LookupOutcome>,
+    total: i32,
+}
+
+#[derive(Default)]
+struct PendingEntries {
+    writes: HashMap<u64, CacheEntry>,
+    lookups: Vec<LookupOutcome>,
+}
+
+impl PendingEntries {
+    fn stage(&mut self, hash: u64, tokens: u32, ttl: i64, now: i64) {
+        let entry = CacheEntry::renewed(tokens, ttl, now, self.writes.get(&hash));
+        self.writes.insert(hash, entry);
     }
 
-    let blocks = extract_blocks(req);
-    if blocks.is_empty() {
-        return CacheUsage::default();
-    }
-
-    let prompt_total_est: u32 = blocks.iter().map(|b| b.tokens).sum();
-
-    // 解析断点（显式 + 顶层自动）
-    let breakpoints = resolve_breakpoints(&blocks, req.cache_control.as_ref());
-    if breakpoints.is_empty() {
-        // 无断点：官方不会缓存，全部计入 input
-        cache.note_miss_no_breakpoint();
-        return CacheUsage {
-            prompt_total_est: prompt_total_est as i32,
-            ..Default::default()
-        };
-    }
-
-    // 会话隔离种子
-    let Some(seed) = isolation_seed(req, key_id) else {
-        cache.note_miss_no_seed();
-        return CacheUsage {
-            prompt_total_est: prompt_total_est as i32,
-            ..Default::default()
-        };
-    };
-
-    // 计算每个 block 的 cumulative tokens 和 cumulative hashes
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hash_frame(&mut hasher, seed.as_bytes());
-    hash_frame(&mut hasher, &request_global_cache_context(req));
-
-    let mut cum_tokens = Vec::with_capacity(blocks.len());
-    let mut cum_hashes = Vec::with_capacity(blocks.len());
-    let mut current_cum: u32 = 0;
-
-    for b in &blocks {
-        hash_frame(&mut hasher, &b.signature);
-        current_cum = current_cum.saturating_add(b.tokens);
-        cum_tokens.push(current_cum);
-
-        let digest = hasher.clone().finalize();
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&digest[..8]);
-        cum_hashes.push(u64::from_be_bytes(buf));
-    }
-
-    // Lookup: 从每个断点向后检查最多 20 个 block，寻找此前真正写入过的最长前缀
-    let mut max_read_tokens: u32 = 0;
-
-    for bp in &breakpoints {
-        let start_idx = lookback_start_index(&blocks, bp.block_idx);
-        // 归因取最深那个 hash（第一次探测）的判定结果 —— 它才是本可命中的那一条
-        let mut deepest_reason = LookupOutcome::Absent;
-        // 一个断点只记一次账：探测期间一律用不计数的 probe_outcome，
-        // 循环结束后按最终结果调一次 note_lookup。
-        let mut hit_tokens_final: Option<u32> = None;
-
-        for check_idx in (start_idx..=bp.block_idx).rev() {
-            let hash = cum_hashes[check_idx];
-            let mut hit_tokens = None;
-
-            // 优先查远端 Redis 共享后端
-            if let Some(remote) = &cache.remote {
-                if let Some(tokens) = remote.lookup_and_renew(hash).await {
-                    // 回填本地保持同步
-                    cache.record_entry(hash, tokens, bp.ttl_secs);
-                    hit_tokens = Some(tokens);
-                }
-            }
-
-            // 若远端未配置或 miss / 出错降级，查本地
-            if hit_tokens.is_none() {
-                let outcome = cache.probe_outcome(hash);
-                if check_idx == bp.block_idx {
-                    deepest_reason = outcome;
-                }
-                if let LookupOutcome::Hit(tokens) = outcome {
-                    hit_tokens = Some(tokens);
-                }
-            }
-
-            if let Some(tokens) = hit_tokens {
-                if tokens > max_read_tokens {
-                    max_read_tokens = tokens;
-                }
-                // 当前断点已找到最深命中，不必继续向更浅的 block 回溯
-                hit_tokens_final = Some(tokens);
-                break;
+    async fn publish(mut self, cache: &CacheMeter) {
+        if !cache.is_enabled() {
+            return;
+        }
+        for outcome in self.lookups {
+            cache.note_lookup(outcome);
+        }
+        let now = now_secs();
+        self.writes.retain(|_, entry| entry.expires_at > now);
+        for (&hash, entry) in &mut self.writes {
+            entry.ttl_secs = cache.record_entry(hash, entry.tokens, entry.ttl_secs);
+        }
+        if let Some(remote) = cache.remote.clone().filter(|_| !self.writes.is_empty()) {
+            // 只有结算成功才启动写入。正常等待共享层完成；若 SSE 收到终帧后断开，
+            // 已经发布到本地的记录仍能完成 Redis 写入。
+            let writes = tokio::spawn(async move {
+                futures::future::join_all(self.writes.into_iter().map(|(hash, entry)| {
+                    let remote = remote.clone();
+                    async move {
+                        let _ = remote.try_acquire_lock(hash, 1500).await;
+                        remote
+                            .record_entry(hash, entry.tokens, entry.ttl_secs)
+                            .await;
+                    }
+                }))
+                .await;
+            });
+            if let Err(error) = writes.await {
+                tracing::warn!(%error, "共享缓存写入任务中断，保留本地记录");
             }
         }
-
-        match hit_tokens_final {
-            // 本地或远端命中都走这里：一个断点记 1 次 hit
-            Some(tokens) => cache.note_lookup(LookupOutcome::Hit(tokens)),
-            None => {
-                // 全部落空：记 1 次 miss，原因取最深那次探测的判定
-                cache.note_lookup(deepest_reason);
-                tracing::debug!(
-                    "cache_meter miss block_idx={} reason={:?} ttl={}",
-                    bp.block_idx,
-                    deepest_reason,
-                    bp.ttl_secs
-                );
-            }
-        }
-    }
-
-    // Record: 仅在实际断点处写入 entry，每个 entry 保留自身的 TTL
-    for bp in &breakpoints {
-        let hash = cum_hashes[bp.block_idx];
-        let tokens = cum_tokens[bp.block_idx];
-        // 本地必须记录
-        cache.record_entry(hash, tokens, bp.ttl_secs);
-
-        // 若配置了远端，写入远端（附带轻量去重锁尝试，不阻塞）
-        if let Some(remote) = &cache.remote {
-            let _ = remote.try_acquire_lock(hash, 1500).await;
-            remote.record_entry(hash, tokens, bp.ttl_secs).await;
-        }
-    }
-
-    let covered_tokens = breakpoints
-        .last()
-        .map(|bp| cum_tokens[bp.block_idx])
-        .unwrap_or(0);
-
-    CacheUsage {
-        cache_read: max_read_tokens as i32,
-        cache_covered_est: covered_tokens as i32,
-        prompt_total_est: prompt_total_est as i32,
     }
 }
 
-/// 同步计算本地缓存覆盖情况（仅使用进程内内存存储，供无异步上下文或纯同步测试复用）。
-#[allow(dead_code)]
-pub fn compute_cache_usage_sync(
+#[derive(Default)]
+struct CacheAttempt {
+    usage: CacheUsage,
+    pending: PendingEntries,
+}
+
+impl CacheProfile {
+    fn prepare(cache: &CacheMeter, req: &MessagesRequest, key_id: u64) -> Self {
+        use sha2::{Digest, Sha256};
+        if !cache.is_enabled() {
+            return Self::default();
+        }
+        let blocks = extract_blocks(req);
+        if blocks.is_empty() {
+            return Self::default();
+        }
+        let mut profile = Self {
+            total: blocks
+                .iter()
+                .fold(0u32, |n, b| n.saturating_add(b.tokens))
+                .min(i32::MAX as u32) as i32,
+            ..Self::default()
+        };
+        let breakpoints = resolve_breakpoints(&blocks, req.cache_control.as_ref());
+        if breakpoints.is_empty() {
+            profile.skipped = Some(LookupOutcome::NoBreakpoint);
+            return profile;
+        }
+        let Some(seed) = isolation_seed(req, key_id) else {
+            profile.skipped = Some(LookupOutcome::NoSeed);
+            return profile;
+        };
+        let mut hasher = Sha256::new();
+        hash_frame(&mut hasher, seed.as_bytes());
+        hash_frame(&mut hasher, &request_global_cache_context(req));
+        let mut tokens = 0u32;
+        let mut next = 0;
+        for bp in breakpoints {
+            let start = lookback_start_index(&blocks, bp.block_idx);
+            for (offset, block) in blocks[next..=bp.block_idx].iter().enumerate() {
+                hash_frame(&mut hasher, &block.signature);
+                tokens = tokens.saturating_add(block.tokens);
+                if next + offset >= start {
+                    profile.prefixes.push(hasher.clone().finalize().into());
+                }
+            }
+            // 断点由浅至深，回溯起点单调不减。重叠窗口共用摘要和 Redis 查询。
+            let end = profile.prefixes.len();
+            let width = bp.block_idx + 1 - start;
+            profile.ranges.push((end - width..end, tokens, bp.ttl_secs));
+            next = bp.block_idx + 1;
+        }
+        profile
+    }
+
+    /// 选定实际凭据之后、请求发出之前探测。只读取，不延长 TTL，不回填本地。
+    async fn probe(
+        &self,
+        cache: &CacheMeter,
+        credential_id: u64,
+        earlier: &PendingEntries,
+    ) -> CacheAttempt {
+        use sha2::{Digest, Sha256};
+        if credential_id == 0 || !cache.is_enabled() {
+            return CacheAttempt::default();
+        }
+        let mut attempt = CacheAttempt::default();
+        attempt.usage.prompt_total_est = self.total;
+        let Some((_, covered, _)) = self.ranges.last() else {
+            attempt.pending.lookups.extend(self.skipped);
+            return attempt;
+        };
+        attempt.usage.cache_covered_est = (*covered).min(i32::MAX as u32) as i32;
+
+        // 与旧版不分账号的本地快照、Redis 键隔离；只重算回溯窗口内的短摘要。
+        let namespace = Sha256::new()
+            .chain_update(b"kiro:pcm:account:v2")
+            .chain_update(credential_id.to_be_bytes());
+        let hashes: Vec<_> = self
+            .prefixes
+            .iter()
+            .map(|prefix| {
+                let digest = namespace.clone().chain_update(prefix).finalize();
+                u64::from_be_bytes(digest[..8].try_into().unwrap())
+            })
+            .collect();
+        let remote_entries = match &cache.remote {
+            Some(remote) => remote.lookup_many(&hashes).await,
+            None => HashMap::new(),
+        };
+        let now = now_secs();
+        let inner = cache.inner.lock();
+        for (range, tokens, ttl) in &self.ranges {
+            let window = &hashes[range.clone()];
+            let mut outcome = LookupOutcome::Absent;
+            // 同一请求内，只有已接受的前一轮可供下一轮读取；本轮的不同断点彼此不可见。
+            for (index, &hash) in window.iter().rev().enumerate() {
+                let entry = earlier
+                    .writes
+                    .get(&hash)
+                    .filter(|e| e.expires_at > now)
+                    .or_else(|| remote_entries.get(&hash).filter(|e| e.expires_at > now));
+                let (result, hit_ttl) = if let Some(entry) = entry {
+                    (LookupOutcome::Hit(entry.tokens), entry.ttl_secs)
+                } else {
+                    CacheMeter::peek(&inner, hash, now)
+                };
+                if index == 0 {
+                    outcome = result;
+                }
+                if let LookupOutcome::Hit(count) = result {
+                    outcome = result;
+                    attempt.usage.cache_read = attempt
+                        .usage
+                        .cache_read
+                        .max(count.min(*tokens).min(i32::MAX as u32) as i32);
+                    attempt.pending.stage(hash, count, hit_ttl, now);
+                    break;
+                }
+            }
+            attempt.pending.lookups.push(outcome);
+            attempt
+                .pending
+                .stage(hashes[range.end - 1], *tokens, *ttl, now);
+        }
+        attempt
+    }
+}
+
+/// 生命周期与下游请求相同。重试替换当前快照；失败或取消时直接丢弃，不从 Drop 写入。
+#[derive(Default)]
+pub(crate) struct CachePlan {
+    meter: Option<SharedCacheMeter>,
+    key_id: u64,
+    profile: CacheProfile,
+    current: CacheAttempt,
+    earlier: PendingEntries,
+}
+
+impl CachePlan {
+    pub(crate) fn new(meter: Option<SharedCacheMeter>, key_id: u64, req: &MessagesRequest) -> Self {
+        let mut plan = Self {
+            meter,
+            key_id,
+            ..Self::default()
+        };
+        plan.prepare(req);
+        plan
+    }
+
+    /// 换模型或进入下一轮必须按新的请求内容重新取摘要。
+    pub(crate) fn prepare(&mut self, req: &MessagesRequest) {
+        self.current = CacheAttempt::default();
+        if let Some(cache) = &self.meter {
+            self.profile = CacheProfile::prepare(cache, req, self.key_id);
+        }
+    }
+
+    pub(crate) fn usage(&self) -> CacheUsage {
+        self.current.usage
+    }
+
+    /// 本轮由上游精确计量时，不把模拟结果写回。保留先前已接受的模拟轮次。
+    pub(crate) fn discard_attempt(&mut self) {
+        self.current = CacheAttempt::default();
+    }
+
+    pub(crate) fn accept_round(&mut self) {
+        let pending = std::mem::take(&mut self.current.pending);
+        let now = now_secs();
+        for (hash, entry) in pending.writes {
+            self.earlier.stage(hash, entry.tokens, entry.ttl_secs, now);
+        }
+        self.earlier.lookups.extend(pending.lookups);
+    }
+
+    pub(crate) async fn commit(&mut self) {
+        self.accept_round();
+        if let Some(cache) = &self.meter {
+            std::mem::take(&mut self.earlier).publish(cache).await;
+        }
+    }
+}
+
+impl crate::kiro::provider::AttemptMeter for CachePlan {
+    fn before_send(&mut self, credential_id: u64) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(cache) = &self.meter {
+                self.current = self
+                    .profile
+                    .probe(cache, credential_id, &self.earlier)
+                    .await;
+            }
+        })
+    }
+}
+
+/// 旧有前缀测试的单账号成功路径；生产代码没有探测即写入的入口。
+#[cfg(test)]
+async fn compute_cache_usage(cache: &CacheMeter, req: &MessagesRequest, key_id: u64) -> CacheUsage {
+    let profile = CacheProfile::prepare(cache, req, key_id);
+    let attempt = profile.probe(cache, 1, &PendingEntries::default()).await;
+    attempt.pending.publish(cache).await;
+    attempt.usage
+}
+
+#[cfg(test)]
+pub(super) fn compute_cache_usage_sync(
     cache: &CacheMeter,
     req: &MessagesRequest,
     key_id: u64,
 ) -> CacheUsage {
-    // 总开关关闭：不查不写，全量 prompt 计入 input（缓存两项为 0）。
-    if !cache.is_enabled() {
-        return CacheUsage::default();
-    }
-
-    let blocks = extract_blocks(req);
-    if blocks.is_empty() {
-        return CacheUsage::default();
-    }
-
-    let prompt_total_est: u32 = blocks.iter().map(|b| b.tokens).sum();
-
-    // 解析断点（显式 + 顶层自动）
-    let breakpoints = resolve_breakpoints(&blocks, req.cache_control.as_ref());
-    if breakpoints.is_empty() {
-        cache.note_miss_no_breakpoint();
-        return CacheUsage {
-            prompt_total_est: prompt_total_est as i32,
-            ..Default::default()
-        };
-    }
-
-    let Some(seed) = isolation_seed(req, key_id) else {
-        cache.note_miss_no_seed();
-        return CacheUsage {
-            prompt_total_est: prompt_total_est as i32,
-            ..Default::default()
-        };
-    };
-
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hash_frame(&mut hasher, seed.as_bytes());
-    hash_frame(&mut hasher, &request_global_cache_context(req));
-
-    let mut cum_tokens = Vec::with_capacity(blocks.len());
-    let mut cum_hashes = Vec::with_capacity(blocks.len());
-    let mut current_cum: u32 = 0;
-
-    for b in &blocks {
-        hash_frame(&mut hasher, &b.signature);
-        current_cum = current_cum.saturating_add(b.tokens);
-        cum_tokens.push(current_cum);
-
-        let digest = hasher.clone().finalize();
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&digest[..8]);
-        cum_hashes.push(u64::from_be_bytes(buf));
-    }
-
-    let mut max_read_tokens: u32 = 0;
-
-    for bp in &breakpoints {
-        let start_idx = lookback_start_index(&blocks, bp.block_idx);
-        // 归因取最深那个 hash（第一次探测）的判定结果
-        let mut deepest_reason = LookupOutcome::Absent;
-        let mut hit_tokens_final: Option<u32> = None;
-
-        for check_idx in (start_idx..=bp.block_idx).rev() {
-            let hash = cum_hashes[check_idx];
-            let outcome = cache.probe_outcome(hash);
-            if check_idx == bp.block_idx {
-                deepest_reason = outcome;
-            }
-            if let LookupOutcome::Hit(tokens) = outcome {
-                if tokens > max_read_tokens {
-                    max_read_tokens = tokens;
-                }
-                hit_tokens_final = Some(tokens);
-                break;
-            }
-        }
-
-        match hit_tokens_final {
-            Some(tokens) => cache.note_lookup(LookupOutcome::Hit(tokens)),
-            None => {
-                cache.note_lookup(deepest_reason);
-                tracing::debug!(
-                    "cache_meter miss block_idx={} reason={:?} ttl={}",
-                    bp.block_idx,
-                    deepest_reason,
-                    bp.ttl_secs
-                );
-            }
-        }
-    }
-
-    for bp in &breakpoints {
-        let hash = cum_hashes[bp.block_idx];
-        let tokens = cum_tokens[bp.block_idx];
-        cache.record_entry(hash, tokens, bp.ttl_secs);
-    }
-
-    let covered_tokens = breakpoints
-        .last()
-        .map(|bp| cum_tokens[bp.block_idx])
-        .unwrap_or(0);
-
-    CacheUsage {
-        cache_read: max_read_tokens as i32,
-        cache_covered_est: covered_tokens as i32,
-        prompt_total_est: prompt_total_est as i32,
-    }
+    use futures::FutureExt;
+    compute_cache_usage(cache, req, key_id)
+        .now_or_never()
+        .expect("local cache has no asynchronous I/O")
 }
 
 /// 生成会话隔离种子，作为前缀哈希链的最前置输入。
@@ -1834,6 +1818,124 @@ fn image_source_parts(v: &serde_json::Value) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kiro::provider::AttemptMeter;
+
+    #[tokio::test]
+    async fn attempts_respect_existing_scopes_and_never_publish_unselected_accounts() {
+        let cache = Arc::new(CacheMeter::new(None));
+        let req = build_request_with_system_breakpoint();
+        let mut plan = CachePlan::new(Some(cache.clone()), 7, &req);
+        plan.before_send(1).await;
+        plan.before_send(0).await;
+        assert_eq!(plan.usage().cache_covered_est, 0);
+        plan.commit().await;
+        assert_eq!(cache.len(), 0);
+        assert!(cache.stats_total().is_all_zero());
+        plan.before_send(1).await;
+        plan.commit().await;
+        plan.commit().await;
+        assert_eq!(cache.stats_total().misses, 1);
+        let mut other = CachePlan::new(Some(cache.clone()), 8, &req);
+        other.before_send(1).await;
+        assert_eq!(other.usage().cache_read, 0);
+        plan.before_send(1).await;
+        assert!(plan.usage().cache_read > 0);
+        plan.before_send(2).await;
+        assert_eq!(plan.usage().cache_read, 0);
+        cache.set_enabled(false);
+        plan.commit().await;
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.stats_total().misses, 1);
+    }
+
+    #[tokio::test]
+    async fn overlapping_cold_attempts_keep_longer_ttl_until_expiry() {
+        let remote = Arc::new(FakeRemoteStore::default());
+        let cache = Arc::new(CacheMeter::with_remote(None, Some(remote.clone())));
+        let mut req = build_request_with_system_breakpoint();
+        let mut short = CachePlan::new(Some(cache.clone()), 7, &req);
+        req.system.as_mut().unwrap()[0]
+            .cache_control
+            .as_mut()
+            .unwrap()
+            .ttl = Some("1h".into());
+        let mut long = CachePlan::new(Some(cache.clone()), 7, &req);
+        short.before_send(1).await;
+        long.before_send(1).await;
+        assert_eq!(short.usage().cache_read, 0);
+        assert_eq!(long.usage().cache_read, 0);
+        long.commit().await;
+        short.commit().await;
+        assert_eq!(cache.len(), 1);
+        assert_eq!(remote.entries.lock().len(), 1);
+        for entry in cache.inner.lock().entries.values_mut() {
+            assert_eq!(entry.ttl_secs, MAX_TTL_SECS);
+            entry.expires_at = now_secs() - 1;
+        }
+        for entry in remote.entries.lock().values_mut() {
+            assert_eq!(entry.ttl_secs, MAX_TTL_SECS);
+            entry.expires_at = now_secs() - 1;
+        }
+        short.before_send(1).await;
+        assert_eq!(short.usage().cache_read, 0);
+        short.commit().await;
+        assert_eq!(
+            cache.inner.lock().entries.values().next().unwrap().ttl_secs,
+            DEFAULT_TTL_SECS
+        );
+        assert_eq!(
+            remote.entries.lock().values().next().unwrap().ttl_secs,
+            DEFAULT_TTL_SECS
+        );
+    }
+
+    #[tokio::test]
+    async fn private_rounds_observe_account_and_expiry_and_drop_without_renewing() {
+        let cache = Arc::new(CacheMeter::new(None));
+        let req = build_request_with_system_breakpoint();
+        let mut plan = CachePlan::new(Some(cache.clone()), 7, &req);
+        plan.before_send(1).await;
+        plan.accept_round();
+        plan.before_send(2).await;
+        assert_eq!(plan.usage().cache_read, 0);
+        plan.before_send(1).await;
+        assert!(plan.usage().cache_read > 0);
+        for entry in plan.earlier.writes.values_mut() {
+            entry.expires_at = now_secs() - 1;
+        }
+        plan.before_send(1).await;
+        assert_eq!(plan.usage().cache_read, 0);
+        drop(plan);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.stats_total().is_all_zero());
+
+        compute_cache_usage(&cache, &req, 7).await;
+        let expires = now_secs() + 10;
+        cache
+            .inner
+            .lock()
+            .entries
+            .values_mut()
+            .next()
+            .unwrap()
+            .expires_at = expires;
+        let mut cancelled = CachePlan::new(Some(cache.clone()), 7, &req);
+        cancelled.before_send(1).await;
+        assert!(cancelled.usage().cache_read > 0);
+        drop(cancelled);
+        assert_eq!(
+            cache
+                .inner
+                .lock()
+                .entries
+                .values()
+                .next()
+                .unwrap()
+                .expires_at,
+            expires
+        );
+        assert_eq!(cache.stats_total().hits, 0);
+    }
 
     #[test]
     fn lookup_miss_then_record_then_hit() {

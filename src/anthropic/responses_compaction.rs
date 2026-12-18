@@ -107,10 +107,14 @@ pub(super) async fn handle(
         }
     };
 
+    let mut cache_plan = super::super::cache_metering::CachePlan::new(
+        state.cache_meter.clone(), key_id, &anthropic_req,
+    );
     let first_attempt = match run_attempt(
         state.clone(),
         key_ctx.clone(),
         anthropic_req,
+        &mut cache_plan,
         &model,
         ConversionPurpose::Compact,
     )
@@ -150,10 +154,12 @@ pub(super) async fn handle(
                     );
                 }
             };
+            cache_plan.prepare(&retry);
             final_parsed = match run_attempt(
                 state.clone(),
                 key_ctx.clone(),
                 retry,
+                &mut cache_plan,
                 &model,
                 ConversionPurpose::Compact,
             )
@@ -185,10 +191,12 @@ pub(super) async fn handle(
                 return responses_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
             }
         };
+        cache_plan.prepare(&fallback);
         final_parsed = match run_attempt(
             state,
             key_ctx,
             fallback,
+            &mut cache_plan,
             &model,
             ConversionPurpose::CompactFallback,
         )
@@ -208,10 +216,11 @@ pub(super) async fn handle(
         Some(parsed) => validate(parsed, usage),
         None => context_overflow_outcome(usage),
     };
-    if matches!(&outcome, Outcome::Complete { .. })
-        && let Some(manager) = client_keys
-    {
-        manager.record_successful_call(key_id);
+    if matches!(&outcome, Outcome::Complete { .. }) {
+        if let Some(manager) = client_keys {
+            manager.record_successful_call(key_id);
+        }
+        cache_plan.commit().await;
     }
     if want_stream {
         render_stream(outcome, &model)
@@ -272,6 +281,7 @@ async fn run_attempt(
     state: AppState,
     key_ctx: KeyContext,
     anthropic_req: MessagesRequest,
+    cache_plan: &mut super::super::cache_metering::CachePlan,
     model: &str,
     purpose: ConversionPurpose,
 ) -> Result<ParsedResponse, AttemptError> {
@@ -322,13 +332,6 @@ async fn run_attempt(
     ) as i32;
     let mut hook = UsageRecordHook::from_state(&state, key_ctx.key_id, key_ctx.group.clone(), model.to_string());
     hook.count_call = false;
-    let cache_usage = match state.cache_meter.as_ref() {
-        Some(cache) => {
-            super::super::cache_metering::compute_cache_usage(cache, &anthropic_req, key_ctx.key_id)
-                .await
-        }
-        None => super::super::cache_metering::CacheUsage::default(),
-    };
     let tracer = new_non_stream_request_tracer(&state, key_ctx.clone(), model.to_string());
     tracer.set_thinking_request(client_effort, upstream_thinking);
     let (anthropic, _credential_id) = execute_non_stream_request(
@@ -339,7 +342,7 @@ async fn run_attempt(
         false,
         conversion.tool_name_map,
         hook,
-        cache_usage,
+        cache_plan,
         tracer,
         key_ctx.group.clone(),
     )

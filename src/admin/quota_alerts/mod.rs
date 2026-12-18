@@ -7,7 +7,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     Json,
@@ -51,6 +51,8 @@ pub struct DeliveryResult {
 struct PersistentState {
     settings: AlertSettings,
     account_sent: BTreeMap<String, u8>,
+    #[serde(default)]
+    no_claude_sent: BTreeSet<u64>,
     pool: PoolState,
     last_delivery: Option<DeliveryResult>,
 }
@@ -212,6 +214,21 @@ impl QuotaAlerts {
                 }
             }
         });
+        let mut changes = alerts.manager.subscribe_model_changes();
+        let weak = Arc::downgrade(&alerts);
+        tokio::spawn(async move {
+            let mut last_check = None;
+            while changes.changed().await.is_ok() {
+                // 批量导入或启动预热时只取最新状态，合并为一次通知。
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                changes.borrow_and_update();
+                let Some(alerts) = weak.upgrade() else { break };
+                if let Err(error) = alerts.process_model_changes(&mut last_check).await {
+                    tracing::warn!("模型告警处理失败：{error}");
+                    alerts.runtime.lock().error = Some(error);
+                }
+            }
+        });
         Ok(alerts)
     }
 
@@ -301,11 +318,14 @@ impl QuotaAlerts {
                 .map_err(AdminServiceError::InvalidCredential)?;
             let newly_enabled = (request.settings.account.enabled
                 && !runtime.store.state.settings.account.enabled)
-                || (request.settings.pool.enabled && !runtime.store.state.settings.pool.enabled);
+                || (request.settings.pool.enabled && !runtime.store.state.settings.pool.enabled)
+                || (request.settings.no_claude_enabled && !runtime.store.state.settings.no_claude_enabled);
             if channel.webhook.is_empty()
                 && (newly_enabled
                     || (!runtime.channel.webhook.is_empty()
-                        && (request.settings.account.enabled || request.settings.pool.enabled)))
+                        && (request.settings.account.enabled
+                            || request.settings.pool.enabled
+                            || request.settings.no_claude_enabled)))
             {
                 return Err(AdminServiceError::InvalidCredential(
                     "开启告警前请先配置飞书 Webhook".into(),
@@ -321,6 +341,7 @@ impl QuotaAlerts {
             runtime.revision += 1;
         }
         self.rounds.send_modify(|_| {});
+        self.manager.notify_model_changes();
         Ok(self.response())
     }
 
@@ -355,6 +376,72 @@ impl QuotaAlerts {
             ));
             return Err(runtime.error.clone().unwrap());
         }
+        Ok(())
+    }
+
+    async fn process_model_changes(
+        &self,
+        last_check: &mut Option<(u64, Instant)>,
+    ) -> Result<(), String> {
+        if !self.notifier_enabled {
+            return Ok(());
+        }
+        {
+            let runtime = self.runtime.lock();
+            if runtime.error.is_some()
+                || (!runtime.store.state.settings.no_claude_enabled
+                    && runtime.store.state.no_claude_sent.is_empty())
+            {
+                return Ok(());
+            }
+        }
+
+        // 在发送队列中等待后重新读取账号、目录与配置，避免发送已恢复或已删除的账号。
+        let _permit = self.send_gate.acquire().await.map_err(|_| "告警发送队列已关闭")?;
+        let checked_at = Instant::now();
+        let accounts = self.manager.pool_activity_states();
+        let statuses = self.manager.claude_model_statuses();
+        let (channel, ids) = {
+            let mut runtime = self.runtime.lock();
+            if runtime.error.is_some() {
+                return Ok(());
+            }
+            let mut state = runtime.store.state.clone();
+            let mut retained = BTreeSet::new();
+            let mut ids = Vec::new();
+            for (id, disabled, _) in accounts {
+                let status = statuses.get(&id).copied();
+                // 未知不代表恢复；只在确认有 Claude 或账号已删除时解除去重。
+                if state.no_claude_sent.contains(&id) {
+                    if !matches!(status, Some((true, _))) {
+                        retained.insert(id);
+                    }
+                } else if !disabled && let Some((false, refreshed_at)) = status {
+                    // 发送失败后等这个账号再次成功刷新，其他账号的刷新不触发重试。
+                    if last_check.is_none_or(|(revision, at)| {
+                        runtime.revision != revision || refreshed_at >= at
+                    }) {
+                        ids.push(id);
+                    }
+                }
+            }
+            *last_check = Some((runtime.revision, checked_at));
+            if retained != state.no_claude_sent {
+                state.no_claude_sent = retained;
+                runtime.store.save(state)?;
+            }
+            if ids.is_empty() || !runtime.store.state.settings.no_claude_enabled
+                || runtime.channel.webhook.is_empty()
+            {
+                return Ok(());
+            }
+            (runtime.channel.clone(), ids)
+        };
+        let candidate = Candidate::NoClaude { ids };
+        let text = candidate.target();
+        let result = delivery::send(&self.client, &channel, &text).await;
+        self.record_result(text, &result, Some(&candidate))?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         Ok(())
     }
 
@@ -501,6 +588,9 @@ fn quota_exceeded_cycle_ended(
 
 #[derive(Debug, PartialEq, Eq)]
 enum Candidate {
+    NoClaude {
+        ids: Vec<u64>,
+    },
     Account {
         id: u64,
         cycle: String,
@@ -515,6 +605,11 @@ enum Candidate {
 impl Candidate {
     fn target(&self) -> String {
         match self {
+            Self::NoClaude { ids } => {
+                let list = ids.iter().take(30).map(|id| format!("#{id}")).collect::<Vec<_>>().join("、");
+                let more = if ids.len() > 30 { " 等，详见账号卡片" } else { "" };
+                format!("Kiro · {} 个账号无 Claude 模型：{list}{more}", ids.len())
+            }
             Self::Account { id, threshold, .. } => format!("账号 #{id} ≥{threshold}%"),
             Self::Pool { threshold, .. } => format!("账号池 ≥{threshold}%"),
         }
@@ -522,6 +617,7 @@ impl Candidate {
 
     fn message(&self, overview: &PoolOverview) -> Option<String> {
         match self {
+            Self::NoClaude { .. } => Some(self.target()),
             Self::Account {
                 id,
                 cycle,
@@ -546,6 +642,7 @@ impl Candidate {
 
     fn record(&self, state: &mut PersistentState, now: i64) {
         match self {
+            Self::NoClaude { ids } => state.no_claude_sent.extend(ids),
             Self::Account {
                 cycle, threshold, ..
             } => {

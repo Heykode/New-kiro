@@ -142,6 +142,9 @@ pub struct CredentialStatusItem {
     pub effective_max_concurrency: Option<u32>,
     /// 当前进行中的请求数
     pub in_flight: u32,
+    /// 仅在有新鲜且有效的模型列表时返回。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_claude_models: Option<bool>,
     /// 是否被禁用
     pub disabled: bool,
     /// 连续失败次数
@@ -491,6 +494,9 @@ pub struct AddCredentialResponse {
 pub struct BatchImportRequest {
     /// 待导入凭据（复用单条添加的富类型）
     pub credentials: Vec<AddCredentialRequest>,
+    /// 仅管理界面主动请求时自动分配，保留旧 API 客户端的默认出口。
+    #[serde(default)]
+    pub assign_pool_proxy: bool,
     /// 并发度，缺省 8，服务端 clamp 到 [1, 16]
     #[serde(default)]
     pub concurrency: Option<u8>,

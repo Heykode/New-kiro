@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ChevronDown,
   Database,
-  Info,
   RefreshCw,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -24,7 +23,7 @@ export const CACHE_RANGE_LABELS: Record<StatsRange, string> = {
 }
 
 export const CACHE_COUNTING_NOTE =
-  '缓存读取 ÷（普通输入 + 缓存写入 + 缓存读取），先汇总 Token 再计算。包含成功与失败请求的用量记录，可能包含本地缓存估算，不等同于上游真实命中率。缺少上游用量的失败请求可能按估算输入计入，使命中率偏低。时间范围按小时或天汇总。'
+  '缓存读取 ÷ 全部输入 Token，含网关估算。'
 const CACHE_STALE_NOTE = '刷新失败，显示上次数据'
 const CACHE_UNAVAILABLE_NOTE =
   '缓存用量缺失或无效，暂无法计算；请确认后端版本及统计数据。'
@@ -118,26 +117,15 @@ export function CredentialCacheMetric({
                 accent
               />
             </dl>
-            <p className="mt-2 text-[11px] text-muted-foreground">
-              {empty ? '暂无调用' : callCountLabel(stats.calls, stats.errors)}
-            </p>
-            {rate === null && !empty && (
+            {rate === null && (
               <p className="mt-2 text-[11px] text-muted-foreground">
-                没有可用于计算的输入 Token
+                {unavailable}
               </p>
             )}
           </>
         ) : (
           <p className="text-[11px] text-muted-foreground">{unavailable}</p>
         )}
-        {stale && (
-          <p className="mt-2 text-[11px] text-amber-600 dark:text-amber-400">
-            {CACHE_STALE_NOTE}
-          </p>
-        )}
-        <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
-          {CACHE_COUNTING_NOTE}
-        </p>
       </div>
     </details>
   )
@@ -213,7 +201,7 @@ export function AccountCacheSummary({
         <div className="min-w-0">
           <h2 className="text-sm font-semibold">账号缓存统计</h2>
           <p className="mt-0.5 text-[11px] text-muted-foreground">
-            全部调用账号 · 网关估算，非上游计费数据 · {status}
+            {status}
           </p>
           {stale && (
             <p
@@ -226,7 +214,7 @@ export function AccountCacheSummary({
         </div>
         <div
           className="flex items-baseline gap-2 sm:ml-2"
-          title={CACHE_COUNTING_NOTE}
+          title={`${CACHE_COUNTING_NOTE}汇总不受账号筛选影响。`}
         >
           <span className="text-xs tabular-nums">Credit {Number.isFinite(credits) ? formatCredits(credits) : '—'}</span>
           <span className="text-[11px] text-muted-foreground">加权命中率（估算）</span>
@@ -381,10 +369,6 @@ export function AccountCacheSummary({
               </ul>
             </>
           )}
-          <p className="flex items-start gap-1.5 border-t border-border/60 bg-secondary/15 px-4 py-3 text-[11px] leading-relaxed text-muted-foreground">
-            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{CACHE_COUNTING_NOTE}账号筛选不影响本汇总。</span>
-          </p>
         </div>
       )}
     </section>

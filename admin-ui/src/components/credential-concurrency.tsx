@@ -49,8 +49,9 @@ export function CredentialConcurrency({
   disabled?: boolean
 }) {
   const [open, setOpen] = useState(false)
-  const inFlight = liveInFlight ?? credential.inFlight
-  const full = isConcurrencyFull(inFlight, credential.effectiveMaxConcurrency)
+  const inFlight = liveInFlight ?? credential.inFlight ?? 0
+  const limit = credential.effectiveMaxConcurrency
+  const full = isConcurrencyFull(inFlight, limit)
 
   return (
     <>
@@ -60,9 +61,9 @@ export function CredentialConcurrency({
         disabled={disabled}
         className={cn(
           'inline-flex items-center gap-1 whitespace-nowrap rounded tabular-nums transition-colors hover:text-primary',
-          full && 'text-amber-600 dark:text-amber-400',
           className,
         )}
+        aria-label={`编辑并发上限，当前 ${formatConcurrencyUsage(inFlight, limit)}`}
         title={`当前进行中请求数 / 并发上限${
           liveInFlight != null ? '（每 5 秒刷新）' : ''
         } · ${describeConcurrencySetting(
@@ -70,13 +71,16 @@ export function CredentialConcurrency({
           credential.effectiveMaxConcurrency,
         )} · 点击编辑`}
       >
-        {formatConcurrencyUsage(inFlight, credential.effectiveMaxConcurrency)}
+        <span className={cn(
+          full ? 'text-red-600 dark:text-red-400' : inFlight > 0 && 'text-emerald-600 dark:text-emerald-400',
+        )}>{inFlight}</span>
+        / {limit || '不限'}
         <Pencil className="size-2.5 shrink-0 text-muted-foreground" />
       </button>
       {open && (
         <ConcurrencyDialog
           credential={credential}
-          inFlight={inFlight ?? 0}
+          inFlight={inFlight}
           onClose={() => setOpen(false)}
         />
       )}

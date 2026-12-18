@@ -228,6 +228,178 @@ async fn direct_search_cites_only_listed_sources_without_a_model_call() {
 }
 
 #[tokio::test]
+async fn direct_search_records_the_returned_usage_and_request_id_once() {
+    use crate::admin::{client_keys::ClientKeyManager, usage_stats::UsageAggregator};
+
+    for cc in [false, true] {
+        for stream in [false, true] {
+            let mut f = fixture(Mode::SearchSigned).await;
+            let store = Arc::new(TraceStore::open_in_memory().unwrap());
+            let stats = Arc::new(UsageAggregator::new());
+            let keys = Arc::new(ClientKeyManager::new());
+            keys.sync_system_key("test".into(), None, "fixture-only".into());
+            f.state = f.state.clone()
+                .with_trace_store(Some(store.clone()))
+                .with_usage(Some(keys.clone()), None, Some(stats.clone()));
+            let mut payload = search(false, stream);
+            if cc {
+                payload["stop_sequences"] = json!(["verified evidence"]);
+            }
+            let response = send(&f, cc, false, payload).await;
+            let id = response.headers()["x-request-id"].to_str().unwrap().to_owned();
+            assert_eq!(response.headers()["x-oneapi-request-id"], id.as_str());
+            let body = body_string(response).await;
+            let (input, usage, stop) = if stream {
+                let events = parse_sse(&body);
+                let start = &events.iter().find(|(e, _)| e == "message_start").unwrap().1;
+                let end = &events.iter().find(|(e, _)| e == "message_delta").unwrap().1;
+                (
+                    start["message"]["usage"]["input_tokens"].clone(),
+                    end["usage"].clone(),
+                    end["delta"]["stop_reason"].clone(),
+                )
+            } else {
+                let reply: Value = serde_json::from_str(&body).unwrap();
+                (reply["usage"]["input_tokens"].clone(), reply["usage"].clone(), reply["stop_reason"].clone())
+            };
+            assert_eq!(usage["server_tool_use"]["web_search_requests"], 1);
+            assert!(usage.get("credit_usage").is_none());
+            assert_eq!(stop, if cc { "stop_sequence" } else { "end_turn" });
+            let (rows, count) = store.query_paged(&TraceQuery { limit: 2, ..Default::default() });
+            assert_eq!(count, 1);
+            let row = &rows[0];
+            assert_eq!(row.trace_id, id);
+            assert_eq!(row.final_status, "success");
+            assert_eq!(row.stop_reason.as_deref(), stop.as_str());
+            assert_eq!(row.is_stream, stream);
+            assert_eq!(row.first_token_ms.is_some(), stream);
+            assert_eq!(row.total_attempts, 1);
+            assert_ne!(row.final_credential_id, 0);
+            assert_eq!(row.usage_source.as_deref(), Some("none"));
+            assert_eq!(row.credits, 0.0);
+            assert!(row.output_tokens > 0);
+            assert_eq!(input, row.input_tokens);
+            assert_eq!(usage["output_tokens"], row.output_tokens);
+            let total = stats.overview();
+            assert_eq!(total.week_calls, 1);
+            assert_eq!(total.week_output_tokens, row.output_tokens);
+            assert_eq!(total.week_input_tokens, row.input_tokens);
+            let key = &keys.list()[0];
+            assert_eq!(key.total_successful_calls, 1);
+            assert_eq!(key.total_output_tokens, row.output_tokens);
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_search_error_and_cancel_do_not_charge_a_successful_summary() {
+    use crate::admin::{client_keys::ClientKeyManager, usage_stats::UsageAggregator};
+
+    for cc in [false, true] {
+        for fail in [false, true] {
+            let mut f = fixture(if fail { Mode::SearchToolError } else { Mode::SearchSigned }).await;
+            let store = Arc::new(TraceStore::open_in_memory().unwrap());
+            let stats = Arc::new(UsageAggregator::new());
+            let keys = Arc::new(ClientKeyManager::new());
+            keys.sync_system_key("test".into(), None, "fixture-only".into());
+            f.state = f.state.clone()
+                .with_trace_store(Some(store.clone()))
+                .with_usage(Some(keys.clone()), None, Some(stats.clone()));
+            let response = send(&f, cc, false, search(false, true)).await;
+            if fail {
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                let mut body = response.into_body().into_data_stream();
+                if cc {
+                    assert!(body.next().await.unwrap().is_ok());
+                }
+                assert_eq!(stats.overview().week_calls, 0);
+                drop(body);
+            }
+            let (rows, count) = store.query_paged(&TraceQuery { limit: 2, ..Default::default() });
+            assert_eq!(count, 1);
+            assert_eq!(rows[0].final_status, if fail { "error" } else { "interrupted" });
+            assert_eq!(rows[0].first_token_ms, None);
+            assert_eq!(rows[0].output_tokens, 0);
+            assert_eq!(stats.overview().week_calls, 1);
+            assert_eq!(keys.list()[0].total_successful_calls, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_search_limit_does_not_record_a_search_or_summary() {
+    for stream in [false, true] {
+        let mut f = fixture(Mode::SearchSigned).await;
+        let store = Arc::new(TraceStore::open_in_memory().unwrap());
+        f.state = f.state.clone().with_trace_store(Some(store.clone()));
+        let mut payload = search(false, stream);
+        payload["tools"][0]["max_uses"] = json!(0);
+        let response = send(&f, false, false, payload).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("max_uses_exceeded"));
+        let usage = if stream {
+            let events = parse_sse(&body);
+            events.iter().find(|(e, _)| e == "message_delta").unwrap().1["usage"].clone()
+        } else {
+            serde_json::from_str::<Value>(&body).unwrap()["usage"].clone()
+        };
+        assert_eq!(usage["server_tool_use"]["web_search_requests"], 0);
+        assert_eq!(usage["output_tokens"], 0);
+        assert_eq!(f.calls.load(Ordering::Relaxed), 0);
+        let (rows, count) = store.query_paged(&TraceQuery { limit: 2, ..Default::default() });
+        assert_eq!(count, 1);
+        assert_eq!(rows[0].total_attempts, 0);
+        assert_eq!(rows[0].final_credential_id, 0);
+        assert_eq!(rows[0].output_tokens, 0);
+    }
+}
+
+#[tokio::test]
+async fn direct_search_persists_one_usage_record_linked_to_the_mcp_call() {
+    use crate::admin::{costs::CostStore, usage_stats::{UsageRecord, UsageRecorder}};
+
+    let dir = std::env::temp_dir().join(format!("kiro-search-{}", uuid::Uuid::new_v4()));
+    let recorder = Arc::new(UsageRecorder::with_retention(dir.clone(), 1));
+    let path = dir.join("costs.db");
+    let costs = CostStore::open(path.clone()).unwrap();
+    let mut f = fixture(Mode::SearchSigned).await;
+    Arc::get_mut(f.state.kiro_provider.as_mut().unwrap()).unwrap().set_cost_store(costs.clone());
+    f.state = f.state.clone().with_usage(None, Some(recorder), None);
+    let mut payload = search(false, false);
+    // 搜索成功但策略过滤了所有结果，仍应记一次真实调用。
+    payload["tools"][0]["allowed_domains"] = json!(["no-match.example"]);
+    let response = send(&f, true, false, payload).await;
+    let id = response.headers()["x-request-id"].to_str().unwrap().to_owned();
+    let reply: Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(reply["content"][1]["content"], json!([]));
+    assert_eq!(reply["usage"]["server_tool_use"]["web_search_requests"], 1);
+    costs.shutdown().await.unwrap();
+    drop(f);
+    let log = std::fs::read_dir(&dir).unwrap().flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with("usage_log."))
+        .unwrap();
+    let record: UsageRecord = serde_json::from_str(&std::fs::read_to_string(log).unwrap()).unwrap();
+    assert_eq!(record.status, "success");
+    assert_eq!(record.output_tokens, reply["usage"]["output_tokens"]);
+    assert_eq!(record.input_tokens, reply["usage"]["input_tokens"]);
+    assert_ne!(record.credential_id, 0);
+    let db = rusqlite::Connection::open(path).unwrap();
+    let calls: i64 = db.query_row(
+        "SELECT COUNT(*) FROM cost_calls WHERE request_id=?1 AND credential_id=?2
+         AND kind='mcp' AND status='metering_unavailable'",
+        rusqlite::params![id, record.credential_id],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(calls, 1);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn search_first_content_ignores_metadata_and_includes_buffered_output() {
     for cc in [true, false] {
         for structured in [false, true] {
@@ -254,6 +426,46 @@ async fn search_first_content_ignores_metadata_and_includes_buffered_output() {
             assert_eq!(record.stages.iter().filter(|s| s.name == "first_content").count(), 1);
         }
     }
+}
+
+#[tokio::test]
+async fn cache_search_rounds_are_private_until_the_entire_search_succeeds() {
+    use crate::anthropic::cache_metering::CacheMeter;
+
+    let meter = Arc::new(CacheMeter::new(None));
+    let payload = |stream| {
+        let mut raw = search(true, stream);
+        raw["system"] = json!([{"type":"text","text":"Shared context. ".repeat(150),
+            "cache_control":{"type":"ephemeral"}}]);
+        raw
+    };
+    let mut failed = fixture(Mode::SearchToolError).await;
+    failed.state = failed.state.clone().with_cache_meter(Some(meter.clone()));
+    let response = send(&failed, false, false, payload(false)).await;
+    assert!(response.status().is_server_error());
+    assert_eq!(failed.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(meter.len(), 0);
+
+    let mut f = fixture(Mode::SearchGated).await;
+    f.state = f.state.clone().with_cache_meter(Some(meter.clone()));
+    let mut body = send(&f, false, false, payload(true)).await.into_body().into_data_stream();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = body.next().await {
+            if String::from_utf8_lossy(&chunk.unwrap()).contains("搜索答案") {
+                return;
+            }
+        }
+        panic!("missing second round");
+    }).await.unwrap();
+    assert_eq!(f.calls.load(Ordering::Relaxed), 3);
+    assert_eq!(meter.len(), 0, "第二轮仍在输出时，第一轮的断点不能对外可见");
+    f.release_tool_arguments.notify_one();
+    while let Some(chunk) = body.next().await {
+        chunk.unwrap();
+    }
+    assert_eq!(meter.len(), 1);
+    assert_eq!(meter.stats_total().misses, 1);
+    assert_eq!(meter.stats_total().hits, 1, "第二轮应能读取本请求已成功的第一轮");
 }
 
 #[tokio::test]

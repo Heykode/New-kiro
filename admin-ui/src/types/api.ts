@@ -111,6 +111,8 @@ export interface CredentialStatusItem {
   effectiveMaxConcurrency?: number
   /** 当前进行中的请求数 */
   inFlight?: number
+  /** 缺省表示尚无有效模型列表。 */
+  hasClaudeModels?: boolean
   disabled: boolean
   failureCount: number
   /** 累计失败次数（所有失败类型，只增不减，仅手动重置归零） */

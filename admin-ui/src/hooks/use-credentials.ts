@@ -111,11 +111,18 @@ export function useCredentialBalance(id: number | null) {
 
 // 查询凭据当前可用的模型列表（按需实时查询上游）
 export function useCredentialModels(id: number | null) {
+  const queryClient = useQueryClient()
   return useQuery({
     queryKey: ['credential-models', id],
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
-    queryFn: () => getCredentialModels(id!),
+    queryFn: async () => {
+      try {
+        return await getCredentialModels(id!)
+      } finally {
+        void queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      }
+    },
     enabled: id !== null,
     staleTime: 0, // 始终视为过期，每次打开对话框都实时查上游
     retry: false, // 失败不重试，避免对被封禁/异常账号反复请求
@@ -124,11 +131,18 @@ export function useCredentialModels(id: number | null) {
 
 // 使用账号池当前选中的可用凭据查询模型列表
 export function useCurrentCredentialModels(enabled: boolean) {
+  const queryClient = useQueryClient()
   return useQuery({
     queryKey: ['current-credential-models'],
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
-    queryFn: getCurrentCredentialModels,
+    queryFn: async () => {
+      try {
+        return await getCurrentCredentialModels()
+      } finally {
+        void queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      }
+    },
     enabled,
     staleTime: 0, // 始终视为过期，每次打开对话框都实时查上游
     retry: false,

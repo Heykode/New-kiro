@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use bytes::Bytes;
-use futures::{Stream, stream};
+use futures::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -280,25 +280,6 @@ pub fn parse_search_results(mcp_response: &McpResponse) -> Option<WebSearchResul
     parsed.error.as_deref().is_none_or(|e| e.trim().is_empty()).then_some(parsed)
 }
 
-/// 生成 WebSearch SSE 响应流
-fn create_websearch_sse_stream(
-    model: String,
-    query: String,
-    tool_use_id: String,
-    search_results: SearchOutcome,
-    input_tokens: i32,
-    stops: super::stop_sequence::Stops,
-) -> impl Stream<Item = Result<Bytes, Infallible>> {
-    let events =
-        generate_websearch_events(&model, &query, &tool_use_id, search_results, input_tokens);
-
-    stream::iter(
-        super::stop_sequence::Filter::new(stops).apply(events)
-            .into_iter()
-            .map(|e| Ok(Bytes::from(e.to_sse_string()))),
-    )
-}
-
 /// 与 Anthropic 的 server_tool_use 流格式一致。纯搜索和混合工具必须发送相同的参数事件。
 pub(super) fn search_input_events(index: i32, id: &str, query: &str) -> [SseEvent; 2] {
     [
@@ -331,7 +312,7 @@ fn generate_websearch_events(
     tool_use_id: &str,
     search_results: SearchOutcome,
     input_tokens: i32,
-) -> Vec<SseEvent> {
+) -> (Vec<SseEvent>, i32) {
     let mut events = Vec::new();
     let message_id = format!(
         "msg_{}",
@@ -480,7 +461,7 @@ fn generate_websearch_events(
         }),
     ));
 
-    events
+    (events, output_tokens)
 }
 
 /// 生成搜索结果列表文字（纯 WebSearch 回包的正文，也是 websearch_loop 回给上游的 tool_result）。
@@ -592,18 +573,35 @@ fn finish_mcp_call(
     }
 }
 
-fn render_websearch_response(
-    stream_response: bool,
-    model: String,
+pub(super) struct DirectSearchResult {
     query: String,
     tool_use_id: String,
     search_results: SearchOutcome,
+}
+
+/// 直搜没有模型计量帧。用响应本身的摘要估算量结算，流式只在发出 usage 时提交成功。
+pub(super) fn render_websearch_response(
+    stream_response: bool,
+    model: &str,
+    result: DirectSearchResult,
     input_tokens: i32,
     stops: super::stop_sequence::Stops,
+    mut settlement: super::websearch_loop::WebSearchUsageSettlement,
 ) -> Response {
+    let DirectSearchResult { query, tool_use_id, search_results } = result;
     if stream_response {
-        let stream =
-            create_websearch_sse_stream(model, query, tool_use_id, search_results, input_tokens, stops);
+        let (events, output_tokens) =
+            generate_websearch_events(model, &query, &tool_use_id, search_results, input_tokens);
+        let mut filter = super::stop_sequence::Filter::new(stops);
+        let events = filter.apply(events);
+        let stop_reason = if filter.matched.is_some() { "stop_sequence" } else { "end_turn" };
+        let stream = stream::iter(events.into_iter().map(move |event| {
+            settlement.observe_direct_event(&event);
+            if event.event == "message_delta" {
+                settlement.finish_direct(output_tokens, stop_reason);
+            }
+            Ok::<_, Infallible>(Bytes::from(event.to_sse_string()))
+        }));
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
@@ -616,12 +614,13 @@ fn render_websearch_response(
         let mut content = build_websearch_content(&query, &tool_use_id, &search_results);
         let summary = content.last().and_then(|block| block["text"].as_str()).unwrap_or("");
         let output_tokens = (summary.len() as i32 + 3) / 4;
-        // 本地 WebSearch 不走上游，不会收到 meteringEvent，因此也不带 credit_* 字段。
         let matched = stops.truncate(&mut content);
+        let stop_reason = if matched.is_some() { "stop_sequence" } else { "end_turn" };
+        settlement.finish_direct(output_tokens, stop_reason);
         super::websearch_loop::render_json(
-            &model,
+            model,
             content,
-            if matched.is_some() { "stop_sequence" } else { "end_turn" },
+            stop_reason,
             matched.as_deref(),
             crate::kiro::model::events::TokenUsage {
                 uncached_input_tokens: input_tokens,
@@ -635,27 +634,26 @@ fn render_websearch_response(
     }
 }
 
-/// 处理 WebSearch 请求
-pub async fn handle_websearch_request(
-    provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
+/// 直接搜索只调用 MCP，使用外层请求的追踪 ID 关联成本和最终凭据。
+pub(super) async fn prepare_direct_search(
+    provider: &crate::kiro::provider::KiroProvider,
     payload: &MessagesRequest,
-    input_tokens: i32,
     policy: &super::search_policy::SearchPolicy,
     group: Option<&str>,
-    stops: super::stop_sequence::Stops,
-) -> Response {
+    tracer: &dyn TraceSink,
+) -> Result<DirectSearchResult, Response> {
     // 1. 提取搜索查询
     let query = match extract_search_query(payload) {
         Some(q) => q,
         None => {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse::new(
                     "invalid_request_error",
                     "无法从消息中提取搜索查询",
                 )),
             )
-                .into_response();
+                .into_response());
         }
     };
 
@@ -668,27 +666,18 @@ pub async fn handle_websearch_request(
     let search_results = if search_limit(payload) == Some(0) {
         Err("max_uses_exceeded")
     } else {
-        match finish_mcp_call(call_mcp_api(&provider, &mcp_request, None, group).await) {
+        match finish_mcp_call(call_mcp_api(provider, &mcp_request, Some(tracer), group).await) {
             Ok(mut results) => {
                 if let Some(found) = &mut results {
                     policy.process(&query, found);
                 }
                 Ok(results)
             }
-            Err(response) => return response,
+            Err(response) => return Err(response),
         }
     };
 
-    // 4. 按请求模式生成响应
-    render_websearch_response(
-        payload.stream,
-        payload.model.clone(),
-        query,
-        tool_use_id,
-        search_results,
-        input_tokens,
-        stops,
-    )
+    Ok(DirectSearchResult { query, tool_use_id, search_results })
 }
 
 /// 调用 Kiro MCP API
@@ -792,14 +781,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_non_stream_websearch_response_is_json() {
+        let state = crate::anthropic::middleware::AppState::new(false, Default::default());
+        let hook = crate::anthropic::handlers::UsageRecordHook::from_state(
+            &state, 0, None, "claude-sonnet-4".into(),
+        );
         let response = render_websearch_response(
             false,
-            "claude-sonnet-4".to_string(),
-            "rust".to_string(),
-            "srvtoolu_test".to_string(),
-            Ok(None),
+            "claude-sonnet-4",
+            DirectSearchResult {
+                query: "rust".into(),
+                tool_use_id: "srvtoolu_test".into(),
+                search_results: Ok(None),
+            },
             12,
             Default::default(),
+            crate::anthropic::websearch_loop::WebSearchUsageSettlement::without_trace(hook),
         );
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -854,7 +850,7 @@ mod tests {
         let content = build_websearch_content("query", "id", &result);
         assert_eq!(content.len(), 2);
         assert_eq!(content[1]["content"]["type"], "web_search_tool_result_error");
-        let events = generate_websearch_events("m", "query", "id", result, 1);
+        let (events, _) = generate_websearch_events("m", "query", "id", result, 1);
         assert_eq!(events[4].data["content_block"], content[1]);
         assert!(events.iter().all(|event| event.data["delta"]["type"] != "text_delta"));
         let delta = events.iter().find(|event| event.event == "message_delta").unwrap();
@@ -1055,7 +1051,7 @@ mod tests {
         let citations = blocks[2]["citations"].as_array().unwrap();
         assert_eq!(citations.len(), 1);
         assert_eq!(citations[0]["cited_text"], "中文🌏".repeat(50));
-        let events = generate_websearch_events("m", "query", "id", result, 1);
+        let (events, _) = generate_websearch_events("m", "query", "id", result, 1);
         let text: String = events
             .iter()
             .filter_map(|e| e.data["delta"]["text"].as_str())
@@ -1214,7 +1210,7 @@ mod tests {
 
     #[test]
     fn web_search_tool_result_references_server_tool_use_id() {
-        let events = generate_websearch_events("claude-sonnet-4.5", "q", "srvtoolu_abc", Ok(None), 1);
+        let (events, _) = generate_websearch_events("claude-sonnet-4.5", "q", "srvtoolu_abc", Ok(None), 1);
         assert_eq!(events[1].data["content_block"]["input"], json!({}));
         assert_eq!(events[2].data["delta"]["type"], "input_json_delta");
         assert_eq!(events[2].data["delta"]["partial_json"], r#"{"query":"q"}"#);
@@ -1263,7 +1259,7 @@ mod tests {
         );
         assert!(!generate_search_summary("q", &None).contains("Please note"));
 
-        let events = generate_websearch_events("m", "q", "srvtoolu_x", Ok(None), 1);
+        let (events, _) = generate_websearch_events("m", "q", "srvtoolu_x", Ok(None), 1);
         assert!(!events.iter().any(|e| e.data.to_string().contains("I'll search for")));
         let starts: Vec<(i64, String)> = events
             .iter()

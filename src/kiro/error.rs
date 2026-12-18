@@ -51,6 +51,10 @@ impl std::error::Error for UpstreamRateLimitError {}
 pub struct UpstreamContextOverflowError;
 
 #[derive(Debug, thiserror::Error)]
+#[error("Too many images in the request. Reduce the number of images and try again.")]
+pub struct ImageCountExceeded;
+
+#[derive(Debug, thiserror::Error)]
 #[error("upstream response headers timed out")]
 pub struct HeaderTimeout;
 

@@ -28,6 +28,8 @@ function outcomeStyle(outcome: string | null): {
       return { label: "账号限流", variant: "warning" };
     case "auth_failed":
       return { label: "鉴权失败", variant: "destructive" };
+    case "model_restricted":
+      return { label: "模型权限不足", variant: "warning" };
     case "transient":
       return { label: "瞬态错误", variant: "outline" };
     case "network_error":

@@ -38,7 +38,7 @@ use crate::kiro::parser::decoder::EventStreamDecoder;
 use crate::kiro::provider::KiroProvider;
 use crate::token;
 
-use super::cache_metering::{CacheUsage, SharedCacheMeter};
+use super::cache_metering::{CachePlan, CacheUsage, SharedCacheMeter};
 use super::converter::{ConversionError, ConversionPurpose, convert_with_choice, get_context_window_size};
 use super::handlers::{
     RequestTracer, ThinkingOutput, TraceUsage, UsageRecordHook, UsageSource, last_attempt_outcome,
@@ -141,6 +141,7 @@ struct RoundOutcome {
     /// Upstream body-read error, if any. Content decoded before this error is
     /// partial and must not be treated as a successful round.
     stream_error: Option<String>,
+    model_restricted: bool,
     /// Tools declared to the upstream this round with their input_schema (Kiro-side names).
     /// Used by the shared `<invoke>` text fault tolerance (H2): a text `<invoke name=...>`
     /// is only turned into a tool call when its name is declared here and its parameters
@@ -367,6 +368,7 @@ struct SearchProgress<'a> {
 async fn decode_round(
     response: reqwest::Response,
     cost_meter: Option<crate::admin::costs::CallMeter>,
+    mut acceptance: Option<crate::kiro::provider::ModelAcceptance>,
     model: &str,
     tool_name_map: &std::collections::HashMap<String, String>,
     choice: &super::tool_choice::ToolChoice,
@@ -394,6 +396,7 @@ async fn decode_round(
     let mut native_stop_reason: Option<String> = None;
     let mut context_window_full = false;
     let mut stream_error = None;
+    let mut model_restricted = false;
 
     'read: while let Some(chunk) = body_stream.next().await {
         let chunk = match chunk {
@@ -424,6 +427,7 @@ async fn decode_round(
                     break 'read;
                 }
             };
+            crate::kiro::provider::ModelAcceptance::observe(&mut acceptance, &event);
             match event {
                 Event::AssistantResponse(resp) => {
                     if !resp.content.is_empty() {
@@ -485,6 +489,10 @@ async fn decode_round(
                     entry.1.push_str(&tu.input);
                 }
                 Event::Metadata(metadata) => {
+                    if metadata.is_model_access_restricted() {
+                        model_restricted = true;
+                        break 'read;
+                    }
                     if let Some(reason) = metadata.stop_reason.as_ref() {
                         native_stop_reason = Some(reason.to_ascii_uppercase());
                     }
@@ -539,7 +547,7 @@ async fn decode_round(
         }
     }
 
-    decoder.finish_cost(stream_error.is_none()).await;
+    decoder.finish_cost(stream_error.is_none() && !model_restricted).await;
 
     if !is_refusal(&stop_reason_override) {
         match native_stop_reason.as_deref() {
@@ -599,6 +607,7 @@ async fn decode_round(
         tool_stop: super::tool_choice::is_tool_stop(native_stop_reason.as_deref()),
         refusal_info,
         stream_error,
+        model_restricted,
         // Populated by the caller (run_round) from the conversation state sent upstream.
         invoke_tool_schemas: super::stream::InvokeToolSchemas::new(),
         // Populated by the caller (run_round), which holds ConversionResult::tool_name_map.
@@ -625,7 +634,7 @@ async fn run_round(
     provider: &Arc<KiroProvider>,
     payload: &MessagesRequest,
     fallback_input_tokens: i32,
-    cache_usage: CacheUsage,
+    cache_plan: &mut CachePlan,
     tracer: &RequestTracer,
     group: Option<&str>,
     tool_compatibility_mode: ToolCompatibilityMode,
@@ -700,13 +709,14 @@ async fn run_round(
     };
 
     let call_result = match provider
-        .call_api_stream(&request_body, Some(tracer), group)
+        .call_api_metered(&request_body, true, tracer, group, cache_plan)
         .await
     {
         Ok(r) => r,
         Err(e) => {
             let error_type = last_attempt_outcome(tracer).unwrap_or(outcome::UNKNOWN);
             let error_message = e.to_string();
+            let cache_usage = CacheUsage::default();
             let token_usage = split_simulated_usage(fallback_input_tokens, 0, cache_usage);
             return Err(RoundFailure {
                 response: map_provider_error(e),
@@ -719,15 +729,17 @@ async fn run_round(
             });
         }
     };
-    // `call_api_stream` 成功返回即已收到上游 HTTP response headers；在 decode_round
+    // `call_api_metered` 成功返回即已收到上游 HTTP response headers；在 decode_round
     // 读取 body 前标记，确保该窗口取消时不会被 RequestTracer::Drop 误归为等头中断。
     tracer.mark_upstream_headers_received();
     let credential_id = call_result.credential_id;
+    let cache_usage = cache_plan.usage();
     // 在途守卫需覆盖本轮响应体的完整读取；绑定到局部变量避免提前释放。
     let _in_flight = call_result._in_flight;
     let mut outcome = decode_round(
         call_result.response,
         call_result.cost_meter,
+        call_result.acceptance,
         &payload.model,
         &conversion.tool_name_map,
         choice,
@@ -740,6 +752,20 @@ async fn run_round(
     outcome.invoke_tool_schemas = invoke_tool_schemas;
     // Carry the short->original tool name map so reclaimed <invoke> names get restored.
     outcome.tool_name_map = conversion.tool_name_map;
+    if outcome.model_restricted {
+        let message = super::handlers::MODEL_RESTRICTED_MESSAGE;
+        let (usage, usage_source) = outcome.resolved_token_usage(fallback_input_tokens, cache_usage);
+        tracer.set_stop_reason("error");
+        return Err(RoundFailure {
+            response: (StatusCode::FORBIDDEN, Json(ErrorResponse::new("permission_error", message))).into_response(),
+            error_type: outcome::MODEL_RESTRICTED,
+            error_message: message.into(),
+            credential_id,
+            token_usage: Some(usage),
+            usage_source,
+            credits: outcome.credits,
+        });
+    }
     if let Some(error_message) = outcome.stream_error.take() {
         // The stream is partial and cannot re-enter the search loop, but any final metadata
         // snapshot/credits observed before the cut still belong to this real provider call.
@@ -993,11 +1019,11 @@ fn record_aggregated_usage(
     );
 }
 
-/// Cancellation-safe, exactly-once accounting for the multi-round search loop.
+/// Cancellation-safe, exactly-once accounting for direct and multi-round search.
 /// The snapshot is updated after every completed provider round, so cancelling
 /// a later MCP/provider await still records all usage and trace attempts already
 /// observed.
-struct WebSearchUsageSettlement {
+pub(super) struct WebSearchUsageSettlement {
     hook: UsageRecordHook,
     tracer: Option<Arc<RequestTracer>>,
     credential_id: u64,
@@ -1023,7 +1049,7 @@ impl WebSearchUsageSettlement {
     }
 
     #[cfg(test)]
-    fn without_trace(hook: UsageRecordHook) -> Self {
+    pub(super) fn without_trace(hook: UsageRecordHook) -> Self {
         Self {
             hook,
             tracer: None,
@@ -1058,6 +1084,20 @@ impl WebSearchUsageSettlement {
 
     fn usage(&self) -> TokenUsage {
         self.usage.sanitized()
+    }
+
+    pub(super) fn observe_direct_event(&self, event: &SseEvent) {
+        if let Some(tracer) = &self.tracer {
+            tracer.mark_first_content(std::slice::from_ref(event));
+        }
+    }
+
+    pub(super) fn finish_direct(&mut self, output_tokens: i32, stop_reason: &str) {
+        if let Some(tracer) = &self.tracer {
+            tracer.set_stop_reason(stop_reason);
+        }
+        self.usage.output_tokens = output_tokens;
+        self.finish("success", "success", None, None);
     }
 
     fn discard(&mut self) {
@@ -1115,7 +1155,7 @@ impl Drop for WebSearchUsageSettlement {
                 "error",
                 "interrupted",
                 Some(outcome::STREAM_INTERRUPTED),
-                Some("web_search loop was cancelled before completion"),
+                Some("web_search was cancelled before completion"),
             );
         }
     }
@@ -1156,7 +1196,7 @@ impl WebSearchSseEmitter {
         }
     }
 
-    async fn send(&self, event: SseEvent) {
+    async fn send(&self, event: SseEvent) -> bool {
         if self
             .sender
             .send(Bytes::from(event.to_sse_string()))
@@ -1164,10 +1204,12 @@ impl WebSearchSseEmitter {
             .is_err()
         {
             tracing::debug!("web_search SSE receiver disconnected");
+            return false;
         } else if let Some(tracer) = &self.tracer {
             // 与普通 Messages 一致，仅记录下游收到的可用内容，跳过上游元数据和空帧。
             tracer.mark_first_content(std::slice::from_ref(&event));
         }
+        true
     }
 
     async fn send_reasoning(&mut self, reasoning: &mut SearchReasoning, mode: ThinkingOutput) {
@@ -1301,7 +1343,7 @@ impl WebSearchSseEmitter {
         token_usage: TokenUsage,
         thinking: &str,
         metering: Option<&MeteringEvent>,
-    ) {
+    ) -> bool {
         let token_usage = token_usage.sanitized();
         let mut usage = json!({
             "input_tokens": token_usage.uncached_input_tokens,
@@ -1343,12 +1385,13 @@ impl WebSearchSseEmitter {
         }
         self.send(SseEvent::new("message_delta", message_delta))
             .await;
-        self.send(SseEvent::new(
+        let delivered = self.send(SseEvent::new(
             "message_stop",
             json!({"type": "message_stop"}),
         ))
         .await;
         self.terminal = true;
+        delivered
     }
 
     async fn fail(&mut self, error_type: &str, message: &str) {
@@ -1617,6 +1660,76 @@ pub(super) struct SearchOptions {
     pub messages: bool,
 }
 
+/// 直搜与多轮搜索共用同一个结算守卫，不为 MCP 构造模型积分或缓存用量。
+pub(super) async fn run_direct_web_search(
+    provider: &KiroProvider,
+    payload: &MessagesRequest,
+    hook: UsageRecordHook,
+    tracer: Arc<RequestTracer>,
+    policy: &super::search_policy::SearchPolicy,
+    stops: super::stop_sequence::Stops,
+    headers: Option<&crate::model::custom_headers::CustomHeadersManager>,
+) -> Response {
+    let input_tokens = token::count_all_tokens_ref(
+        &payload.model,
+        payload.system.as_deref(),
+        &payload.messages,
+        payload.tools.as_deref(),
+    ) as i32;
+    let group = hook.routing_group.clone();
+    let mut settlement = WebSearchUsageSettlement::new(hook, tracer.clone());
+    let result =
+        websearch::prepare_direct_search(provider, payload, policy, group.as_deref(), tracer.as_ref())
+            .await;
+    // finalize 会取走 attempts，响应头与用量日志均须使用同一跳凭据。
+    let credential_id = tracer.last_credential_id();
+    settlement.add(
+        credential_id.unwrap_or(0),
+        TokenUsage {
+            uncached_input_tokens: input_tokens,
+            ..Default::default()
+        },
+        0.0,
+    );
+    settlement.note_source(UsageSource::None);
+    let mut response = match result {
+        Ok(result) => {
+            if credential_id.is_some() {
+                tracer.mark_upstream_headers_received();
+            }
+            websearch::render_websearch_response(
+                payload.stream,
+                &payload.model,
+                result,
+                input_tokens,
+                stops,
+                settlement,
+            )
+        }
+        Err(response) => {
+            if response.status() == StatusCode::UNAUTHORIZED {
+                settlement.discard();
+            } else {
+                let error_type = last_attempt_outcome(&tracer).unwrap_or_else(|| {
+                    if response.status() == StatusCode::BAD_REQUEST {
+                        outcome::BAD_REQUEST
+                    } else {
+                        outcome::UNKNOWN
+                    }
+                });
+                settlement.finish("error", "error", Some(error_type), Some("web_search failed"));
+            }
+            response
+        }
+    };
+    super::handlers::attach_custom_headers(
+        &mut response,
+        headers,
+        &tracer.header_context(credential_id, group.as_deref()),
+    );
+    response
+}
+
 /// web_search loop entry point
 ///
 /// Respect the same reasoning display policy across all rounds.
@@ -1752,6 +1865,7 @@ async fn run_web_search_loop_inner(
     let mut all_thinking = String::new();
     let mut native_thinking_chars = 0u64;
 
+    let mut cache_plan = CachePlan::new(cache_meter, key_id, &payload);
     for round_idx in 0..=MAX_WEB_SEARCH_ROUNDS {
         let mut empty_retries = 0usize;
         let mut round = loop {
@@ -1761,17 +1875,11 @@ async fn run_web_search_loop_inner(
                 &payload.messages,
                 payload.tools.as_deref(),
             ) as i32;
-            let round_cache_usage = match cache_meter.as_ref() {
-                Some(cache) => {
-                    super::cache_metering::compute_cache_usage(cache, &payload, key_id).await
-                }
-                None => CacheUsage::default(),
-            };
             let (round, credential_id) = match run_round(
                 &provider,
                 &payload,
                 round_fallback_input_tokens,
-                round_cache_usage,
+                &mut cache_plan,
                 tracer.as_ref(),
                 group.as_deref(),
                 tool_compatibility_mode,
@@ -1817,7 +1925,10 @@ async fn run_web_search_loop_inner(
                 }
             };
             let (round_usage, usage_source) =
-                round.resolved_token_usage(round_fallback_input_tokens, round_cache_usage);
+                round.resolved_token_usage(round_fallback_input_tokens, cache_plan.usage());
+            if round.provider_token_usage.is_some() {
+                cache_plan.discard_attempt();
+            }
             settlement.add(credential_id, round_usage, round.credits);
             settlement.note_source(usage_source);
             // 跨 round 保留最近一次 meteringEvent 的单位字段；最终响应中的 usage
@@ -1892,6 +2003,7 @@ async fn run_web_search_loop_inner(
                         tracer.record_refusal_fallback(&fb.target_model, detail);
                         tracer.clear_upstream_effort();
                         payload.model = fb.target_model;
+                        cache_plan.prepare(&payload);
                         continue;
                     }
                 }
@@ -2007,6 +2119,9 @@ async fn run_web_search_loop_inner(
             append_search_round(&mut payload, &round, &searched, &mut presentation);
             // 已完成指定的搜索，不得在续轮强制模型重复调用。
             choice.search_completed();
+            // 下一轮可读取已完成的同账号前缀；整个请求成功前，外部请求仍然不可见。
+            cache_plan.accept_round();
+            cache_plan.prepare(&payload);
             continue;
         }
 
@@ -2137,7 +2252,7 @@ async fn run_web_search_loop_inner(
         tracer.set_returned_thinking(mode, native_thinking_chars);
         tracer.set_stop_reason(&stop_reason);
         let response = if let Some(emitter) = emitter.as_deref_mut() {
-            emitter
+            let delivered = emitter
                 .finish(
                     content,
                     &stop_reason,
@@ -2147,6 +2262,10 @@ async fn run_web_search_loop_inner(
                     final_metering.as_ref(),
                 )
                 .await;
+            if !delivered {
+                // 终帧发送与 receiver.closed() 可能同时就绪；让未结算的请求按中断处理。
+                return StatusCode::OK.into_response();
+            }
             StatusCode::OK.into_response()
         } else {
             render_json(
@@ -2161,6 +2280,9 @@ async fn run_web_search_loop_inner(
         };
         // 结构化输出可能直到 finish 才首次发送正文，必须在这之后落首字时间。
         settlement.finish("success", "success", None, None);
+        if !is_refusal(&round.stop_reason_override) {
+            cache_plan.commit().await;
+        }
         return response;
     }
 
@@ -2883,6 +3005,7 @@ mod tests {
             tool_stop: false,
             refusal_info: None,
             stream_error: None,
+            model_restricted: false,
             invoke_tool_schemas: super::super::stream::InvokeToolSchemas::new(),
             tool_name_map: std::collections::HashMap::new(),
         }

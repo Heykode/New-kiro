@@ -51,6 +51,7 @@ export function QuotaAlertsSection() {
 
   const { settings, overview } = data
   const disabled = saver.busy || channelPending
+  const anyAlertEnabled = settings.account.enabled || settings.pool.enabled || settings.noClaudeEnabled
   const anomalies = overview.accounts.filter((account) => account.status !== 'valid' || account.nextResetAt === null)
   const saveChannel = async (clear?: 'webhook' | 'secret') => {
     setChannelPending(true)
@@ -75,13 +76,13 @@ export function QuotaAlertsSection() {
     <div className="space-y-6">
       <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs leading-relaxed text-muted-foreground">
         统计启用账号及本周期因额度耗尽暂停调度账号的订阅、有效试用和有效奖励额度，不计超额付费额度和手动或异常禁用账号。开启 overage 的账号正常参与；达到 100% 不一定无法继续使用。
-        阈值人数累计计算，≥90% 包含 ≥100%。消息仅在一轮后台余额刷新结束后判断。
+        阈值人数累计计算，≥90% 包含 ≥100%。额度告警仅在一轮后台余额刷新结束后判断。
       </div>
       {error && <p role="alert" className="text-sm text-destructive">状态刷新失败，以下为上次结果：{extractErrorMessage(error)}</p>}
       {data.error && <p role="alert" className="text-sm text-destructive">{data.error}</p>}
-      {!data.webhookConfigured && (settings.account.enabled || settings.pool.enabled) && <p role="alert" className="text-sm text-amber-600">告警模式已开启，但当前进程未配置 Webhook，暂时无法投递。请注入渠道环境变量或重新输入临时渠道。</p>}
+      {!data.webhookConfigured && anyAlertEnabled && <p role="alert" className="text-sm text-amber-600">告警模式已开启，但当前进程未配置 Webhook，暂时无法投递。请注入渠道环境变量或重新输入临时渠道。</p>}
       {!data.notifierEnabled && <p role="status" className="text-sm text-amber-600">当前实例关闭了通知发送（KIRO_RS_QUOTA_ALERT_NOTIFIER=false）。</p>}
-      {data.refreshIntervalSecs === 0 && <p role="status" className="text-sm text-amber-600">后台余额刷新已关闭，自动告警不会执行。请调整 balanceRefreshIntervalSecs 后重启。</p>}
+      {data.refreshIntervalSecs === 0 && <p role="status" className="text-sm text-amber-600">后台余额刷新已关闭，额度告警暂停，模型告警不受影响。</p>}
 
       <SettingGroup title="飞书自定义机器人" description="Webhook 和可选签名密钥均为只写字段，接口不返回明文。">
         <div className="space-y-3 py-3">
@@ -112,7 +113,7 @@ export function QuotaAlertsSection() {
               <Button type="button" size="sm" variant="outline" disabled={disabled || !data.signingSecretConfigured}
                 onClick={() => void saveChannel('secret')}>清除签名密钥</Button>
               <Button type="button" size="sm" variant="outline"
-                disabled={disabled || !data.webhookConfigured || settings.account.enabled || settings.pool.enabled}
+                disabled={disabled || !data.webhookConfigured || anyAlertEnabled}
                 onClick={() => void saveChannel('webhook')}>清除 Webhook</Button>
               <Button type="button" size="sm" variant="outline"
                 disabled={disabled || test.isPending || data.sending || !data.webhookConfigured || !data.notifierEnabled}
@@ -120,6 +121,13 @@ export function QuotaAlertsSection() {
             </div>
           </form>
         </div>
+      </SettingGroup>
+
+      <SettingGroup title="模型告警" description="单个账号成功获取的非空列表中没有 Claude 时通知一次，恢复后再次缺失才重发。卡片始终显示已确认的缺失状态。">
+        <SettingSwitch label="无 Claude 模型时通知飞书群"
+          checked={settings.noClaudeEnabled ?? false} disabled={disabled || (!settings.noClaudeEnabled && !data.webhookConfigured)}
+          pending={saver.isSaving('noClaudeEnabled')} saved={saver.isSaved('noClaudeEnabled')}
+          onChange={(noClaudeEnabled) => saver.save('noClaudeEnabled', { ...settings, noClaudeEnabled })} />
       </SettingGroup>
 
       {(['account', 'pool'] as const).map((mode) => (

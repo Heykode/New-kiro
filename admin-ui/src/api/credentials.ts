@@ -286,6 +286,8 @@ export interface BatchImportSummary {
 
 export interface BatchImportCredentialsRequest {
   credentials: AddCredentialRequest[]
+  /** 未指定代理时由服务端从可分配的代理中随机选择。 */
+  assignPoolProxy?: boolean
   /** 并发度，缺省 8，服务端 clamp 到 [1, 16] */
   concurrency?: number
   /** 是否验活。true（缺省）：add 后取余额校验 + 失败回滚；false：仅 add 落库（直接导入） */

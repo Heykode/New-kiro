@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { AccountGroupField } from '@/components/account-group-field'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useCredentials } from '@/hooks/use-credentials'
-import { batchImportCredentials, getProxyPool, type BatchImportItemEvent } from '@/api/credentials'
+import { batchImportCredentials, type BatchImportItemEvent } from '@/api/credentials'
 import { previewImport, type ImportFormat, type PreviewRow } from '@/lib/import-preview'
 
 export interface BatchImportDialogProps {
@@ -54,7 +54,6 @@ function ImportForm({ onOpenChange, privacyMode, trigger, initialFormat = 'auto'
   const abort = useRef<AbortController | null>(null)
   const { data: existing, isError } = useCredentials()
   const client = useQueryClient()
-  const { data: pool } = useQuery({ queryKey: ['proxy-pool'], queryFn: getProxyPool })
   const preview = phase === 'preview'
   const running = phase === 'running'
   const hasInput = !!(input.trim() || files.length)
@@ -88,12 +87,10 @@ function ImportForm({ onOpenChange, privacyMode, trigger, initialFormat = 'auto'
   }, [rows])
   const start = async (check: boolean) => {
     if (!preview || abort.current || !stats.ready || preparing) return
-    const proxies = pool?.proxies.filter(p => p.enabled) ?? []
     const selected = rows.flatMap((row, index) => row.request ? [{ index, request: row.request }] : [])
     const credentials = selected.map(({ request: r }) => ({
       ...r, groups: groups.length ? groups : r.groups, sourceChannel: source.trim() || r.sourceChannel,
       metadata: r.metadata && tags.trim() ? { ...r.metadata, tags: tags.trim() } : r.metadata,
-      proxyUrl: r.proxyUrl ?? proxies[Math.floor(Math.random() * proxies.length)]?.url,
     }))
     const controller = new AbortController()
     abort.current = controller
@@ -107,7 +104,7 @@ function ImportForm({ onOpenChange, privacyMode, trigger, initialFormat = 'auto'
     let timer: ReturnType<typeof setTimeout> | undefined
     const publish = () => { setCounts({ ...totals }); timer = undefined }
     try {
-      await batchImportCredentials({ credentials, verify: check, concurrency: Number(concurrency) }, e => {
+      await batchImportCredentials({ credentials, assignPoolProxy: true, verify: check, concurrency: Number(concurrency) }, e => {
         results.current.set(selected[e.index].index, e)
         totals.received++
         if (e.status === 'failed') {

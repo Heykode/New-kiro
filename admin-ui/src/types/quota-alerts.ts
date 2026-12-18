@@ -6,6 +6,7 @@ export interface QuotaAlertMode {
 export interface QuotaAlertSettings {
   account: QuotaAlertMode
   pool: QuotaAlertMode
+  noClaudeEnabled: boolean
   poolCooldownSecs: number
   maxDataAgeSecs: number
 }

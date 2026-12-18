@@ -31,6 +31,7 @@ use serde_json::json;
 
 #[path = "chat_stream_gateway_tests.rs"]
 mod chat_stream_tests;
+mod cache_tests;
 mod search_tests;
 mod choice_tests;
 mod signature_tests;
@@ -58,6 +59,8 @@ enum Mode {
     Normal(Duration),
     Interrupted,
     Overloaded,
+    HttpFailure(u16, &'static str),
+    RestrictedModel { with_category: bool },
     Large,
     Truncated,
     InvalidFrame,
@@ -106,6 +109,9 @@ enum Mode {
     /// 只有正文、没有 metadataEvent.tokenUsage：线上 Kiro 对 claude-opus/sonnet-5.5 的实际形态
     /// （traces.db 里 usage_source 全是 none），缓存用量只能来自本地 CacheMeter。
     NoProviderUsage,
+    /// 双账号、无上游用量。指定第几次 HTTP 请求返回 429（0 表示一直成功）。
+    CacheAccounts(usize),
+    CacheFallback,
 }
 
 struct Fixture {
@@ -115,6 +121,7 @@ struct Fixture {
     close_headers: Arc<AtomicUsize>,
     /// 上游收到的 Kiro 请求体（JSON）。
     bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+    received_accounts: Arc<Mutex<Vec<u64>>>,
     release_tool_arguments: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -494,9 +501,9 @@ impl KiroEndpoint for LocalEndpoint {
     fn decorate_api(
         &self,
         req: reqwest::RequestBuilder,
-        _: &RequestContext<'_>,
+        ctx: &RequestContext<'_>,
     ) -> reqwest::RequestBuilder {
-        req
+        req.header("x-fixture-account", ctx.credentials.id.unwrap_or_default())
     }
     fn decorate_mcp(
         &self,
@@ -559,6 +566,8 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
     let close_headers = Arc::new(AtomicUsize::new(0));
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let seen_bodies = bodies.clone();
+    let received_accounts = Arc::new(Mutex::new(Vec::new()));
+    let seen_accounts = received_accounts.clone();
     let release_tool_arguments = Arc::new(tokio::sync::Notify::new());
     let release_arguments = release_tool_arguments.clone();
     let (seen_calls, seen_connections, seen_close) =
@@ -566,9 +575,10 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
     let app = Router::new().route("/", post(move |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes| {
         let (calls, connections, close) = (seen_calls.clone(), seen_connections.clone(), seen_close.clone());
         let seen_bodies = seen_bodies.clone();
+        let accounts = seen_accounts.clone();
         let release_arguments = release_arguments.clone();
         async move {
-            calls.fetch_add(1, Ordering::Relaxed);
+            let call_index = calls.fetch_add(1, Ordering::Relaxed) + 1;
             let parsed_body: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
             if let Some(value) = parsed_body.clone() { seen_bodies.lock().push(value); }
             connections.lock().insert(peer);
@@ -643,7 +653,7 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                 })));
                 return Response::new(Body::from(bytes));
             }
-            if matches!(mode, Mode::RefusalFallbackCyber | Mode::RefusalFallbackBio | Mode::RefusalFallbackAfterText) {
+            if matches!(mode, Mode::RefusalFallbackCyber | Mode::RefusalFallbackBio | Mode::RefusalFallbackAfterText | Mode::CacheFallback) {
                 let model_id = parsed_body
                     .as_ref()
                     .and_then(|v| v.pointer("/conversationState/currentMessage/userInputMessage/modelId"))
@@ -651,6 +661,9 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                     .unwrap_or("");
                 let mut bytes = Vec::new();
                 if model_id == "claude-opus-4.8" {
+                    if matches!(mode, Mode::CacheFallback) {
+                        return Response::new(Body::from(frame("assistantResponseEvent", json!({"content":"Fallback answer from 4.8"}))));
+                    }
                     for part in [
                         frame("reasoningContentEvent", json!({"text":"Thinking on 4.8..."})),
                         frame("assistantResponseEvent", json!({"content":"Fallback answer from 4.8"})),
@@ -686,6 +699,21 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                         frame("contextUsageEvent", json!({"contextUsagePercentage":100.0})),
                     ] { bytes.extend_from_slice(&part); }
                 }
+                return Response::new(Body::from(bytes));
+            }
+            if let Mode::HttpFailure(status, body) = mode {
+                return Response::builder().status(status).header("retry-after", "12")
+                    .body(Body::from(body)).unwrap();
+            }
+            if let Mode::RestrictedModel { with_category } = mode {
+                let mut refusal = json!({"explanation":"Your access to this model is restricted. private-detail"});
+                if with_category {
+                    refusal["category"] = json!("CYBER");
+                }
+                let mut bytes = frame("contextUsageEvent", json!({"contextUsagePercentage":1.0})).to_vec();
+                bytes.extend_from_slice(&frame("metadataEvent", json!({
+                    "stopReason":"CONTENT_FILTERED","stopDetails":{"refusal":refusal}
+                })));
                 return Response::new(Body::from(bytes));
             }
             if matches!(mode, Mode::Overloaded) {
@@ -854,7 +882,14 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                 ] { bytes.extend_from_slice(&part); }
                 return Response::new(Body::from(bytes));
             }
-            if matches!(mode, Mode::NoProviderUsage) {
+            if let Mode::CacheAccounts(fail_at) = mode {
+                accounts.lock().push(headers["x-fixture-account"].to_str().unwrap().parse().unwrap());
+                if call_index == fail_at {
+                    return Response::builder().status(429)
+                        .body(Body::from(r#"{"reason":"USER_REQUEST_RATE_EXCEEDED"}"#)).unwrap();
+                }
+            }
+            if matches!(mode, Mode::NoProviderUsage | Mode::CacheAccounts(_)) {
                 return Response::new(Body::from(frame("assistantResponseEvent", json!({"content": "ok"}))));
             }
             if matches!(mode, Mode::Refused | Mode::RefusedWithSearch | Mode::RefusedWithPartialTool | Mode::RefusedWithInvalidTool | Mode::RefusedWithEmptyTool | Mode::RefusedBare) {
@@ -914,7 +949,7 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
     });
     let creds: KiroCredentials = serde_json::from_value(json!({"id": 1, "kiroApiKey": "fixture-only", "machineId": "0000000000000000000000000000000000000000000000000000000000000000"})).unwrap();
     let mut credentials = vec![creds];
-    if matches!(mode, Mode::AccountLimit(_, true)) {
+    if matches!(mode, Mode::AccountLimit(_, true) | Mode::CacheAccounts(_)) {
         let mut second = credentials[0].clone();
         second.id = Some(2);
         second.kiro_api_key = Some("fixture-second".into());
@@ -936,6 +971,7 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
         connections,
         close_headers,
         bodies,
+        received_accounts,
         release_tool_arguments,
         task,
     }
@@ -1255,6 +1291,54 @@ async fn gateway_reuses_upstream_connection() {
 }
 
 #[tokio::test]
+async fn gateway_image_count_is_not_a_rate_limit_and_overload_keeps_retry_after() {
+    for (status, body, expected) in [
+        (429, r#"{"reason":"IMAGE_COUNT_EXCEEDED","message":"private-detail"}"#, StatusCode::BAD_REQUEST),
+        (429, r#"{"error":{"reason":"IMAGE_COUNT_EXCEEDED"}}"#, StatusCode::BAD_REQUEST),
+        (503, r#"{"error":{"reason":"MODEL_TEMPORARILY_UNAVAILABLE"}}"#, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        for (endpoint, streaming, retry) in [
+            ("messages", false, true), ("cc", true, true), ("chat", true, false), ("responses", false, false)
+        ] {
+            let mut config = Config::default();
+            config.model_api_429_retry_enabled = retry;
+            let f = fixture_with_config(Mode::HttpFailure(status, body), config).await;
+            let response = request(f.state.clone(), endpoint, streaming).await;
+            assert_eq!(response.status(), expected, "{endpoint}: {body}");
+            assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+            let retry_after = response.headers().get("retry-after").cloned();
+            let text = body_string(response).await;
+            assert!(!text.contains("private-detail"));
+            if expected == StatusCode::BAD_REQUEST {
+                assert!(text.contains("invalid_request_error") && text.contains("Reduce the number of images"), "{text}");
+                assert!(retry_after.is_none());
+            } else {
+                assert!(text.contains("overloaded_error"), "{text}");
+                assert_eq!(retry_after.unwrap(), "12");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn gateway_image_keyword_outside_reason_preserves_real_429() {
+    for body in [
+        r#"{"message":"IMAGE_COUNT_EXCEEDED","reason":"INSUFFICIENT_MODEL_CAPACITY"}"#,
+        r#"{"reason":"OTHER","error":{"reason":"IMAGE_COUNT_EXCEEDED"}}"#,
+        r#"{"reason":"MODEL_TEMPORARILY_UNAVAILABLE"}"#,
+    ] {
+        let mut config = Config::default();
+        config.model_api_429_retry_enabled = false;
+        let f = fixture_with_config(Mode::HttpFailure(429, body), config).await;
+        let response = request(f.state.clone(), "messages", false).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "12");
+        assert!(body_string(response).await.contains("rate_limit_error"));
+        assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
 async fn gateway_model_overload_does_not_retry_three_times() {
     let f = fixture(Mode::Overloaded).await;
     let response = request(f.state.clone(), "cc", true).await;
@@ -1442,6 +1526,71 @@ async fn gateway_refusal_nonstream_compatibility_and_bare_metadata() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn gateway_model_restriction_is_not_refusal_success_or_interruption() {
+    for endpoint in ["messages", "cc", "chat", "responses", "search"] {
+        for streaming in [false, true] {
+            let f = fixture(Mode::RestrictedModel { with_category: false }).await;
+            let store = Arc::new(TraceStore::open_in_memory().unwrap());
+            let state = f.state.clone().with_trace_store(Some(store.clone()));
+            let response = if endpoint == "search" {
+                let payload = json!({
+                    "model":"gpt-5.6-sol","max_tokens":64,"stream":streaming,
+                    "messages":[{"role":"user","content":"hello"}],
+                    "tools":[{"type":"web_search_20250305","name":"web_search"},
+                             {"name":"run","input_schema":{"type":"object","properties":{}}}]
+                });
+                post_messages(axum::extract::State(state), Extension(key()),
+                    Json(serde_json::from_value(payload).unwrap())).await
+            } else {
+                request(state, endpoint, streaming).await
+            };
+            let status = response.status();
+            let text = body_string(response).await;
+            if !streaming {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{endpoint}: {text}");
+            }
+            assert!(text.contains("permission_error"), "{endpoint}: {text}");
+            for unexpected in ["private-detail", "refusal", "content_filter", "message_stop", "response.completed", "[DONE]"] {
+                assert!(!text.contains(unexpected), "{endpoint}: {text}");
+            }
+            assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+            let snapshot = f.state.kiro_provider.as_ref().unwrap().token_manager().snapshot();
+            assert_eq!(snapshot.entries[0].success_count, 0);
+            assert!(!snapshot.entries[0].disabled);
+            let (records, count) = store.query_paged(&TraceQuery { limit: 1, ..Default::default() });
+            assert_eq!(count, 1, "{endpoint}");
+            let trace = &records[0];
+            assert_eq!(trace.error_type.as_deref(), Some("model_restricted"));
+            assert_eq!(trace.final_status, "error");
+            assert_eq!(trace.attempts[0].outcome, "model_restricted");
+        }
+    }
+}
+
+#[tokio::test]
+async fn gateway_model_restriction_admin_and_content_category_control() {
+    let f = fixture(Mode::RestrictedModel { with_category: false }).await;
+    let provider = f.state.kiro_provider.as_ref().unwrap().clone();
+    let service = crate::admin::AdminService::new(provider.token_manager().clone(), vec![])
+        .with_kiro_provider(provider);
+    for target in [Some(1), None] {
+        let request = serde_json::from_value(json!({"modelId":"claude-opus-5.5"})).unwrap();
+        let error = service.test_model(request, target).await.err().unwrap();
+        assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+        let message = body_string(error.into_http_response()).await;
+        assert!(message.contains("当前账号无权使用该模型") && !message.contains("private-detail"));
+    }
+    let control = fixture(Mode::RestrictedModel { with_category: true }).await;
+    for streaming in [false, true] {
+        let response = request(control.state.clone(), "messages", streaming).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_string(response).await;
+        assert!(text.contains("refusal") && !text.contains("permission_error"), "{text}");
+    }
+    assert_eq!(control.state.kiro_provider.as_ref().unwrap().token_manager().snapshot().entries[0].success_count, 2);
 }
 
 #[tokio::test]

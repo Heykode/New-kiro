@@ -373,13 +373,16 @@ pub async fn add_credential(
 /// （已在处理中的至多 concurrency 条会自然结束），从而支持"停止导入"。
 pub async fn batch_import_credentials(
     State(state): State<AdminState>,
-    Json(req): Json<BatchImportRequest>,
+    Json(mut req): Json<BatchImportRequest>,
 ) -> Response {
     let concurrency = req.concurrency.unwrap_or(8).clamp(1, 16) as usize;
     let verify = req.verify;
 
     let (tx, rx) = futures::channel::mpsc::unbounded::<BatchImportEvent>();
     let service = state.service.clone();
+    if req.assign_pool_proxy {
+        service.assign_import_proxies(&mut req.credentials);
+    }
 
     tokio::spawn(run_batch(req.credentials, concurrency, tx, move |request| {
         let service = Arc::clone(&service);

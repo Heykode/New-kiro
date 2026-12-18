@@ -312,6 +312,7 @@ fn import_error_category(error: &AdminServiceError) -> &'static str {
     match error {
         AdminServiceError::InvalidCredential(_) => "凭据或配置无效",
         AdminServiceError::UpstreamError(_) => "上游请求失败",
+        AdminServiceError::ModelAccessRestricted => "模型权限不足",
         AdminServiceError::InvalidBalance { .. } => "余额数据无效",
         AdminServiceError::BalanceInvalidated => "账号状态已变更",
         AdminServiceError::BuilderBalanceProfileRejected => "余额查询参数被拒绝",
@@ -1093,6 +1094,7 @@ impl AdminService {
 
         // 一次性快照余额缓存，避免 N 次加锁
         let balance_snapshot = self.balance_cache.lock().entries.clone();
+        let claude_statuses = self.token_manager.claude_model_statuses();
         let now_ts = balance_timestamp();
 
         let total = snapshot.total;
@@ -1118,6 +1120,7 @@ impl AdminService {
                     max_concurrency: entry.max_concurrency,
                     effective_max_concurrency: entry.effective_max_concurrency,
                     in_flight: entry.in_flight,
+                    has_claude_models: claude_statuses.get(&entry.id).map(|&(present, _)| present),
                     disabled: entry.disabled,
                     failure_count: entry.failure_count,
                     total_failure_count: entry.total_failure_count,
@@ -1609,9 +1612,12 @@ impl AdminService {
         let snapshot = self.token_manager.snapshot();
         let current_id = snapshot.current_id;
 
-        self.token_manager
+        let reenabled = self.token_manager
             .set_disabled(id, disabled)
             .map_err(|e| self.classify_error(e, id))?;
+        if reenabled {
+            self.token_manager.warm_model_cache_for(id);
+        }
 
         // 只有禁用的是当前凭据时才尝试切换到下一个
         if disabled && id == current_id {
@@ -1662,9 +1668,13 @@ impl AdminService {
 
     /// 重置失败计数并重新启用
     pub fn reset_and_enable(&self, id: u64) -> Result<(), AdminServiceError> {
-        self.token_manager
+        let reenabled = self.token_manager
             .reset_and_enable(id)
-            .map_err(|e| self.classify_error(e, id))
+            .map_err(|e| self.classify_error(e, id))?;
+        if reenabled {
+            self.token_manager.warm_model_cache_for(id);
+        }
+        Ok(())
     }
 
     pub fn clear_throttle(&self, id: u64) -> Result<(), AdminServiceError> {
@@ -1923,7 +1933,10 @@ impl AdminService {
                             format!("模型响应解析失败: {error}")))?;
                         let event = Event::from_frame(frame).map_err(|error| AdminServiceError::UpstreamError(
                             format!("模型事件解析失败: {error}")))?;
+                        crate::kiro::provider::ModelAcceptance::observe(&mut call.acceptance, &event);
                         match event {
+                            Event::Metadata(meta) if meta.is_model_access_restricted() =>
+                                return Err(AdminServiceError::ModelAccessRestricted),
                             Event::AssistantResponse(response) => text.push_str(&response.content),
                             Event::Metering(metering) => {
                                 credits += metering.usage;
@@ -2079,6 +2092,7 @@ impl AdminService {
                             let recovered = match self.token_manager.recover_quota_exceeded(entry.id)
                             {
                                 Ok(true) => {
+                                    self.token_manager.warm_model_cache_for(entry.id);
                                     tracing::info!(
                                         credential_id = entry.id,
                                         remaining,
@@ -4123,6 +4137,19 @@ impl AdminService {
 
     // ============ 代理池管理 ============
 
+    /// 在服务端按池的分配规则筛选，不能从界面上脱敏后的地址推断代理能否共享。
+    pub(super) fn assign_import_proxies(&self, credentials: &mut [AddCredentialRequest]) {
+        let urls = self.proxy_pool.assignable_urls();
+        if urls.is_empty() {
+            return;
+        }
+        for item in credentials {
+            if item.proxy_url.is_none() && item.proxy_username.is_none() && item.proxy_password.is_none() {
+                item.proxy_url = Some(urls[fastrand::usize(..urls.len())].clone());
+            }
+        }
+    }
+
     /// 获取代理池列表（含凭据引用计数）
     pub fn get_proxy_pool(&self) -> ProxyPoolResponse {
         let proxies = self.proxy_pool.list();
@@ -4333,6 +4360,9 @@ impl AdminService {
             in_use.push(proxy);
         }
         for cred in self.token_manager.credential_proxy_snapshot() {
+            if cred.disabled {
+                continue;
+            }
             for proxy in [cred.in_use_proxy, cred.recovery_proxy].into_iter().flatten() {
                 if !in_use.contains(&proxy) {
                     in_use.push(proxy);
@@ -5792,6 +5822,39 @@ mod tests {
             .find(|c| c.id == id)
             .expect("凭据应存在")
             .in_use_proxy_url
+    }
+
+    #[tokio::test]
+    async fn import_uses_only_assignable_proxies_and_respects_explicit_routes() {
+        let detected = "http://127.0.0.1:45672";
+        let manual = "http://127.0.0.1:45673";
+        let service = proxy_rotation_service(vec![KiroCredentials {
+            id: Some(1),
+            proxy_url: Some(detected.into()),
+            proxy_username: Some("fixture".into()),
+            proxy_password: Some("fixture".into()),
+            ..Default::default()
+        }], None, false, false);
+        assert_eq!(service.detect_credential_proxies(), 1);
+        let detected_id = service.get_proxy_pool().proxies[0].id;
+        let mut batch: super::super::types::BatchImportRequest = serde_json::from_value(
+            serde_json::json!({"assignPoolProxy":true,"credentials":[
+                {}, {"proxyUrl":"direct"}, {"proxyUrl":"http://127.0.0.1:45674"}
+            ]})
+        ).unwrap();
+        assert!(batch.assign_pool_proxy);
+        service.assign_import_proxies(&mut batch.credentials);
+        assert!(batch.credentials[0].proxy_url.is_none());
+        service.add_proxy(manual.into(), None).unwrap();
+        service.assign_import_proxies(&mut batch.credentials);
+        assert_eq!(batch.credentials[0].proxy_url.as_deref(), Some(manual));
+        assert_eq!(batch.credentials[1].proxy_url.as_deref(), Some("direct"));
+        assert_eq!(batch.credentials[2].proxy_url.as_deref(), Some("http://127.0.0.1:45674"));
+
+        service.set_disabled(1, true).unwrap();
+        service.proxy_pool.delete(detected_id).unwrap();
+        assert_eq!(service.detect_credential_proxies(), 0);
+        assert_eq!(service.get_proxy_pool().total, 1);
     }
 
     #[tokio::test]

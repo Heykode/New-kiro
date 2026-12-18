@@ -48,6 +48,7 @@ use super::types::{
     OutputConfig, Thinking,
 };
 use super::websearch;
+use super::cache_metering::CachePlan;
 
 /// 请求结束时记录用量的钩子
 ///
@@ -374,6 +375,10 @@ impl RequestTracer {
         }
     }
 
+    pub(super) fn last_credential_id(&self) -> Option<u64> {
+        self.attempts.lock().last().map(|attempt| attempt.credential_id)
+    }
+
     pub(crate) fn discard(&self) {
         self.finalized.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -395,7 +400,14 @@ impl RequestTracer {
             return;
         }
         let Some(store) = &self.store else { return };
-        let attempts = std::mem::take(&mut *self.attempts.lock());
+        let mut attempts = std::mem::take(&mut *self.attempts.lock());
+        // HTTP 成功后才从 metadata 得知权限受限，最后一跳也要纠正，保留真实 HTTP 状态。
+        if error_type == Some(outcome::MODEL_RESTRICTED)
+            && let Some(attempt) = attempts.last_mut()
+        {
+            attempt.outcome = outcome::MODEL_RESTRICTED.into();
+            attempt.error_snippet = error_message.map(str::to_owned);
+        }
         // 最终凭据：最后一跳的命中凭据（成功跳即命中凭据，失败跳即最后尝试的凭据）
         let final_credential_id = attempts.last().map(|a| a.credential_id).unwrap_or(0);
         let first_token_ms = self
@@ -627,7 +639,7 @@ fn request_has_no_credentials(
     })
 }
 
-/// 构造没有 `RequestTracer` 时的插值上下文（早退错误、WebSearch 等路径）。
+/// 构造没有 `RequestTracer` 时的插值上下文（早退错误等路径）。
 ///
 /// 这些路径不会落 trace，`trace_id` 仅作为本次响应的请求 ID 下发。
 pub(crate) fn early_header_context<'a>(
@@ -725,6 +737,14 @@ pub(super) fn map_provider_error(err: Error) -> Response {
                 "invalid_request_error",
                 "Context window is full. Reduce conversation history, system prompt, or tools.",
             )),
+        )
+            .into_response();
+    }
+
+    if let Some(limit) = err.downcast_ref::<crate::kiro::error::ImageCountExceeded>() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::new("invalid_request_error", limit.to_string())),
         )
             .into_response();
     }
@@ -1329,51 +1349,9 @@ pub(super) async fn post_messages_with_native_reasoning(
             Json(ErrorResponse::new("invalid_request_error", message))).into_response(),
     };
 
-    // 检查是否为 WebSearch 请求
-    if direct_search {
-        tracing::info!("检测到 WebSearch 工具，路由到 WebSearch 处理");
-
-        // 估算输入 tokens
-        let input_tokens = token::count_all_tokens_ref(
-            &payload.model,
-            payload.system.as_deref(),
-            &payload.messages,
-            payload.tools.as_deref(),
-        ) as i32;
-
-        let mut resp = websearch::handle_websearch_request(
-            provider,
-            &payload,
-            input_tokens,
-            &policy,
-            key_ctx.group.as_deref(),
-            choice.stops.clone(),
-        )
-        .await;
-        // WebSearch 路径走 MCP 端点，没有 credential_id 上下文，统一记 0
-        let status = if resp.status().is_success() {
-            "success"
-        } else {
-            "error"
-        };
-        if resp.status() != StatusCode::UNAUTHORIZED {
-            hook.record(0, input_tokens, 0, 0, 0, 0.0, status);
-        }
-        let trace_id = Uuid::new_v4().to_string();
-        attach_custom_headers(
-            &mut resp,
-            state.custom_headers.as_ref(),
-            &early_header_context(&trace_id, &original_model, &key_ctx, None),
-        );
-        return resp;
-    }
-
     let payload_stream = payload.stream;
     let extract_thinking = thinking_output(&payload, state.extract_thinking, source);
     if pure_search || websearch::has_web_search_among_tools(&payload) {
-        tracing::info!(
-            "entering the web_search agentic loop"
-        );
         let tracer = std::sync::Arc::new(RequestTracer::new(
             &state,
             RequestTraceOptions {
@@ -1383,6 +1361,12 @@ pub(super) async fn post_messages_with_native_reasoning(
                 started_at: request_started,
             },
         ));
+        if direct_search {
+            return super::websearch_loop::run_direct_web_search(
+                &provider, &payload, hook, tracer, &policy, choice.stops, state.custom_headers.as_ref(),
+            ).await;
+        }
+        tracing::info!("entering the web_search agentic loop");
         tracer.set_client_effort(client_effort);
         let ws_fallback = match fallback_resolution {
             RefusalFallbackResolution::Sticky { target_model } => {
@@ -1516,15 +1500,10 @@ pub(super) async fn post_messages_with_native_reasoning(
     let tool_name_map = conversion_result.tool_name_map;
     let known_tool_names = conversion_result.known_tool_names;
 
-    // CacheMeter：根据 cache_control 断点查 / 写中转层提示词缓存。
+    // 仅准备前缀；每次实际选号后再探测，成功结算后提交。
     // 返回 estimate 口径的覆盖量；真实 input/cache 互斥分摊在拿到 total 真值时进行。
     let meter_start = Instant::now();
-    let cache_usage = match state.cache_meter.as_ref() {
-        Some(cache) => {
-            super::cache_metering::compute_cache_usage(cache, &payload, key_ctx.key_id).await
-        }
-        None => super::cache_metering::CacheUsage::default(),
-    };
+    let cache_plan = CachePlan::new(state.cache_meter.clone(), key_ctx.key_id, &payload);
 
     let tracer = std::sync::Arc::new(RequestTracer::new(
         &state,
@@ -1580,7 +1559,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             known_tool_names,
             invoke_tool_schemas,
             hook,
-            cache_usage,
+            cache_plan,
             tracer,
             key_ctx.group.clone(),
             choice,
@@ -1600,7 +1579,7 @@ pub(super) async fn post_messages_with_native_reasoning(
             known_tool_names,
             invoke_tool_schemas,
             hook,
-            cache_usage,
+            cache_plan,
             tracer,
             key_ctx.group.clone(),
             choice,
@@ -1626,7 +1605,7 @@ async fn handle_stream_request(
     known_tool_names: std::collections::HashSet<String>,
     invoke_tool_schemas: super::stream::InvokeToolSchemas,
     hook: UsageRecordHook,
-    cache_usage: super::cache_metering::CacheUsage,
+    mut cache_plan: CachePlan,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
     choice: ToolChoice,
@@ -1636,7 +1615,7 @@ async fn handle_stream_request(
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let call_result = match provider
-        .call_api_stream(request_body, Some(tracer.as_ref()), group.as_deref())
+        .call_api_metered(request_body, true, tracer.as_ref(), group.as_deref(), &mut cache_plan)
         .await
     {
         Ok(resp) => resp,
@@ -1679,7 +1658,7 @@ async fn handle_stream_request(
     ctx.omit_thinking_text = thinking_enabled == ThinkingOutput::Omitted;
     ctx.set_stream_native_reasoning(stream_native_reasoning);
     ctx.set_invoke_tool_schemas(invoke_tool_schemas);
-    ctx.cache_usage = cache_usage;
+    ctx.cache_usage = cache_plan.usage();
 
     // 生成初始事件
     let initial_events = ctx.generate_initial_events();
@@ -1690,6 +1669,7 @@ async fn handle_stream_request(
         ctx,
         initial_events,
         hook,
+        cache_plan,
         tracer.clone(),
         structured_schema.map(|schema| StructuredCollector::new(schema, model)),
         provider,
@@ -1732,6 +1712,7 @@ fn create_sse_stream(
     ctx: StreamContext,
     initial_events: Vec<SseEvent>,
     hook: UsageRecordHook,
+    cache_plan: CachePlan,
     tracer: std::sync::Arc<RequestTracer>,
     mut structured: Option<StructuredCollector>,
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
@@ -1758,6 +1739,8 @@ fn create_sse_stream(
     let body_stream = call.response.bytes_stream();
     let decoder = EventStreamDecoder::new().with_cost_meter(call.cost_meter);
     let mut settlement = StreamSettlement::new(hook, call.credential_id, tracer, &ctx, call._in_flight);
+    settlement.acceptance = call.acceptance;
+    settlement.cache_plan = cache_plan;
     settlement.structured = structured;
 
     let processing_stream = stream::unfold(
@@ -1816,6 +1799,7 @@ fn create_sse_stream(
                                                     let bytes = settlement.interrupt(&mut ctx, events, &failure, &error, sent_bytes);
                                                     return Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, settlement, sent_bytes, attempt_bytes, provider, group, refusal_fallback)));
                                                 }
+                                                crate::kiro::provider::ModelAcceptance::observe(&mut settlement.acceptance, &event);
                                                 let generated = ctx.process_kiro_event(&event);
                                                 events.extend(generated);
                                             }
@@ -1871,11 +1855,14 @@ fn create_sse_stream(
                                                 refusal = %refusal_text,
                                                 "流式请求命中内容过滤拒答（未输出可见正文），自动回退至目标模型"
                                             );
+                                            settlement.cache_plan.prepare(&plan.payload);
                                             match provider
-                                                .call_api_stream(
+                                                .call_api_metered(
                                                     &prepared.request_body,
-                                                    Some(settlement.tracer.as_ref()),
+                                                    true,
+                                                    settlement.tracer.as_ref(),
                                                     group.as_deref(),
+                                                    &mut settlement.cache_plan,
                                                 )
                                                 .await
                                             {
@@ -1887,6 +1874,7 @@ fn create_sse_stream(
                                                         &plan.target_model,
                                                     );
                                                     settlement.credential_id = fb_call.credential_id;
+                                                    settlement.acceptance = fb_call.acceptance;
                                                     settlement._in_flight = fb_call._in_flight;
                                                     settlement.tracer.record_refusal_fallback(
                                                         &plan.target_model,
@@ -1902,6 +1890,7 @@ fn create_sse_stream(
                                                         prepared.invoke_tool_schemas,
                                                         prepared.gateway_scope,
                                                     );
+                                                    ctx.cache_usage = settlement.cache_plan.usage();
                                                     let close_events = settlement.hold_if_structured(close_events);
                                                     let bytes: Vec<Result<Bytes, Infallible>> = close_events
                                                         .into_iter()
@@ -1987,6 +1976,12 @@ fn create_sse_stream(
                                 );
                             } else {
                                 settlement.finish("success", "success", None, None, None);
+                                if ctx.provider_token_usage.is_none()
+                                    && !ctx.is_refused()
+                                    && !final_events.iter().any(|e| e.event == "error")
+                                {
+                                    settlement.cache_plan.commit().await;
+                                }
                             }
                             let bytes: Vec<Result<Bytes, Infallible>> = final_events
                                 .into_iter()
@@ -2017,6 +2012,8 @@ fn create_sse_stream(
 /// records the latest usage snapshot and closes the trace instead of losing
 /// already incurred provider usage.
 struct StreamSettlement {
+    cache_plan: CachePlan,
+    acceptance: Option<crate::kiro::provider::ModelAcceptance>,
     hook: UsageRecordHook,
     credential_id: u64,
     tracer: std::sync::Arc<RequestTracer>,
@@ -2070,13 +2067,12 @@ impl StreamSettlement {
         events.extend(ctx.generate_error_events(failure.error_type, &failure.message));
         let events = self.stops.apply(events);
         self.update(ctx, bytes);
-        self.finish(
-            "error",
-            "interrupted",
-            Some(outcome::STREAM_INTERRUPTED),
-            Some(error),
-            Some(bytes),
-        );
+        if failure.is_model_restricted() {
+            self.tracer.set_stop_reason("error");
+            self.finish("error", "error", Some(outcome::MODEL_RESTRICTED), Some(error), None);
+        } else {
+            self.finish("error", "interrupted", Some(outcome::STREAM_INTERRUPTED), Some(error), Some(bytes));
+        }
         events
             .into_iter()
             .map(|event| Ok(Bytes::from(event.to_sse_string())))
@@ -2091,6 +2087,8 @@ impl StreamSettlement {
         in_flight: Option<std::sync::Arc<crate::kiro::token_manager::InFlightGuard>>,
     ) -> Self {
         Self {
+            acceptance: None,
+            cache_plan: CachePlan::default(),
             hook,
             credential_id,
             tracer,
@@ -2217,7 +2215,7 @@ async fn handle_non_stream_request(
     _known_tool_names: std::collections::HashSet<String>,
     invoke_tool_schemas: super::stream::InvokeToolSchemas,
     hook: UsageRecordHook,
-    cache_usage: super::cache_metering::CacheUsage,
+    mut cache_plan: CachePlan,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
     choice: ToolChoice,
@@ -2234,7 +2232,7 @@ async fn handle_non_stream_request(
         tool_name_map,
         invoke_tool_schemas,
         hook,
-        cache_usage,
+        &mut cache_plan,
         tracer.clone(),
         group.clone(),
         choice,
@@ -2244,6 +2242,7 @@ async fn handle_non_stream_request(
     .await
     {
         Ok((response_body, credential_id)) => {
+            cache_plan.commit().await;
             ((StatusCode::OK, Json(response_body)).into_response(), Some(credential_id))
         }
         Err(NonStreamExecutionError::Provider(error)) => (map_provider_error(error), None),
@@ -2298,18 +2297,26 @@ fn reclaim_trailing_invoke_text(
     response_body["stop_reason"] = json!("tool_use");
 }
 
+pub(super) const MODEL_RESTRICTED_MESSAGE: &str = "This account does not have access to the requested model.";
+
 /// 上游流中断时返回给客户端的错误（M3）：Anthropic 错误类型 + 脱敏后的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StreamFailure {
     error_type: &'static str,
+    outcome: &'static str,
     message: String,
 }
 
 impl StreamFailure {
+    fn is_model_restricted(&self) -> bool {
+        self.outcome == outcome::MODEL_RESTRICTED
+    }
+
     /// 传输或帧层面的中断：可重试。
     fn interrupted(reason: &str) -> Self {
         Self {
             error_type: "api_error",
+            outcome: outcome::STREAM_INTERRUPTED,
             message: format!("Upstream response stream was interrupted: {reason}. Retry the request."),
         }
     }
@@ -2343,7 +2350,9 @@ fn classify_upstream_failure(code: &str, message: &str) -> StreamFailure {
     let code_lower = code.to_ascii_lowercase();
     let lower = format!("{code_lower} {}", message.to_ascii_lowercase());
     let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
-    let failure = |error_type: &'static str, message: String| StreamFailure { error_type, message };
+    let failure = |error_type: &'static str, message: String| StreamFailure {
+        error_type, message, outcome: outcome::STREAM_INTERRUPTED,
+    };
     if has(&["throttl", "rate exceeded", "rate limit", "too many requests", "toomanyrequests"]) {
         return failure("rate_limit_error", format!("Upstream rate limit reached ({label}). Retry after a short wait."));
     }
@@ -2374,6 +2383,14 @@ fn body_read_failure(error: &reqwest::Error) -> StreamFailure {
 /// 上游 error / exception 帧：返回 (日志用的完整原因, 返回给客户端的分类错误)。
 fn upstream_event_error(event: &Event) -> Option<(String, StreamFailure)> {
     match event {
+        Event::Metadata(meta) if meta.is_model_access_restricted() => Some((
+            MODEL_RESTRICTED_MESSAGE.into(),
+            StreamFailure {
+                error_type: "permission_error",
+                outcome: outcome::MODEL_RESTRICTED,
+                message: MODEL_RESTRICTED_MESSAGE.into(),
+            },
+        )),
         Event::Error {
             error_code,
             error_message,
@@ -2401,13 +2418,12 @@ fn non_stream_read_failure(
     failure: StreamFailure,
 ) -> NonStreamExecutionError {
     hook.record(credential_id, input_tokens, 0, 0, 0, 0.0, "error");
-    tracer.finalize(
-        "interrupted",
-        Some(outcome::STREAM_INTERRUPTED),
-        Some(error),
-        None,
-        TraceUsage::zero(),
-    );
+    if failure.is_model_restricted() {
+        tracer.set_stop_reason("error");
+        tracer.finalize("error", Some(outcome::MODEL_RESTRICTED), Some(error), None, TraceUsage::zero());
+    } else {
+        tracer.finalize("interrupted", Some(outcome::STREAM_INTERRUPTED), Some(error), None, TraceUsage::zero());
+    }
     NonStreamExecutionError::Response(
         (
             failure.status(),
@@ -2426,7 +2442,7 @@ pub(crate) async fn execute_non_stream_request(
     thinking_enabled: bool,
     tool_name_map: std::collections::HashMap<String, String>,
     hook: UsageRecordHook,
-    cache_usage: super::cache_metering::CacheUsage,
+    cache_plan: &mut CachePlan,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
 ) -> Result<(serde_json::Value, u64), NonStreamExecutionError> {
@@ -2439,7 +2455,7 @@ pub(crate) async fn execute_non_stream_request(
         tool_name_map,
         super::stream::InvokeToolSchemas::new(),
         hook,
-        cache_usage,
+        cache_plan,
         tracer,
         group,
         ToolChoice::default(),
@@ -2459,7 +2475,7 @@ async fn execute_non_stream_request_inner(
     initial_tool_name_map: std::collections::HashMap<String, String>,
     initial_invoke_tool_schemas: super::stream::InvokeToolSchemas,
     hook: UsageRecordHook,
-    cache_usage: super::cache_metering::CacheUsage,
+    cache_plan: &mut CachePlan,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
     choice: ToolChoice,
@@ -2478,7 +2494,7 @@ async fn execute_non_stream_request_inner(
         let tool_name_map = &current_tool_name_map;
         // 调用 Kiro API（支持多凭据故障转移）
         let call_result = match provider
-            .call_api(request_body, Some(tracer.as_ref()), group.as_deref())
+            .call_api_metered(request_body, false, tracer.as_ref(), group.as_deref(), cache_plan)
             .await
         {
             Ok(resp) => resp,
@@ -2500,6 +2516,7 @@ async fn execute_non_stream_request_inner(
         };
         tracer.mark_upstream_headers_received();
         let response = call_result.response;
+        let mut acceptance = call_result.acceptance;
         let credential_id = call_result.credential_id;
 
         let mut body_stream = response.bytes_stream();
@@ -2572,6 +2589,7 @@ async fn execute_non_stream_request_inner(
                                 failure,
                             ));
                         }
+                        crate::kiro::provider::ModelAcceptance::observe(&mut acceptance, &event);
                         match event {
                             Event::AssistantResponse(resp) => output.text(&resp.content),
                             Event::ReasoningContent(reasoning) => output.reasoning(reasoning),
@@ -2716,6 +2734,7 @@ async fn execute_non_stream_request_inner(
                             tracer.record_refusal_fallback(&plan.target_model, refusal_text);
                             tracer.set_upstream_effort(prepared.upstream_thinking);
                             accumulated_credits = credits;
+                            cache_plan.prepare(&plan.payload);
                             current_body = prepared.request_body;
                             current_model = plan.target_model;
                             current_tool_name_map = prepared.tool_name_map;
@@ -2831,6 +2850,7 @@ async fn execute_non_stream_request_inner(
         if thinking_enabled == ThinkingOutput::Omitted {
             super::nonstream::omit_thinking_text(&mut content);
         }
+        let cache_usage = cache_plan.usage();
         let (final_input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens) =
             resolve_non_stream_usage(
                 input_tokens,
@@ -2929,6 +2949,10 @@ async fn execute_non_stream_request_inner(
         if let Some(message) = problem {
             return Err(NonStreamExecutionError::Response((StatusCode::BAD_GATEWAY,
                 Json(ErrorResponse::new("api_error", message))).into_response()));
+        }
+        // 由调用方在最终校验通过后提交。压缩请求还需检查是否真的拿到了摘要。
+        if refused || provider_token_usage.is_some() {
+            cache_plan.discard_attempt();
         }
         return Ok((response_body, credential_id));
     }
@@ -3169,46 +3193,9 @@ async fn post_messages_cc_inner(
             Json(ErrorResponse::new("invalid_request_error", message))).into_response(),
     };
 
-    // 检查是否为 WebSearch 请求
-    if direct_search {
-        tracing::info!("检测到 WebSearch 工具，路由到 WebSearch 处理");
-
-        // 估算输入 tokens
-        let input_tokens = token::count_all_tokens_ref(
-            &payload.model,
-            payload.system.as_deref(),
-            &payload.messages,
-            payload.tools.as_deref(),
-        ) as i32;
-
-        let mut resp = websearch::handle_websearch_request(
-            provider,
-            &payload,
-            input_tokens,
-            &policy,
-            key_ctx.group.as_deref(),
-            choice.stops.clone(),
-        )
-        .await;
-        let status = if resp.status().is_success() {
-            "success"
-        } else {
-            "error"
-        };
-        if resp.status() != StatusCode::UNAUTHORIZED {
-            hook.record(0, input_tokens, 0, 0, 0, 0.0, status);
-        }
-        let trace_id = Uuid::new_v4().to_string();
-        attach_custom_headers(&mut resp, state.custom_headers.as_ref(), &early_header_context(&trace_id, &original_model, &key_ctx, None));
-        return resp;
-    }
-
     let payload_stream = payload.stream;
     let extract_thinking = thinking_output(&payload, state.extract_thinking, MessageSource::Messages);
     if pure_search || websearch::has_web_search_among_tools(&payload) {
-        tracing::info!(
-            "entering the web_search agentic loop"
-        );
         let tracer = std::sync::Arc::new(RequestTracer::new(
             &state,
             RequestTraceOptions {
@@ -3218,6 +3205,12 @@ async fn post_messages_cc_inner(
                 started_at: request_started,
             },
         ));
+        if direct_search {
+            return super::websearch_loop::run_direct_web_search(
+                &provider, &payload, hook, tracer, &policy, choice.stops, state.custom_headers.as_ref(),
+            ).await;
+        }
+        tracing::info!("entering the web_search agentic loop");
         tracer.set_client_effort(client_effort);
         let ws_fallback = match fallback_resolution {
             RefusalFallbackResolution::Sticky { target_model } => {
@@ -3352,12 +3345,7 @@ async fn post_messages_cc_inner(
 
     // CacheMeter：根据 cache_control 断点查 / 写中转层提示词缓存（estimate 口径）。
     let meter_start = Instant::now();
-    let cache_usage = match state.cache_meter.as_ref() {
-        Some(cache) => {
-            super::cache_metering::compute_cache_usage(cache, &payload, key_ctx.key_id).await
-        }
-        None => super::cache_metering::CacheUsage::default(),
-    };
+    let cache_plan = CachePlan::new(state.cache_meter.clone(), key_ctx.key_id, &payload);
 
     let tracer = std::sync::Arc::new(RequestTracer::new(
         &state,
@@ -3412,7 +3400,7 @@ async fn post_messages_cc_inner(
             invoke_tool_schemas,
             hook,
             total_input_tokens,
-            cache_usage,
+            cache_plan,
             tracer,
             key_ctx.group.clone(),
             choice,
@@ -3433,7 +3421,7 @@ async fn post_messages_cc_inner(
             known_tool_names,
             invoke_tool_schemas,
             hook,
-            cache_usage,
+            cache_plan,
             tracer,
             key_ctx.group.clone(),
             choice,
@@ -3459,7 +3447,7 @@ async fn handle_cc_stream_request(
     invoke_tool_schemas: super::stream::InvokeToolSchemas,
     hook: UsageRecordHook,
     fallback_input_tokens: i32,
-    cache_usage: super::cache_metering::CacheUsage,
+    cache_plan: CachePlan,
     tracer: std::sync::Arc<RequestTracer>,
     group: Option<String>,
     choice: ToolChoice,
@@ -3479,7 +3467,7 @@ async fn handle_cc_stream_request(
         known_tool_names,
         invoke_tool_schemas,
         hook,
-        cache_usage,
+        cache_plan,
         tracer,
         group,
         choice,

@@ -376,10 +376,6 @@ function CredentialCardImpl({
     displayedActivity !== undefined &&
     typeof displayedActivity.rpmSuccess === "number" &&
     typeof displayedActivity.rpmErrors === "number";
-  const formatRecentCredits = (value: number) => {
-    if (!Number.isFinite(value) || value <= 0) return "0.00";
-    return value >= 100 ? value.toFixed(1) : value.toFixed(2);
-  };
   const activityStats = (
     <>
       <span
@@ -409,38 +405,8 @@ function CredentialCardImpl({
             : activityUnavailable
         }
       >
-        实时{" "}
         <span className={cn("tabular-nums text-foreground/80", activityError && "text-destructive")}>
-          {displayedActivity ? (
-            <>
-              {displayedActivity.rpm > 0 || recentCredits > 0 ? (
-                <>
-                  <span>{formatRecentCredits(recentCredits)}</span>
-                  <span className="text-muted-foreground/60"> / </span>
-                </>
-              ) : null}
-              {formatCompactNumber(displayedActivity.rpm)} RPM
-              {hasRpmSplit && displayedActivity.rpm > 0 && (
-                <span className="ml-0.5 text-[10px] text-muted-foreground">
-                  (
-                  <span className="text-emerald-600 dark:text-emerald-400">
-                    {displayedActivity.rpmSuccess}
-                  </span>
-                  /
-                  <span
-                    className={cn(
-                      (displayedActivity.rpmErrors ?? 0) > 0 && "text-destructive font-medium",
-                    )}
-                  >
-                    {displayedActivity.rpmErrors}
-                  </span>
-                  )
-                </span>
-              )}
-            </>
-          ) : (
-            "— RPM"
-          )}
+          {displayedActivity ? formatCompactNumber(displayedActivity.rpm) : "—"} RPM
         </span>
       </span>
     </>
@@ -766,6 +732,11 @@ function CredentialCardImpl({
       {!credential.disabled && isQuotaExceeded && (
         <Badge variant="warning" className="text-[11px]">已超额</Badge>
       )}
+      {credential.hasClaudeModels === false && (
+        <Badge variant="warning" className="text-[11px]" title="最近一次成功获取的可用模型列表中没有 Claude">
+          无 Claude 模型
+        </Badge>
+      )}
       {isThrottled && (
         <Badge
           variant="warning"
@@ -780,7 +751,7 @@ function CredentialCardImpl({
   );
 
   const hasStatusBadges =
-    credential.disabled || isQuotaExceeded || isThrottled;
+    credential.disabled || isQuotaExceeded || isThrottled || credential.hasClaudeModels === false;
 
   const subscriptionTitle = balance?.subscriptionTitle ?? credential.subscriptionTitle;
   const subscriptionBadge = subscriptionTitle ? (

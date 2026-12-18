@@ -83,6 +83,64 @@ fn create(path: &Path) -> Arc<QuotaAlerts> {
     .unwrap()
 }
 
+async fn observe_models(manager: &MultiTokenManager, id: u64, models: &[&str]) {
+    let models: Vec<_> = models.iter().map(|id| json!({"modelId": id})).collect();
+    manager.set_test_models_fetcher(Arc::new(move |_| {
+        let response = serde_json::from_value(json!({"models": models})).unwrap();
+        Box::pin(async move { Ok(response) })
+    }));
+    manager.get_available_models_for(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn model_badge_requires_a_confirmed_catalog_and_never_changes_groups() {
+    let manager = manager();
+    let service = crate::admin::AdminService::new(manager.clone(), Vec::new());
+    let account = || {
+        let data = serde_json::to_value(service.get_all_credentials()).unwrap();
+        data["credentials"].as_array().unwrap().iter()
+            .find(|item| item["id"] == 1).unwrap().clone()
+    };
+    let initial = account();
+    assert!(initial.get("hasClaudeModels").is_none());
+    for models in [&[][..], &["  "]] {
+        observe_models(&manager, 1, models).await;
+        assert!(account().get("hasClaudeModels").is_none());
+    }
+    observe_models(&manager, 1, &["other", "  ClAuDe-sonnet "]).await;
+    assert_eq!(account()["hasClaudeModels"], true);
+    observe_models(&manager, 1, &["other"]).await;
+    let missing = account();
+    assert_eq!(missing["hasClaudeModels"], false);
+    assert_eq!(missing["groups"], initial["groups"]);
+    assert_eq!(missing["disabled"], false);
+    manager.set_test_models_fetcher(Arc::new(|_| Box::pin(async { anyhow::bail!("offline") })));
+    assert!(manager.get_available_models_for(1).await.is_err());
+    assert!(account().get("hasClaudeModels").is_none());
+}
+
+#[tokio::test]
+async fn no_claude_settings_are_opt_in_and_require_a_channel() {
+    let mut old = serde_json::to_value(PersistentState::default()).unwrap();
+    old.as_object_mut().unwrap().remove("noClaudeSent");
+    old["settings"].as_object_mut().unwrap().remove("noClaudeEnabled");
+    let legacy: PersistentState = serde_json::from_value(old).unwrap();
+    assert!(legacy.no_claude_sent.is_empty() && !legacy.settings.no_claude_enabled);
+    let alerts = create(Path::new(":memory:"));
+    let request = |webhook| UpdateAlertsRequest {
+        settings: AlertSettings { no_claude_enabled: true, ..Default::default() },
+        webhook,
+        signing_secret: None,
+    };
+    assert!(alerts.update(request(None)).is_err());
+    let configured = alerts.update(request(Some(
+        "https://open.feishu.cn/open-apis/bot/v2/hook/test-only".into(),
+    ))).unwrap();
+    assert!(configured.settings.no_claude_enabled);
+    assert!(!configured.settings.account.enabled && !configured.settings.pool.enabled);
+    assert!(alerts.update(request(Some(String::new()))).is_err());
+}
+
 async fn webhook(response: Value) -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
     let received = Arc::new(Mutex::new(Vec::new()));
     let captured = received.clone();
@@ -127,6 +185,95 @@ fn feishu_signature_matches_reference_hmac_empty_message() {
     let unsigned = delivery::payload("test", "", 1599360473);
     assert!(unsigned.get("sign").is_none());
     assert!(unsigned.get("timestamp").is_none());
+}
+
+#[tokio::test]
+async fn missing_claude_delivery_rearms_only_on_recovery_and_survives_restart() {
+    let path = std::env::temp_dir().join(format!("kiro-model-alert-{}.db", uuid::Uuid::new_v4()));
+    let (url, received, task) = webhook(json!({"code": 0})).await;
+    let alerts = create(&path);
+    let mut checkpoint = None;
+    alerts.runtime.lock().channel.webhook = url.clone();
+    let manager = &alerts.manager;
+    observe_models(manager, 1, &["other"]).await;
+    alerts.process_model_changes(&mut checkpoint).await.unwrap();
+    assert!(received.lock().is_empty(), "默认关闭");
+    alerts.runtime.lock().store.state.settings.no_claude_enabled = true;
+    observe_models(manager, 2, &["other"]).await;
+    observe_models(manager, 2, &["claude-opus"]).await;
+    alerts.process_model_changes(&mut checkpoint).await.unwrap();
+    assert_eq!(received.lock().len(), 1);
+    let text = received.lock()[0]["content"]["text"].as_str().unwrap().to_owned();
+    assert!(text.contains("#1") && !text.contains("#2"));
+    assert!(alerts.runtime.lock().store.state.account_sent.is_empty());
+    drop(alerts);
+
+    let alerts = create(&path);
+    let manager = &alerts.manager;
+    alerts.runtime.lock().channel.webhook = url;
+    let mut checkpoint = None;
+    alerts.process_model_changes(&mut checkpoint).await.unwrap();
+    observe_models(manager, 1, &[]).await;
+    alerts.process_model_changes(&mut checkpoint).await.unwrap();
+    observe_models(manager, 1, &["other"]).await;
+    alerts.process_model_changes(&mut checkpoint).await.unwrap();
+    assert_eq!(received.lock().len(), 1);
+    observe_models(manager, 1, &["other", "CLAUDE-sonnet"]).await;
+    alerts.process_model_changes(&mut checkpoint).await.unwrap();
+    observe_models(manager, 1, &["other"]).await;
+    observe_models(manager, 2, &["other"]).await;
+    alerts.process_model_changes(&mut checkpoint).await.unwrap();
+    assert_eq!(received.lock().len(), 2);
+    assert_eq!(alerts.runtime.lock().store.state.no_claude_sent, BTreeSet::from([1, 2]));
+    manager.set_disabled(1, true).unwrap();
+    manager.delete_credential(1).unwrap();
+    alerts.process_model_changes(&mut checkpoint).await.unwrap();
+    assert_eq!(alerts.runtime.lock().store.state.no_claude_sent, BTreeSet::from([2]));
+    drop(alerts);
+    task.abort();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn missing_claude_failed_send_waits_for_the_affected_account() {
+    let alerts = create(Path::new(":memory:"));
+    let (url, failed, server) = webhook(json!({"code": 19021})).await;
+    alerts.runtime.lock().store.state.settings.no_claude_enabled = true;
+    alerts.runtime.lock().channel.webhook = url;
+    let mut checkpoint = None;
+    observe_models(&alerts.manager, 1, &["other"]).await;
+    alerts.process_model_changes(&mut checkpoint).await.unwrap();
+    assert_eq!(failed.lock().len(), 1);
+    assert!(alerts.runtime.lock().store.state.no_claude_sent.is_empty());
+    server.abort();
+    let (url, sent, server) = webhook(json!({"code": 0})).await;
+    alerts.runtime.lock().channel.webhook = url;
+    observe_models(&alerts.manager, 2, &["claude-opus"]).await;
+    alerts.process_model_changes(&mut checkpoint).await.unwrap();
+    assert!(sent.lock().is_empty());
+    observe_models(&alerts.manager, 1, &["other"]).await;
+    alerts.process_model_changes(&mut checkpoint).await.unwrap();
+    assert_eq!(sent.lock().len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn model_worker_observes_startup_warmup_without_balance_refresh() {
+    let manager = manager();
+    observe_models(&manager, 1, &["other"]).await;
+    let (url, sent, server) = webhook(json!({"code": 0})).await;
+    let alerts = QuotaAlerts::create(
+        Path::new(":memory:"), manager, Duration::ZERO, FeishuChannel::default(), true,
+    ).unwrap();
+    alerts.runtime.lock().store.state.settings.no_claude_enabled = true;
+    alerts.runtime.lock().channel.webhook = url;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while alerts.response().last_delivery.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(sent.lock().len(), 1);
+    server.abort();
 }
 
 #[tokio::test]

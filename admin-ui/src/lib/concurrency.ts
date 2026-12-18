@@ -34,7 +34,7 @@ export function formatConcurrencyUsage(
   inFlight: number | null | undefined,
   effectiveMax: number | null | undefined,
 ): string {
-  return `${inFlight ?? 0} / ${effectiveMax ?? '不限'}`
+  return `${inFlight ?? 0} / ${effectiveMax || '不限'}`
 }
 
 /** 当前进行中的请求是否已占满上限 */
@@ -42,7 +42,7 @@ export function isConcurrencyFull(
   inFlight: number | null | undefined,
   effectiveMax: number | null | undefined,
 ): boolean {
-  return effectiveMax != null && (inFlight ?? 0) >= effectiveMax
+  return effectiveMax != null && effectiveMax > 0 && (inFlight ?? 0) >= effectiveMax
 }
 
 /** 设置来源说明，用于悬停提示 */
@@ -52,7 +52,7 @@ export function describeConcurrencySetting(
 ): string {
   switch (concurrencyModeOf(maxConcurrency)) {
     case 'inherit':
-      return effectiveMax != null ? `跟随全局（${effectiveMax}）` : '跟随全局（不限制）'
+      return effectiveMax ? `跟随全局（${effectiveMax}）` : '跟随全局（不限制）'
     case 'unlimited':
       return '单独设置：不限制'
     case 'custom':

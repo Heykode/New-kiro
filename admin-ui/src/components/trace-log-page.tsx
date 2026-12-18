@@ -72,6 +72,8 @@ function outcomeStyle(outcome: string): {
       return { label: '本地限流', variant: 'warning' }
     case 'auth_failed':
       return { label: '鉴权失败', variant: 'destructive' }
+    case 'model_restricted':
+      return { label: '模型权限不足', variant: 'warning' }
     case 'transient':
       return { label: '瞬态错误', variant: 'outline' }
     case 'network_error':
@@ -404,6 +406,7 @@ const ERROR_TYPE_OPTIONS = [
   { value: 'account_throttled', label: '账号限流' },
   { value: 'local_rate_limited', label: '本地限流' },
   { value: 'auth_failed', label: '鉴权失败' },
+  { value: 'model_restricted', label: '模型权限不足' },
   { value: 'transient', label: '瞬态错误' },
   { value: 'network_error', label: '网络错误' },
   { value: 'bad_request', label: '请求错误' },

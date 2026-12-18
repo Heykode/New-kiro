@@ -173,6 +173,16 @@ pub fn default_is_bearer_token_invalid(body: &str) -> bool {
     body.contains("The bearer token included in the request is invalid")
 }
 
+/// 两种上游错误信封均使用结构化 reason；顶层优先，不能按 message 猜测。
+pub(super) fn has_error_reason(body: &str, expected: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    value.get("reason").and_then(|v| v.as_str())
+        .or_else(|| value.pointer("/error/reason").and_then(|v| v.as_str()))
+        == Some(expected)
+}
+
 /// 默认的账号级 429 限流判断逻辑。
 ///
 /// 优先按上游 JSON 的 `reason` 分类；老版本无 reason 的响应再按高特异文案兼容。
